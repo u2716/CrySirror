@@ -112,6 +112,73 @@ pub fn pass_program(p: &Loaded, data: usize) -> Result<Vec<Instruction>> {
     Ok(decode(p.data.get(fp + code..fp + size).context("ND fragment program outside package")?))
 }
 
+/// Material texture indices for the two specular masks of the recovered
+/// dual-Blinn normal/lighting program. Match both complete instruction
+/// streams: FP 0x0310/0x0380 depends on the VP's two half-vector inputs.
+/// Shader indices are package-local and reused by unrelated programs.
+pub(crate) fn blinn_mask_slots(p: &Loaded, data: usize, normal_pass: usize) -> Result<Option<[u8; 2]>> {
+    let table = p.directory.items.iter().find(|i| i.kind == "MATERIAL_TABLE_1").context("ND material table")?.payload_offset as usize;
+    let shader = usize::from(p.u16(data)?);
+    ensure!(shader < p.u32(table + 8)? as usize, "ND shader index");
+    let row = p.ptr(table + 0x1c)? + shader * 16;
+    let vp = p.ptr(row + 8)?;
+    let fp = p.ptr(row + 12)?;
+    let vp_len = usize::from(p.u16(vp)?) * 16;
+    let fp_offset = p.u32(fp + 0x10)? as usize;
+    if vp_len != 848 || (p.u32(fp)? as usize).checked_sub(fp_offset) != Some(1344) {
+        return Ok(None);
+    }
+    let fingerprint = |base: usize, offset: usize, len: usize| -> Option<u64> {
+        let start = base.checked_add(offset)?;
+        Some(p.data.get(start..start.checked_add(len)?)?.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)))
+    };
+    if fingerprint(vp, p.u32(vp + 0x10)? as usize, vp_len) != Some(0xfba7_dc1f_939b_c357)
+        || fingerprint(fp, fp_offset, 1344) != Some(0xcd6f_fb46_c73c_4920)
+    {
+        return Ok(None);
+    }
+    // The normal prepass reconstructs Z from the texture's red and green
+    // channels, including for BC1, and feeds the main pass's world normal.
+    let normal_shader = usize::from(p.u16(normal_pass)?);
+    if normal_shader >= p.u32(table + 8)? as usize || p.u16(normal_pass + 0xc)? != 1 {
+        return Ok(None);
+    }
+    let normal_fp = p.ptr(p.ptr(table + 0x1c)? + normal_shader * 16 + 12)?;
+    let offset = p.u32(normal_fp + 0x10)? as usize;
+    if (p.u32(normal_fp)? as usize).checked_sub(offset) != Some(384)
+        || fingerprint(normal_fp, offset, 384) != Some(0xcaa6_8acd_d135_bc06)
+    {
+        return Ok(None);
+    }
+    let normal_rows = p.ptr(normal_pass + 0x14)?;
+    let normal_count = usize::from(p.u16(normal_pass + 0xa)?);
+    ensure!(normal_count <= 256, "ND normal binding count");
+    let mut bound_normal = false;
+    for r in 0..normal_count {
+        let at = normal_rows + 16 * r;
+        if p.u16(at)? == 1 && p.u16(at + 6)? == 0x0202 {
+            bound_normal = p.u32(at + 12)? == 0;
+        }
+    }
+    if !bound_normal {
+        return Ok(None);
+    }
+    let mut slots = [None; 2];
+    let rows = p.ptr(data + 0x14)?;
+    let count = p.u16(data + 0xa)?;
+    ensure!(count <= 256, "ND shader binding count");
+    for r in 0..usize::from(count) {
+        let at = rows + 16 * r;
+        let unit = p.u16(at)?;
+        if p.u16(at + 6)? == 0x0202 && (4..=5).contains(&unit) {
+            // +12 selects the material sampler. Both texture units may
+            // reference one image, even when the table has another entry.
+            slots[usize::from(unit - 4)] = Some(u8::try_from(p.u32(at + 12)?)?);
+        }
+    }
+    Ok(slots[0].zip(slots[1]).map(|(a, b)| [a, b]))
+}
+
 /// The upper layer of a two-layer blend.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Top {
@@ -394,14 +461,51 @@ pub fn pass_parameters(p: &Loaded, data: usize) -> Result<Vec<(String, [f32; 4])
         if p.u32(at + 4)? & 0xffff != 0x0102 {
             continue;
         }
-        let (value, name) = (p.u32(at + 8)? as usize, p.u32(at + 12)? as usize);
-        let bytes = p.data.get(page + name..).unwrap_or_default();
-        let end = bytes.iter().take(128).position(|b| *b == 0).unwrap_or(0);
-        let name = String::from_utf8_lossy(&bytes[..end]).into_owned();
+        let value = p.u32(at + 8)? as usize;
+        let name = binding_name(p, at, page)?;
         let v: Vec<f32> = (0..4).map(|k| p.f32(constants + value + 4 * k)).collect::<Result<_>>()?;
         out.push((name, [v[0], v[1], v[2], v[3]]));
     }
     Ok(out)
+}
+
+/// A material-constant binding's value: class low half 0x0002 holds an
+/// offset into the pass constant block (+0x1c), like 0x0102 (the
+/// `godrays-fog` material's `g_fDepthBlend` 0.5 at offset 0,
+/// `g_fTransparencyFogScroll` (0, 0.075, 0, 0.35) at 0x10).
+pub fn material_constant(p: &Loaded, data: usize, wanted: &str) -> Result<Option<[f32; 4]>> {
+    let names = binding_names(p, data)?;
+    let Some(r) = names.iter().position(|n| n == wanted) else { return Ok(None) };
+    let at = p.ptr(data + 0x14)? + 16 * r;
+    if !matches!(p.u32(at + 4)? & 0xffff, 0x0002 | 0x0102) {
+        return Ok(None);
+    }
+    let base = p.ptr(data + 0x1c)? + p.u32(at + 8)? as usize;
+    Ok(Some([p.f32(base)?, p.f32(base + 4)?, p.f32(base + 8)?, p.f32(base + 12)?]))
+}
+
+/// The names of every parameter binding of a pass (`{u16 register, u16,
+/// u32 class, u32 value, u32 name}` at pass data +0x14).
+pub fn binding_names(p: &Loaded, data: usize) -> Result<Vec<String>> {
+    let n = (p.u32(data + 8)? & 0xffff) as usize;
+    ensure!(n <= 256, "ND parameter binding count");
+    let table = p.ptr(data + 0x14)?;
+    let pages: Vec<usize> = (0..p.directory.page_count).filter_map(|i| p.u32(44 + 12 * i).ok().map(|v| v as usize)).collect();
+    let page = pages.iter().copied().filter(|s| *s <= table).max().context("ND binding table page")?;
+    (0..n).map(|r| binding_name(p, table + 16 * r, page)).collect()
+}
+
+/// A binding row's name: its +12 word is a relocated pointer to the string
+/// in some packages (`particle.pak`) and an offset into the table's page
+/// in others.
+fn binding_name(p: &Loaded, row: usize, page: usize) -> Result<String> {
+    let at = match p.ptr(row + 12) {
+        Ok(ptr) => ptr,
+        Err(_) => page + p.u32(row + 12)? as usize,
+    };
+    let bytes = p.data.get(at..).unwrap_or_default();
+    let end = bytes.iter().take(128).position(|b| *b == 0).unwrap_or(0);
+    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
 #[cfg(test)]

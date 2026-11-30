@@ -41,6 +41,18 @@ pub const PAT_CAM_PASS_THRU: u32 = 1 << 13;
 pub const PAT_WATER: u32 = 1 << 14;
 pub const PAT_NO_EDGE_GRAB: u32 = 1 << 27;
 
+/// Surface type names by PAT bits 0–5 (the EBOOT's name table at
+/// 0xe12890). Bullet impact and decal tables (`bullet-settings`) key their
+/// effects by these names.
+pub const SURFACES: [&str; 41] = [
+    "void", "stone", "stone-rough", "stone-mossy", "stone-rubble", "stone-no-explosion", "grass", "dirt", "clay", "gravel", "mud", "jungle-floor", "wood-thick", "wood-hollow", "heavy-plank", "wood-creaky", "metal-bright", "metal-car", "metal-deep", "metal-dense", "metal-diamond", "metal-hollow", "metal-sheet", "metal-stairs", "metal-thick-grate", "metal-thin-grate", "metal-woody", "snow-packed", "snow-deep", "snow-slush", "ice", "ice-cracked", "glass", "tile", "rubber-tire", "straw-mat", "train-seat", "bones", "water-surface", "metal-shield", "carpet",
+];
+
+/// The surface type name of a PAT word (`void` past the table).
+pub fn surface_name(pat: u32) -> &'static str {
+    SURFACES.get((pat & 0x3f) as usize).copied().unwrap_or("void")
+}
+
 /// A collision triangle with its PAT low word.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Triangle {
@@ -61,6 +73,18 @@ pub struct Edge {
     pub next: Option<u16>,
     pub flags: u16,
 }
+
+/// Edge flags (`sub_62EC50` prints them): `EdgeNoSwing` 0x1,
+/// `EdgeCanStand` 0x2, `EdgeCanHang` 0x4, `EdgeResistWalk` 0x8,
+/// `EdgeCanUseLowCover` 0x10, `EdgeLadder` 0x20, `EdgeNoJumpAim` 0x40,
+/// `EdgeForeground` 0x2000, `EdgeLoop` 0x4000, `EdgeDummy` 0x8000.
+/// `EdgeNoSwing`: a hang without swinging (ledges against a wall). Hang
+/// edges without it include bars but also wall holds (the prologue car's
+/// floor beams), so bars are also tested for a wall below.
+pub const EDGE_NO_SWING: u16 = 0x1;
+pub const EDGE_CAN_STAND: u16 = 0x2;
+pub const EDGE_CAN_HANG: u16 = 0x4;
+pub const EDGE_LADDER: u16 = 0x20;
 
 #[derive(Clone, Debug, Default)]
 pub struct FeatureDb {

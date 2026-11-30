@@ -111,6 +111,7 @@ pub fn spawner_records(p: &mesh::Loaded, payload: usize) -> Result<Vec<SpawnerRe
                             Err(_) => continue,
                         },
                         0xd => Property::Sid(p.u32(data)?),
+                        8 => Property::Vec4([p.f32(data)?, p.f32(data + 4)?, p.f32(data + 8)?, p.f32(data + 12)?]),
                         _ => continue,
                     };
                     properties.push((id, value));
@@ -314,12 +315,22 @@ fn influences(v: &[(u16, f32)], joints: usize) -> ([u16; 4], [f32; 4]) {
     (j, w)
 }
 
+/// The lower-case source image name of a `VRAM_DESC` path: actor packages
+/// append the build hash (`…/hero-head_color-injured.tga/DF42….ndb`), so
+/// the component naming the image (`.tga`) is taken, else the last one
+/// with an extension.
+fn texture_file(name: &str) -> String {
+    let parts: Vec<&str> = name.split('/').collect();
+    let image = parts.iter().rev().find(|p| [".tga", ".dds", ".png", ".tif", ".psd"].iter().any(|e| p.to_ascii_lowercase().contains(e)));
+    image.or_else(|| parts.iter().rev().find(|p| p.contains('.'))).map_or(name, |p| *p).to_ascii_lowercase()
+}
+
 /// Texture role from the source file name stored in `VRAM_DESC`
 /// (`…/name-color.tga/….ndb`): 2 colour, 0 not a colour map (normal, mask,
 /// blend, specular, reflection, translucency, lightmap, missing texture),
 /// 1 unknown.
 fn texture_role(name: &str) -> u8 {
-    let file = name.rsplit('/').find(|p| p.contains('.')).unwrap_or(name).to_ascii_lowercase();
+    let file = texture_file(name);
     let stem = file.split('.').next().unwrap_or("");
     if name.contains("missingtexture") || name.contains("indirect") || ["normal", "mask", "blend", "spec", "reflection", "trans", "lightmap", "gloss", "bump"].iter().any(|r| stem.contains(r)) {
         0
@@ -380,6 +391,39 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                 None => colour(&group.material.samplers).or_else(|| group.material.base_color_with(|id| role(id) == 0 || tiny(id))),
             }
             .or_else(|| group.material.passes.iter().skip(1).find_map(|p| colour(p)));
+            // Blended materials (eyelashes, the eye's wet film, hair alpha
+            // pieces) take their opacity from a separate `…-trans` map's
+            // green channel, like the particle sprites; the colour map
+            // keeps the colour (white without one).
+            let state = group.material.state;
+            let blended = state & crate::mesh::STATE_BLEND != 0;
+            let trans = blended
+                .then(|| {
+                    group.material.passes.iter().flatten().copied().find(|id| {
+                        textures.get(id).is_some_and(|d: &VramDesc| {
+                            let file = texture_file(&d.name);
+                            (file.contains("-trans") || file.contains("_trans")) && !file.contains("normal")
+                        })
+                    })
+                })
+                .flatten();
+            let mut composed = None;
+            if let Some(desc) = trans.and_then(|id| textures.get(&id)) {
+                let mask = desc.decode(source, directory.texture_base)?;
+                let mut surface = match chosen.and_then(|id| textures.get(&id)) {
+                    Some(c) => c.decode(source, directory.texture_base)?,
+                    None => crysirror_image::ImageSurface::filled(mask.width, mask.height, [255; 4])?,
+                };
+                let plane = crysirror_image::associated::CoveragePlane { width: mask.width, height: mask.height, bytes: mask.rgba.chunks_exact(4).map(|p| p[1]).collect() };
+                let plane = plane.resize_nearest([surface.width, surface.height])?;
+                let identity: [u8; 256] = std::array::from_fn(|v| v as u8);
+                crysirror_image::associated::map_coverage_alpha(&mut surface.rgba, &plane.bytes, &identity)?;
+                while surface.width > max_texture.max(1) || surface.height > max_texture.max(1) {
+                    surface = halve(&surface);
+                }
+                doc.images.push((crysirror_image::encode_png(&surface)?, "image/png"));
+                composed = Some(doc.images.len() - 1);
+            }
             let mut image_of = |id: Option<u32>| -> Result<Option<usize>> {
                 let Some(desc) = id.and_then(|id| textures.get(&id)) else { return Ok(None) };
                 if let Some(&i) = images.get(&desc.id) {
@@ -393,7 +437,8 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                 images.insert(desc.id, doc.images.len() - 1);
                 Ok(Some(doc.images.len() - 1))
             };
-            let image = image_of(chosen)?;
+            let image = composed.or(image_of(chosen)?);
+
             // The upper layer: a sampler, or the light grey the
             // `cliffwall-snow` programs compute (0.5 plus lighting terms;
             // approximated, SATD-nd-retail-runtime); a height-mask blend
@@ -420,7 +465,8 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
             // cannot differ between instances of one glTF mesh).
             let bake = probes.filter(|p| !p.is_empty() && mesh.instances.len() == 1);
             let mut material = Material { name: group.material.name.clone(), base_color_texture: image, ..Default::default() };
-            let mut engine = if bake.is_some() {
+            let has_placed_light = mesh.fragments[group.fragments.clone()].iter().all(|f| !f.placed_light.is_empty());
+            let mut engine = if has_placed_light || bake.is_some() {
                 crate::probes::baked_material(image, layer.as_ref())
             } else if let Some(l) = layer {
                 // Without per-vertex data a height-mask blend falls back to
@@ -446,7 +492,7 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
             let named = |role: &str| {
                 group.material.passes.iter().flatten().copied().find(|id| {
                     textures.get(id).is_some_and(|d: &VramDesc| {
-                        let file = d.name.rsplit('/').find(|p| p.contains('.')).unwrap_or(&d.name).to_ascii_lowercase();
+                        let file = texture_file(&d.name);
                         file.contains(role) && !file.starts_with("default-")
                     })
                 })
@@ -474,9 +520,43 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                 _ => 0.,
             };
             engine.specular_texture = image_of(spec)?;
+            let matched_blinn = !blended && has_placed_light
+                && group.material.blinn_masks.is_some()
+                && group.material.parameter("g_fBlendUvScale").is_some_and(|v| v[0] == 1.)
+                && matches!(layers.map(|l| l.weight), Some(crate::rsx::Weight::Mask { .. }));
+            if matched_blinn
+                && let (Some([side, upper]), Some(scale), Some(blend)) = (group.material.blinn_masks, specular, group.material.parameter("g_fBlendSoftness_fBlendOffset"))
+                && let (Some(&side), Some(&upper)) = (group.material.samplers.get(usize::from(side)), group.material.samplers.get(usize::from(upper)))
+            {
+                engine.effect = Some(crysirror_scene::effect::ShaderEffect::LayeredBlinn {
+                    intensity: 1., softness: blend[0], mask_power: blend[1], specular_scale: scale[0], specular_exponent: scale[1],
+                });
+                engine.metallic_roughness_texture = image_of(Some(side))?;
+                engine.opacity_texture = image_of(Some(upper))?;
+                engine.specular_texture = None;
+                engine.metallic_factor = 0.;
+            }
+            let dual_blinn = matches!(engine.effect, Some(crysirror_scene::effect::ShaderEffect::LayeredBlinn { .. }));
+            let normal = if dual_blinn { group.material.passes[3].first().copied() } else { normal };
             if let Some(id) = normal {
-                engine.normal_encoding = if textures.get(&id).is_some_and(|d| d.format == crate::texture::Format::Dxt5) { crysirror_scene::material::NormalEncoding::Ag } else { crysirror_scene::material::NormalEncoding::Rgb };
+                use crysirror_scene::material::NormalEncoding;
+                engine.normal_encoding = if dual_blinn {
+                    NormalEncoding::Rg
+                } else if textures.get(&id).is_some_and(|d| d.format == crate::texture::Format::Dxt5) {
+                    NormalEncoding::Ag
+                } else {
+                    NormalEncoding::Rgb
+                };
                 engine.normal_texture = image_of(Some(id))?;
+            }
+            // Pass state: blending and culling (`Material::state`).
+            if blended {
+                material.alpha_mode = "BLEND";
+                engine.alpha_mode = crysirror_asset::pbr::AlphaMode::Blend;
+            }
+            if state != 0 && state & crate::mesh::STATE_CULL == 0 {
+                material.double_sided = true;
+                engine.double_sided = true;
             }
             material.engine = Some(engine);
             doc.materials.push(material);
@@ -490,15 +570,29 @@ pub fn document_lit(name: &str, meshes: &[Mesh], source: &dyn AssetReader, direc
                     Some(r) if f.skin.len() == f.positions.len() => f.skin.iter().map(|v| influences(v, r.skeleton.names.len())).unzip(),
                     _ => (Vec::new(), Vec::new()),
                 };
-                let mut aux = match bake {
-                    Some(field) => crate::probes::bake(field, &placement(mesh, 0), &f.positions, &normals, &f.triangles),
-                    None => Vec::new(),
+                let mut aux = if !f.placed_light.is_empty() && (has_placed_light || bake.is_some()) {
+                    // TEX5.rgb multiplies albedo. The shared diffuse shader
+                    // consumes irradiance and divides by pi.
+                    f.placed_light.iter().map(|v| [v[0] * std::f32::consts::PI, v[1] * std::f32::consts::PI, v[2] * std::f32::consts::PI, 1.]).collect()
+                } else if let Some(field) = bake {
+                    let mut aux = crate::probes::bake(field, &placement(mesh, 0), &f.positions, &normals, &f.triangles);
+                    for vertex in &mut aux {
+                        for c in &mut vertex[..3] {
+                            *c *= crate::probes::INTENSITY;
+                        }
+                    }
+                    aux
+                } else {
+                    Vec::new()
                 };
                 // A height-mask blend reads the vertex mask (attribute
                 // 0x15 x) in `_AUX` w.
                 if group.material.layers.is_some_and(|l| matches!(l.weight, crate::rsx::Weight::Mask { .. })) && f.masks.len() == aux.len() {
+                    // The vertex program writes COL0.x = saturate(exp2(
+                    // log2(v4.x) * g_fBlendSoftness_fBlendOffset.y)).
+                    let exponent = group.material.parameter("g_fBlendSoftness_fBlendOffset").map_or(1., |v| v[1]);
                     for (a, m) in aux.iter_mut().zip(&f.masks) {
-                        a[3] = m[0];
+                        a[3] = if dual_blinn { m[0] } else { m[0].clamp(0., 1.).powf(exponent).clamp(0., 1.) };
                     }
                 }
                 primitives.push(Primitive {

@@ -129,6 +129,10 @@ pub enum ImageEffect {
     RectResampleByte256 {
         spec: crate::resample_byte256::RectResampleByte256,
     },
+    /// Opaque RGB window resampling with 8.8 coordinates and 255-sum weights.
+    RectResampleByte255 {
+        spec: crate::resample_byte255::RectResampleByte255,
+    },
     CosineLens {
         spec: crate::cosine_lens::CosineLensByte128,
     },
@@ -137,6 +141,10 @@ pub enum ImageEffect {
     },
     IntegerColorModulation {
         spec: crate::integer_color::IntegerColorModulation,
+    },
+    /// Straight RGBA 4x5 matrix including alpha rows and columns.
+    RgbaColorMatrix {
+        spec: crate::integer_color::RgbaColorMatrix,
     },
     /// RGBA colour table indexed by stored alpha or explicit integer luminance.
     LumaLookup {
@@ -425,8 +433,10 @@ impl ImageEffect {
             Self::ShapeMask { spec } => spec.validate()?,
             Self::RectResample { spec } => spec.validate()?,
             Self::RectResampleByte256 { spec } => spec.validate()?,
+            Self::RectResampleByte255 { spec } => spec.validate()?,
             Self::CosineLens { spec } => spec.validate()?,
             Self::IntegerColorMatrix { spec } => spec.validate()?,
+            Self::RgbaColorMatrix { spec } => spec.validate()?,
             Self::IntegerColorModulation { spec } => spec.validate()?,
             Self::LumaLookup { spec } => spec.validate()?,
             Self::LumaOffsetLookup { spec } => spec.validate()?,
@@ -629,6 +639,9 @@ impl ImageSurface {
         if let ImageEffect::RectResampleByte256 { spec } = effect {
             return spec.apply(self, check);
         }
+        if let ImageEffect::RectResampleByte255 { spec } = effect {
+            return spec.apply(self, check);
+        }
         if matches!(
             effect,
             ImageEffect::DualTexture { .. }
@@ -719,6 +732,9 @@ impl ImageSurface {
             return spec.apply(self, check);
         }
         if let ImageEffect::IntegerColorMatrix { spec } = effect {
+            return spec.apply(self, check);
+        }
+        if let ImageEffect::RgbaColorMatrix { spec } = effect {
             return spec.apply(self, check);
         }
         if let ImageEffect::IntegerColorModulation { spec } = effect {

@@ -16,6 +16,8 @@ struct Target {
     value: [i32; 2],
     duration: u32,
     mode: i32,
+    /// The period-separated program of a sequence move lane.
+    program: Option<Vec<u8>>,
 }
 #[derive(Debug, PartialEq)]
 pub(super) struct Spec {
@@ -28,6 +30,24 @@ pub(super) struct Spec {
 }
 impl Spec {
     pub fn parse(kind: Kind, raw: &[u8]) -> Result<Self> {
+        if kind == Kind::Move && raw.splitn(3, |b| *b == b',').nth(1) == Some(b"-1") {
+            // cmdEnterMove's negative-time form: channel, -1, then six
+            // (layer, program) pairs, executed asynchronously.
+            let f: Vec<&[u8]> = raw.splitn(14, |b| *b == b',').collect();
+            ensure!(f.len() >= 4, "short ExHibit move program record");
+            let channel = number(f[0])?;
+            ensure!((0..7).contains(&channel), "unsupported ExHibit animation channel");
+            let mut targets = Vec::new();
+            for pair in f[2..].chunks(2) {
+                let slot = number(pair[0])?;
+                if slot < 0 {
+                    continue;
+                }
+                let program = pair.get(1).context("missing ExHibit move program")?;
+                targets.push(Target { slot, value: [0, 0], duration: 0, mode: 0, program: Some(program.to_vec()) });
+            }
+            return Ok(Self { kind, channel, asynchronous: true, relative: false, delay: 0, targets });
+        }
         let n = raw
             .split(|b| *b == b',')
             .map(number)
@@ -83,6 +103,7 @@ impl Spec {
                 value,
                 duration: ms,
                 mode,
+                program: None,
             });
         }
         Ok(Self {
@@ -96,12 +117,70 @@ impl Spec {
     }
 }
 
+impl Spec {
+    /// One synchronous engine lane, as the character engines prepare it.
+    pub fn single(kind: Kind, channel: i32, slot: u8, value: [i32; 2], duration: u32, mode: i32) -> Self {
+        Self::many(kind, channel, vec![(slot, value)], duration, mode)
+    }
+    pub fn many(kind: Kind, channel: i32, targets: Vec<(u8, [i32; 2])>, duration: u32, mode: i32) -> Self {
+        Self {
+            kind,
+            channel,
+            asynchronous: false,
+            relative: false,
+            delay: 0,
+            targets: targets
+                .into_iter()
+                .map(|(slot, value)| Target { slot: i32::from(slot), value, duration, mode, program: None })
+                .collect(),
+        }
+    }
+    pub fn push(&mut self, slot: u8, value: [i32; 2], duration: u32, mode: i32) {
+        self.targets.push(Target { slot: i32::from(slot), value, duration, mode, program: None });
+    }
+    /// quake2 (0x3b0e0): each listed layer swings from its position by
+    /// -offset, then `count` half-period strokes through +offset, and back,
+    /// as one asynchronous AsyncSeq per layer on move channel `channel`.
+    pub fn quake(channel: i32, layers: &[i32], ms: u32, count: i32, offset: [i32; 2], mode: i32) -> Result<Self> {
+        ensure!((0..7).contains(&channel) && (0..=3).contains(&mode), "unsupported ExHibit quake channel or interpolation");
+        let [dx, dy] = offset;
+        let (quarter, half) = (ms >> 2, ms >> 1);
+        let mut p = format!("2.-12345.-12345.3.{quarter}.{}.{}.{mode}", -dx, -dy);
+        let strokes = if count > 1 { 2 * (count - 1) + 1 } else { 1 };
+        for i in 0..strokes {
+            let sign = if i % 2 == 0 { 2 } else { -2 };
+            p += &format!(".3.{half}.{}.{}.{mode}", sign * dx, sign * dy);
+        }
+        p += &format!(".3.{quarter}.{}.{}.{mode}.255", -dx, -dy);
+        let targets = layers.iter().take_while(|l| **l != -2)
+            .map(|&slot| Target { slot, value: [0, 0], duration: 0, mode: 0, program: Some(p.clone().into_bytes()) })
+            .collect();
+        Ok(Self { kind: Kind::Move, channel, asynchronous: true, relative: false, delay: 0, targets })
+    }
+    pub fn set_asynchronous(&mut self, asynchronous: bool) {
+        self.asynchronous = asynchronous;
+    }
+}
+
+/// TmAsyncFade samples levels in unsigned 32-bit arithmetic, including descent.
+pub(super) fn fade_level(from: i32, to: i32, duration: u32, age: u32) -> i32 {
+    if age >= duration {
+        return to;
+    }
+    if age == 0 {
+        return from;
+    }
+    (duration.wrapping_mul(from as u32)
+        .wrapping_add(age.wrapping_mul(to.wrapping_sub(from) as u32)) / duration) as i32
+}
+
 struct Lane {
     slot: u8,
     from: [i32; 2],
     to: [i32; 2],
     ms: u32,
     mode: i32,
+    program: Option<crate::move_seq::Program>,
 }
 impl Lane {
     fn sample(&self, kind: Kind, age: u32) -> [i32; 2] {
@@ -114,12 +193,7 @@ impl Lane {
         std::array::from_fn(|i| {
             let delta = self.to[i].wrapping_sub(self.from[i]);
             if kind == Kind::Fade {
-                // Original uses unsigned 32-bit arithmetic, including a descending level.
-                return (self
-                    .ms
-                    .wrapping_mul(self.from[i] as u32)
-                    .wrapping_add(age.wrapping_mul(delta as u32))
-                    / self.ms) as i32;
+                return fade_level(self.from[i], self.to[i], self.ms, age);
             }
             let step = match self.mode {
                 0 => i64::from(delta) * i64::from(age) / i64::from(self.ms),
@@ -155,8 +229,20 @@ pub(super) struct Animations {
     waiting: Option<(Kind, i32)>,
 }
 impl Animations {
+    pub fn replace_billboard_fade(&mut self, panels: &Panels, now: u64, slot: u8, level: u8, duration: u32, skip: bool) -> Result<()> {
+        self.leave(Kind::Fade, 8, false);
+        self.begin(Spec { kind: Kind::Fade, channel: 8, asynchronous: false, relative: false, delay: 0,
+            targets: vec![Target { slot: i32::from(slot), value: [i32::from(level),0], duration, mode: 0, program: None }],
+        }, panels, now, skip)
+    }
+
     pub fn begin(&mut self, spec: Spec, panels: &Panels, now: u64, skip: bool) -> Result<()> {
         let key = (spec.kind, spec.channel);
+        // A finished channel only waits for its leave; preparing it again
+        // starts a new list.
+        if self.channels.get(&key).is_some_and(|s| s.done) && self.waiting != Some(key) {
+            self.channels.remove(&key);
+        }
         ensure!(
             !self.channels.contains_key(&key),
             "unsupported ExHibit append to retained animation channel"
@@ -164,7 +250,8 @@ impl Animations {
         let mut lanes = Vec::new();
         let mut empty_fades = Vec::new();
         for target in spec.targets {
-            let Some(slot) = panels.resolve_slot(target.slot) else {
+            let resolved = if spec.kind == Kind::Move { panels.resolve_move_slot(target.slot) } else { panels.resolve_slot(target.slot) };
+            let Some(slot) = resolved else {
                 continue;
             };
             if spec.kind == Kind::Fade && !panels.is_bound(slot) {
@@ -188,12 +275,16 @@ impl Animations {
                         && s.lanes.iter().any(|l| l.slot == slot)),
                 "unsupported ExHibit overlapping animation lanes"
             );
+            let program = target.program.as_deref()
+                .map(|raw| crate::move_seq::Program::compile(raw, from))
+                .transpose()?;
             lanes.push(Lane {
                 slot,
                 from,
                 to,
                 ms: if skip { 0 } else { target.duration },
                 mode: target.mode,
+                program,
             });
         }
         for (slot, duration) in empty_fades {
@@ -224,6 +315,22 @@ impl Animations {
         Ok(())
     }
 
+    /// tmExitFade's third operand (2011): without waiting, render the lanes'
+    /// final values at once (TmAsyncFade::renderLast) before removal.
+    pub fn snap(&mut self, kind: Kind, channel: i32, panels: &mut Panels, h: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        if let Some(s) = self.channels.remove(&(kind, channel)) {
+            for l in &s.lanes {
+                if l.program.is_none() {
+                    panels.set_values(h, client, l.slot, kind, l.to)?;
+                }
+            }
+        }
+        if self.waiting == Some((kind, channel)) {
+            self.waiting = None;
+        }
+        Ok(())
+    }
+
     pub fn leave(&mut self, kind: Kind, channel: i32, wait: bool) {
         let key = (kind, channel);
         if wait && self.channels.get(&key).is_some_and(|s| !s.done) {
@@ -244,7 +351,8 @@ impl Animations {
         h: &mut dyn HostServices,
         client: ClientId,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<Vec<(i32, i32)>> {
+        let mut events = Vec::new();
         for (&(kind, _), s) in &mut self.channels {
             if s.done {
                 continue;
@@ -254,7 +362,16 @@ impl Animations {
             };
             let age = u32::try_from(age).unwrap_or(u32::MAX);
             let mut done = true;
-            for l in &s.lanes {
+            for l in &mut s.lanes {
+                if let Some(program) = &mut l.program {
+                    let current = panels.values(l.slot, kind)?;
+                    if let Some(value) = program.sample(u64::from(age), current) {
+                        panels.set_values(h, client, l.slot, kind, value)?;
+                        done = false;
+                    }
+                    events.extend(program.take_events());
+                    continue;
+                }
                 let value = l.sample(kind, age);
                 panels.set_values(h, client, l.slot, kind, value)?;
                 done &= if kind == Kind::Fade {
@@ -276,7 +393,7 @@ impl Animations {
                 self.waiting = None;
             }
         }
-        Ok(())
+        Ok(events)
     }
 }
 
@@ -285,14 +402,14 @@ mod tests {
     use super::*;
     #[test]
     fn empty_fade_requires_a_matching_bound_completion() {
-        let mut bound = Lane { slot: 42, from: [16, 0], to: [0, 0], ms: 500, mode: 0 };
+        let mut bound = Lane { slot: 42, from: [16, 0], to: [0, 0], ms: 500, mode: 0, program: None };
         assert!(covered_empty_fade(&[bound], 500));
         assert!(!covered_empty_fade(&[], 500));
-        bound = Lane { slot: 42, from: [15, 0], to: [0, 0], ms: 500, mode: 0 };
+        bound = Lane { slot: 42, from: [15, 0], to: [0, 0], ms: 500, mode: 0, program: None };
         assert!(!covered_empty_fade(&[bound], 500));
-        bound = Lane { slot: 42, from: [16, 0], to: [0, 0], ms: 499, mode: 0 };
+        bound = Lane { slot: 42, from: [16, 0], to: [0, 0], ms: 499, mode: 0, program: None };
         assert!(!covered_empty_fade(&[bound], 500));
-        bound = Lane { slot: 42, from: [16, 0], to: [1, 0], ms: 500, mode: 0 };
+        bound = Lane { slot: 42, from: [16, 0], to: [1, 0], ms: 500, mode: 0, program: None };
         assert!(!covered_empty_fade(&[bound], 500));
     }
     #[test]
@@ -303,6 +420,7 @@ mod tests {
             to: [0, 0],
             ms: 800,
             mode: 0,
+            program: None,
         };
         assert_eq!(lane.sample(Kind::Fade, 1), [15, 0]);
         assert_eq!(lane.sample(Kind::Fade, 400), [8, 0]);

@@ -70,8 +70,25 @@ Other opcodes report "Unknown opcode". After a native call the interpreter reads
 | `set-visible` | 0x13ae98 | `(object, on)`, any non-zero shows |
 | `object-on-object?` | 0x143c54 | `(object, support)`: the object stands on the support's rigid body (here the player's platform or grip body) |
 | `get-object-id` / `get-object-state` | 0x144838 / 0x1429e8 | the process id word (+76; here the name) / its state |
+| `npc-alive?` / `npc-killed?` / `npc-die` | 0x22e1b4 / 0x22a900 / 0x22b8b8 | the NPC manager's process for the name (or the caller): not dead / dead, else the spawner's killed flag (flags 0x2000_0000) / kill. NPC spawners are `Soldier` processes and characters the NPC state machine drives |
+| `npc-alive-count` / `npc-max-count` | 0x221708 / 0x221070 | the manager's live count / the constant 15 |
+| `npc-group-alive-count` / `-dead-count` / `-find-first-alive` | — | the same tests over an entity group's members (inferred from the names) |
+| `part-module-loaded?` | 0x1405a0 | the particle module is in the loaded-module table (`sub_765C50`) |
+| `add-dynamic-light` | 0x14389c | `(name, locator, radius, [cone-degrees], [enabled])`. Zero selects a point light. The nonzero angle selects a spotlight. By default the light is enabled. |
+| `add-dynamic-light-joint` | 0x14a778 | `(name, object, joint, radius, [cone-degrees], [enabled])`. The native record carries a generational object handle and joint index. |
+| `update-dynamic-light` | 0x143778 | `(name, locator, radius, [cone-degrees])`. Edits an existing record, detaches its joint and restores white, preserving the light type and gain. |
+| `set-dynamic-light-color` / `remove-dynamic-light` | 0x143678 / 0x13ceec | `(name, r, g, b, [gain])` with default gain 1. The colour call returns existence. Removal returns zero. |
+| `set-shader-instance-param` / `set-single-shader-instance-param` | 0x145bb8 / 0x13dbd8 | Write a vector or one component in the drawable's four vectors of `g_optionalInstanceParameters`. CrySirror retains script writes in object state. The translated materials do not consume the block yet. |
 
 `camera-fade-out` (0x13b210) fades a named camera object, not the screen.
+
+The script light pool contains 32 records (`sub_7A88C`). Under pressure,
+`sub_7AFB8` searches for a light behind the camera before comparing distance.
+`sub_7B998` converts the optional cone from degrees to radians, and
+`sub_133568` uses the half-angle for the cone. CrySirror maps the record to
+shared point and spot lights, with an inner cone of 90% of the outer and
+exponent falloff. Joint lights currently follow the object's frame and
+its bind joint. They need the evaluated joint pose for bone animation.
 
 ## State scripts
 
@@ -96,6 +113,12 @@ Other opcodes report "Unknown opcode". After a native call the interpreter reads
 ## Baked lighting
 
 `LIGHT_TABLE_1` holds a light record at +0x28, the probe count at +0x18 and the probe array at +0x30. A probe is 240 bytes: a position in metres and two sets of nine RGB spherical-harmonic coefficients (coefficient-major, RGB interleaved), then padding. The `ice-cave-temple` probes (635) lie on a 2 m grid. The player sums both sets, evaluates them as radiance with cosine convolution per vertex and draws the result through `baked_vertex_irradiance`. Which lighting each set holds and the brightness scale are not established. The `default-lightmap0/1` textures in level packages are 32 × 32 defaults, not baked maps.
+
+The BCAS20097 title's placed instance supplies the main pass's actual vertex lighting. Instance +0x18 points to pairs of pointers, one pair per fragment. The first points to the replacement stream list, the second to the replacement quantization descriptor. The first stream holds attribute 0x4c, with variable bit depths even though the corresponding prototype field has zero bits. The regular kind 4/6 rules produce RGB light and a fourth shadow channel. On `menu-temple` the table covers all 37 fragments and 12,383 vertices. The gold main pass (shader 34) sends v8.rgb × c[467].x and v8.w to TEX5. The binding names c[467] `g_basis3InGameScalar`. The settings writer at 0x123C1C prints this from record +0x7e0, and the title area's value is 6.99962. The same vertex program raises v4.x to `g_fBlendSoftness_fBlendOffset.y` before passing the layer mask to the fragment program.
+
+Uniquely placed geometry exports those RGB values through the shared baked-irradiance effect. Conversion to irradiance includes π because the shared diffuse BRDF divides by π. The environment scale follows changes of the active area's render settings. Repeated instances still share their prototype mesh. The original fourth channel's distance-dependent mix with the screen shadow and its light pre-pass normal terms are not reproduced. The temple gold material's alternate shader 40 samples `indirect.rgbmax` and `indirect.rgbmaxdelta` through TEX4 (v5.xy), reconstructing RGB × alpha × 10 + delta × 0.01. The default title geometry uses the vertex path above.
+
+Indoor levels without a rendered sky now provide their probe radiance to the shared reflection prefilter. A fixed menu samples its camera neighbourhood. Mobile cameras use the field mean. The resulting low-frequency reflection is a reconstruction from the SH9 field, not an original specular cubemap.
 
 Texture descriptors carry the source file name (`…/name-color.tga/….ndb`); materials are matched to their colour map by that name.
 
@@ -157,7 +180,8 @@ Task continuation records (subnode +0x28) are `{string, StringId}` slots: the pl
 
 ## Script animation
 
-- **`animate` / `wait-animate`:** `(animate object clip key value …)` plays a clip once on an object: a process (it plays on the process's spawner entities), a spawner name, or `player`. The level scripts use three keys: 2 (blend-in seconds), 4 (blend-out seconds) and 7 (a locator record from `get-ap-ref-locator`/`get-spawner-locator`). Other keys are ignored. `wait-animate` suspends the track until the clip ends.
+- **`animate` and `wait-animate`** accept a spawner, a process bound to a spawner, or `player`. For `self` (0xffb75566), PPU 0x710C58 uses the calling process's entity handle. PPU 0x2DCB18 copies ANIM payload +4 bit 0 into the playing state's loop bit. PPU 0x2EAD8C computes the period from clip-data +0x28 × +0x2c, the final sample index times seconds per frame. The adapter reads options 2 (blend in), 4 (blend out), 7 (locator) and 11 (force looping). `wait-animate` can resume at the end of the first pass while the loop continues (0x162640).
+- **SimpleActor** requests the art group's `idle` clip on its base layer (0x160428). In `menu-temple` this drives eight cloth banners and one vine. Fourteen pigeon spawners at the origin instead run `ss-play-anim-on-spawn`, whose begin block calls `animate(self, tag-symbol(anim-name))`. Their individual clips from `anim-menu` carry absolute joint trajectories on the common 19-joint pigeon rig.
 - **`get-animation-phase`:** `(get-animation-phase object)` returns the phase (0–1).
 - **`get-object-locator` / `get-ap-ref-locator`:** `(get-object-locator object)` and `(get-ap-ref-locator ? object)` return that object's locator record `{x, y, z, 1, qx, qy, qz, qw}`.
 - **Where clips come from:** the entity rig's packages, then the `pak22.txt` `actor` packages of the task's levels (`anim-train-wreck-climb` for the prologue cars). The clip is decoded for that rig's skeleton and played from a single-clip library.
@@ -186,12 +210,14 @@ Spawner (+0x40) points to a parent spawner; locators of children are in the pare
 
 ## Material layering
 
-`src/rsx.rs` decodes RSX fragment programs. The shader table is `MATERIAL_TABLE_1` +0x1c; each program stores its size at +0 and its microcode at +0x10, with instruction words half-swapped. Passes bind texture units through their parameter table at pass data +0x14: 16-byte records `{u16 register, u16, u32 class, u32 value, u32 name}`, with the count in the low half of word 2 and names in a package string pool. A record of class 0x0202 binds the k-th material sampler (sampler k + 1) to the unit in its high half. Class 0x0201 binds global buffers: the light pre-pass on 12/13 and the screen shadow. In `rock-to-snow`, rock is unit 2, mask unit 0 and snow unit 3. The recogniser follows weights as affine sums of the world normal's y (`TEX2`, from `v2 · c[8…10]`), the vertex mask (`COL0.x`, attribute 0x15) and texture channels, and finds two-layer blends:
+`src/rsx.rs` decodes RSX fragment programs. The shader table is `MATERIAL_TABLE_1` +0x1c; each program stores its size at +0 and its microcode at +0x10, with instruction words half-swapped. Passes bind texture units through their parameter table at pass data +0x14: 16-byte records `{u16 register, u16, u32 class, u32 value, u32 name}`, with the count in the low half of word 2 and names in a package string pool. For a sampler record (class low half 0x0202), +0 selects the texture unit and +12 selects the material sampler index. Several units can reference the same sampler. Class 0x0201 binds global buffers: the light pre-pass on 12/13 and the screen shadow. In `rock-to-snow`, rock is unit 2, mask unit 0 and snow unit 3. The recogniser follows weights as affine sums of the world normal's y (`TEX2`, from `v2 · c[8…10]`), the vertex mask (`COL0.x`, attribute 0x15) and texture channels, and finds two-layer blends:
 
 - **Slope:** `mix(top, side, saturate(1 − n.y))`. `trnwrk-snow-mod-cliff-cheap` puts rock under snow on the same UV (`TEX0 = v1.xyxy`). The `cliffwall-snow` and `snow-boulder` programs use a computed light grey on top (0.5 plus three saturated terms in gamma space). `trnwrk-tree-bark-cheap` carries snow on its bark.
 - **Height mask:** the side layer is weighted `saturate((mask.g − (1 + s)·m + 2s) / 2s)`, with `m` the vertex mask and `s` = `g_fBlendSoftness` (0.1). It appears in `trn-wide-mountains-snow/rock-to-snow`, 13 `ice-cave-temple` materials and the `menu-temple` gold and plaster blends.
 
 Shading follows the native passes: diffuse light from the pre-pass and probes, with specular only through a `…-spec-mask` sampler, so materials without one reflect nothing (the shared PBR environment reflection is off for them). The first non-placeholder `…-normal` sampler perturbs the normal; DXT5 normal maps hold X in alpha and Y in green (mean channels `(0, 136, 0, 139)`), DXT1 ones XYZ in RGB. Water binds an environment reflection map (`…-env-reflection`, 128² lat-long) that its program adds at 0.6 along the reflection vector over the scrolling colour; here a smooth specular reflects the environment instead.
+
+The title gold's main pass (shader 34 in `menu-temple`) interpolates two half vectors formed per vertex from the normalized view vector, geometric normal and sun direction. FP 0x0310 and 0x0380 take their saturated dot products with the shading normal. The log–multiply–exp pairs at 0x03e0 and 0x0460 raise both to the material exponent (194.5). The directional lobe multiplies the sun contribution and the other multiplies the placed light with an additional ambient-occlusion factor. Both have scale 1.33 on the six gold materials. A seventh material, `tmp-entry-statue-bag-of-kittens/01`, binds the same programs with scale 1.32. At 0x0410 and 0x04d0 units 5 and 4 supply the green-channel specular masks for the upper and base layers. The same height blend mixes both specular and albedo layers. All six title gold materials bind both units to their own sampler 4. The vertex and fragment instruction streams select the shared `layered_blinn` material. The normal prepass (shader 35) binds its sole normal map on unit 1. Instructions 0x0020–0x0120 convert the red and green samples to signed XY, reconstruct positive Z with a square root and normalize, including for BC1-encoded maps. The screen-light input uses the shared renderer's shadow evaluation. The tangent basis is regenerated from positions, normals and UVs.
 
 Pass 5 holds the albedo alone. Materials whose pass 0 binds none (`snow-ground-main-noblend`) take it from there.
 
@@ -205,4 +231,250 @@ The hang and climb clips locate the edge by `apReference` relative to `align`: w
 - `*menu-temple-render-settings-01*`: key 0.052, shoulder 2, toe 0.75, bias −2.6;
 - the train-wreck records: key 0.4–0.7, shoulder 0.42–0.6, bias 0.5.
 
-Render-settings regions belong to the `camera` category (0x89335b6e) and are tested at the camera's eye. The prologue's `regiongroup-train-wreck-climb-states-1` selects `#f8cd5e96`. Here the camera adapts with a constant compensation of 0.5 stops under the record's curve and bias: the menu matches the original at 0.46, while the record's key would blow out the prologue (`log2(0.7 / 0.18)` + 2.25 ≈ 4.2 stops). The native exposure modes (the caller of `sub_ABB33C`, mode 3 reading +0x638…+0x644) are not decoded, and the probe scale (2) was fitted on the menu. Regions that pick their record by script lambda (`train-wreck`) are not evaluated. The `:fog` group sits at 0x3d0, the only offset where every record's fields fall in their menu ranges. The menu temple's fog is warm (0.33, 0.31, 0.25) over 150 m; train-wreck's is blue (0.17, 0.31, 0.52) over 800 m above 260 m. It maps to the shared exponential fog: opacity `density` over `distance-range`, thinning over `height-range`. The native fog curve is not recovered. With fog the menu measures luminance p10/p50/p90 22/39/91 against the original's 21/43/104.
+Render-settings regions belong to the `camera` category (0x89335b6e) and are tested at the camera's eye. The prologue's `regiongroup-train-wreck-climb-states-1` selects `#f8cd5e96`. Here the camera adapts with a constant compensation of 0.5 stops under the record's curve and bias: the menu matches the original at 0.46, while the record's key would blow out the prologue (`log2(0.7 / 0.18)` + 2.25 ≈ 4.2 stops). The native exposure modes (the caller of `sub_ABB33C`, mode 3 reading +0x638…+0x644) are not decoded, and the probe scale (2) was fitted on the menu. Regions that pick their record by script lambda (`train-wreck`) are not evaluated. The writer prints `:fog` from 0x1b0 and `:sky-fog` from 0x3d0 (an earlier reading of 0x3d0 as the fog took the sky fog). The fog writer `sub_7587F8` turns the group into a Gaussian fog: opacity `density·(1 − exp(−(max((w − start)/range, 0)·max(1 − (y − height-start)/height-range, 0))²))` at view depth `w` and height `y`, with `density` applied only when the multiplier is at least 1; colour is linear (the menu temple's (2.6, 2.75, 1.5), start 10 m, range 25.7 m, density 0.2, a negative height range that thickens the fog upward). It maps to the shared fog's Gaussian model (`FogModel::Gaussian`: density 1/range, height falloff 1/height-range, negative allowed) with eye distance standing in for `w`; the floor-fog term `exp(−h²)` (`floor-fog-height-start`/`-range`) is not applied. Particles drawn additively are attenuated by the fog instead of taking its colour, as the godray program does (`colour × (F·ρ + 1 − ρ)`).
+
+## Particle effects
+
+`src/particle.rs` documents the descriptor layout. Trigger regions name the area's particle DC module with a `part-module` entry (`menu-temple-ingame10` → `part-menu`, `train-wreck-ingame10` → `part-trainwreck`, `part-trainwreck-climb`), and `PartSpawner` spawners place an `effect-group-desc` by its `particle-group` string, with `color` and `effect-scale` (vec4, property type 8), `alpha` and `sprite-scale` tags (`sub_7616E8`). Each `particle-effect-desc` (version 8) holds looping cubic curves, ramps (step, linear, ease-in, ease-out, cosine), an attribute table, a spawn and an update program for the 23-operation interpreter of the SPU particle job (`sub_12E0`, the RNG `rng·0x6255 + 0x3619` restarted from each particle's seed), the emission (+0xc8, a burst count with flag 0x4, otherwise particles/s), the render orientation (+0x4c: 0 camera-facing, 1 about spawner Y, 2–4 velocity, 5/6 the spawner's YZ/XZ plane, 7 its frame) and the emitter shape (+0xec: point with a lifespan mode, or a volume). Materials are `particle.pak`'s `MATERIAL_TABLE_1` (+0xc count, +0x20 records, record +0x18 `StringId`; pass data +0x30 the colour blend factors, +0x34 the alpha factors). Float parameters at or above 2⁶³ reference ramps and above 2⁶⁴ curves. Every descriptor of the 61 installed particle modules translates (`examples/particle_effects --check`). The menu's light shafts are 1-particle infinite planes (`menu-godray-barndoor` 8.5 × 16 m about ±1.2 m offsets; `-skinny-hres` 0.63 × 10.5 m), the dust 14 particles/s for 3–10 s, 0.03 m, from a 2.0 × 0.4 × 2.3 m box.
+
+The menu shaft material `godrays-fog/default` (0xd9a5e9e2) uses RSX pass 0, shader 0x1e. Its RGB is the sRGB-decoded diffuse times the interpolated vertex RGB and fog transmittance. The six scrolling world-space `fog-trans` taps, opaque-depth fade and vertex alpha feed the separate alpha output. Both blend operations add source and destination with unit factors. The particle build job (image 0xbb8900, file offsets 0x5ed4 and 0x6068–0x6250) scales and packs the four vertex channels independently. The quad twists its two scaled basis vectors in the placed emitter frame, including when the particle centre is already in world coordinates. Dust uses shader 0x23 and factors `ONE, ONE_MINUS_SRC_ALPHA`. Its vertex alpha comes from render map 5, destination 4, channel 3: the eight-byte binding selects ramp 3 although the named `alpha` attribute has no slot. The dust fragment program emits zero output alpha; its visible brightness still follows the render-map ramp.
+
+The cull job reads the pass from the low nibble at descriptor +0x48 (SPU 0xdc64–0xdc8c). Pass 3 resolves per particle by Euclidean camera distance into buckets 0, 1 or 2 (0xe078–0xe100). The active render settings supply mid and far thresholds at +0x49c/+0x4a0 through PPU `sub_76A230`; the temple values are 10 and 50 m. The sort job reads the same nibble (0x1b28–0x1b58). All six menu shaft types request pass 3; dust requests pass 4. PPU `sub_6B2B8` draws the low-resolution buckets before pass 4 and composites them once with `post-56.pak`'s `levels/post/particle-techs/Default`, RSX shader 0x92, factors `ONE, ONE_MINUS_SRC_ALPHA`. Source RGB remains independent of coverage. The adapter applies the six `fog-trans.g` world-coordinate samples (material scroll 0, 0.075, 0; scale 0.35) and renders the title shafts with independent additive RGB. An experiment applying the shared full-resolution coverage composite to these shafts exposed dark quad boundaries against the temple. The native low-resolution target's per-material channel writes and prior contents require further evidence before enabling it on this material. The original adaptive lower-resolution targets and depth-directed upsampling, the exact radial soft-depth factor, floor fog and the random dust atlas frame remain open.
+
+## Navigation, splines and cover
+
+`src/nav.rs` documents the layouts. `NAV_MESH_1` meshes hold up to 255 clockwise (x, z) polygons with per-edge neighbours, a lookup grid and links that pair meshes by `StringId` (a link polygon copies the partner's pre-link polygon). The path search follows `NavControl::PathFindPs` (`sub_2AEF88`): `FindPoly` with a 2 m vertical tolerance, A* with successor nodes at the closest point of the shared edge, `g + |step|`, `h = |goal − p|`, 300 open nodes. `ice-cave-temple-ingame10`'s rescuer route `ict-rescuer-5a` → `continue-rescuer-…-cp-2` is 15.13 m. `SPLINE_TABLE` records are uniform Catmull-Rom (linear with flag 2 or two points, closed with flag 1), lengths by Gauss–Legendre quadrature and 31-entry arc tables (`sub_36480`); `train-wreck-climb-fg-ingame10`'s curved splines measure 5.748, 2.954 and 13.795 m as stored. Their points are in the level frame and follow a moving parent spawner. Cover points come from `FEATURE_DB_2` corners at login (`sub_197F10`). `LEVEL_OFFSET_1` (level +0x20) offsets nav meshes, splines, features and collision; the installed train-wreck and menu levels store zero, `ice-cave-temple` (0, 0, −300).
+
+| Native | PPU | Semantics |
+|---|---|---|
+| `spline-locator-at-distance` | 0x1666f8 | `(spline, distance)`: a locator at the point facing along the tangent |
+| `spline-distance-locator` / `spline-distance-spawner` | 0x165be0 | `(spline, locator/spawner)`: arc distance of the closest point (sampled here) |
+
+## NPC agents
+
+The NPC natives (PPU 0x221000–0x22E200, `src/ss_npc.rs`) look the NPC up in
+the NPC manager (`sub_1E2968`, live NPCs only); without a name they use the
+calling process. Failures print the original message and return 0. State
+lives in `src/npc.rs`:
+
+| Native | Native field / rule |
+| --- | --- |
+| `npc-set-accuracy-multiplier` | Npc +0x26E4 (default 1.0); returns 1 when found |
+| `npc-enable-shooting` / `npc-set-shot-damage-multiplier` / `npc-set-zone-update-method` / `npc-disable-flinch` | `m_pConfiguration` (+0x2660): +0x30 bit 29 = shooting disabled, +0x38 float, +0xCC word, word 0 bit 58 cleared |
+| `npc-add-skill` / `npc-remove-skill` | configuration +0x20 bit mask |
+| `npc-set-in-combat` / `npc-set-preoccupied` / `npc-in-combat?` | `m_pKnowledge` (+0x2664) state +0x1450: 4 combat, 1 preoccupied (`sub_1D6580`, `sub_1BB62C`) |
+| `npc-override-contact-status` | argument 0/1/2 → contact status 1/2/3 (`sub_1D6748`) |
+| `npc-prefer-target` | knowledge +0x1190 |
+| `npc-set-demeanor` | 1 and 2 select those demeanours, others 0 (`sub_1A3EE4`) |
+| `npc-set-zone-*` | two 32-byte zones at Npc +0x2680: radius +0, y-threshold +4 (absolute values); a marker spawner's tags 0xA28A0AEC/0xAC43D55D apply when ≥ 0 and set update method 3 |
+| `npc-set-can-die` / `npc-set-can-be-hit` | health component (+0x15C) vtable +0x4C; can-be-hit also sends `ignore-all-fire-no-blood` with the inverted flag |
+| `npc-set-ignore` / `npc-mark-as-defunct` | targeting bit 14 / Npc +0x1858 bit 42 |
+| `set-object-faction` | factions 0–11; others are invalid (`sub_85A40`) |
+| `npc-is-player-in-front?` | player within 2 m and unit offset · forward ≥ 0.5 |
+| `broadcast-event-to-npcs` | event and arguments to every manager slot's process |
+| `npc-move-to-spawner` (npc spawner [motion] [goal]) | motion 0 walk, 2 sprint, else run (codes 1/5/3); goal 1 stop-and-face, 2 continue, else stop; the spawner's 0xA28A0AEC tag is the arrival radius |
+| `npc-move-to` (npc point [motion]) | run by default; both fail "off the nav mesh" without a nav path |
+| `npc-turn-to`, `wait-npc-bind`, `npc-unbind`, `npc-use-scripted-ap`, `wait-npc-leave-scripted-ap`, `npc-use-closest-cover` | orders of the scripted skill (skill 2, `sub_2A10B0`); the AP spawner must be of type `action-pack` |
+
+The `wait-` forms suspend the track until the order completes. Speeds,
+turn rate and the immediate bind are not native (the skill moves by clip
+root motion).
+
+## Player and utility natives
+
+| Native | Native rule |
+| --- | --- |
+| `player-disable-brutal-melee`, `set-player-invincible`, `player-force-light-combo-tutorial`, `set-player-infinite-ammo` | script settings (`sub_15F480`/`sub_15F8AC`, priority 100) ids 0x8E83955A, 0xA707046C, 0x0892FFA1 and the variable at 0xF5041A; an override lives 9 frames after each call (`sub_15E628`), so scripts repeat them per frame. `Runtime::setting` reads them |
+| `player-has-weapon?` / `give-player-weapon` (weapon [ammo]) | the inventory at player +0x388 (`sub_2CE6D0`); ammo −1 is the weapon's full load; giving a held weapon only sets its ammo |
+| `player-in-state?` | asks the player process (event 0x27807427) for its state class; the controller reports `Normal`, `Falling`, `Edge`, `EdgeClimbUp` or `JumpAcross` |
+| `player-in-combat?` | the global combat flag (`sub_7E8748`); here any NPC in knowledge state 4 |
+| `kill-player-no-anim` ([ragdoll] [death-cam] [delay]) | defaults false, true, 1/15 s; returns 1 with a player |
+| `player-set-prone-mode` | the prone settings record (player +0x2190) |
+| `get-joint-angle-diff-from-bindpose` | degrees (× 57.29578) between a joint's local and bind rotations |
+| `jump` (label) | sets the track's next entry to the label's (`sub_7DACBC`); the lambda continues |
+| `wait-until-frame` (frame) | waits until frame/30 s after the state began |
+| `group-count` / `group-at` | entity groups; the built-in groups 0x37665F0E, 0xFE8E71E9 (type 0x88DBCF2F), 0x49E5675B (Villager), 0x1A4EB1EF (0xD86D38AA), 0xAB7A1939 (Soldier) and 0x26D8AC33 (all) count live NPCs (`sub_A0E58`) |
+| `string<-string-id` / `print-symbol` | the `StringId` table name; ids it lacks read `(#f)`, a null id `(null)` |
+| `get-difficulty` | the profile's difficulty (+0x1DE0; 2 in multiplayer); 1 by default |
+| `random-integer` (n) | ⌊random-float × n⌋ |
+
+## Object natives
+
+`src/ss_object.rs`. A process name stands for its spawner and `self` for the caller's.
+
+| Native | Native rule |
+| --- | --- |
+| `wait-spawn-entity`, `spawn-entity-at` (name locator), `wait-spawn-entity-at` | `sub_150008`; spawning completes in the frame here, so the wait forms do not suspend |
+| `entity-auto-spawn-once` | the spawner spawns once (`sub_7E5CC`); 1 when it exists |
+| `select-best-schema-spawner` (spawner index) | the existing spawners named by tag `schema-spawner` (hard/crushing lists 0xD25696B0/0x931A2C11 only in multiplayer), `index` modulo their count |
+| `make-inert` | the caller's object stops (vtable +0x94): no collision, no script clip |
+| `look-at-object` (character target attach [blend]) / `clear-look-at` | 1 when both objects exist |
+| `set-mesh-visible` (object mesh on?) | exactly three arguments |
+| `camera-shake` (type amount [name]) | 0x94F866AC stops shakes, 0xCF489DC4 a procedural shake (`sub_36611C`), `grenade-shake` plays camera clip 0x7F36E1FE (`sub_3669C8`) |
+| `set-collision-layer` | the layer index of the name (`sub_377F48`) |
+| `get-object-health` | breakables 0x8B7D6F1A: hit points / maximum; characters: health component vtable +0x3C; `RailVehicle`: +0x1B4 |
+| `set-animation-speed` (object speed [layer 6]) | event 0xAF4A581F; the played clip time stays continuous |
+| `spline-activate` (spline on?) | flag bit 61 marks the spline inactive; 1 when found |
+
+Further natives: `enable-`/`disable-nav-blocker-object` and `block-`/`unblock-nav-poly-under-object` set the blocked flag (0x02) of the nav polygon under the object (`sub_F44D0`, `sub_F4348`); `remove-`/`regenerate-cover-action-packs-from-object` (`sub_F8B80`, `sub_F94A0`); `disc?` compares the `-disc` command-line id at game state +0x1DA0 (unset on the retail disc, so `e3` is false); `is-fma` reads the flag byte +0x1DC5; `sub_15F480(owner, variable, value, priority)` overrides a setting variable: `allow-camera-cut-compensate` has its own owner sid (0xFAA7265B, the key here), while `set-ragdoll-flow` and `player-force-hard-land` share the owner `script` (0x4D95EDB1) and are keyed by their variables 0xE14CB0 and 0xF504F1 (the hard landing holds for 9 frames and makes the next fall landing `fall-land-hard-*`); `weapon-set-reset` copies the 80-byte `weapon-set` `*player-starting-weapons*` (four 16-byte slots `{name, weapon, ammo, 0}`, `player-settings.bin`) over the saved set (`sub_7E84CC`), which here replaces the inventory; `game-task-graph-login` logs a graph in (`sub_7E4518`); `update-task-menu` marks the chapter menu for rebuilding (`sub_7EC0F8`).
+
+## Dialogue
+
+`vox.bin` (`src/vox.rs`): `vox-info` records (0x30 bytes): +0x00 id, +0x18 the default speaker, +0x20 track count, +0x24 tracks. A track (16 bytes) is `{speaker character, flags, line count, lines}`, keyed by a character (`drake`, `soldier-a`, …) or `any`; a line (24 bytes) is `{name, 0, 0, flags, id, flags}` naming `sound1/speech/english.psarc/<name>.xvag`. 24,311 of the 24,330 line names on the disc resolve to files (19 are empty).
+
+`say` (object vox [distance] [distance] …) posts event 0x13011B9C to the object's vox controller (`sub_14E790`) and returns 1 when it plays; `wait-say` also waits for the line to end, or one second when nothing played (`sub_14EBD8`). `stop-speaking` (event 0x6F437411) and `is-speaking` (event 0xEC6D8062) need an existing object; `say-pre-roll` takes exactly two arguments (`sub_32B5A8`). Lines play through the host's voice bus: XVAG PS-ADPCM converted to WAVE, decoded by the host's audio workers.
+
+## Sound effects
+
+`src/sound.rs`. `audio.bin` records of type 0xEE0BFF2F are `{id, Scream name, flags, class, …, half-float parameters}`; `play-sound` (name [volume 1] [pitch 0]), `play-sound-at-position` (name point [volume] [pitch]) and `play-sound-at-joint` (name object joint [volume] [pitch]) start a sound process for the record (`sub_138650`) and return its id; `stop-sound` (id) ends it (`sub_7092F0`, `sub_7095F0`). `set-mixer-override` selects a mixer snapshot (`sub_2F04B8`); `cache-sound-stream` prefetches a stream (`sub_2FA2E0`); `sync-audio-meta-data`/`sync-vox-meta-data` reload the tables (`sub_3037B8`, `sub_32FD08`).
+
+Scream banks (`sound1/banks.psarc`): `{3, section count, (offset, size)…}`; section 0 is the `SBlk` block (magic stored `klBS`, version 4), section 1 the samples. `SBlk` +0x14 sound count, +0x18 grain count (high half), +0x1C sounds (12 bytes: volume, …, +4 grain count, +8 first grain offset), +0x20 grains (8 bytes: `command << 24 | data offset`, delay), +0x34 grain data, +0x38 name table (`{bank name[8], buckets, strings offset}`, then 16-byte `{string:u32, hash:u32, bucket-head:u16, next:u16, sound-index:u16, pad:u16}` per sound). Grain command 1 plays a tone: 24 bytes ending in the sample offset and size; command 5 plays another sound — by name when the word at +0xC is −1 (name at +0x14), else by the index in byte 8. Tones are raw PS-ADPCM (VAG loop flags 0x04 start, 0x02 repeat) or MP3 behind a 0x80-byte header `{1, codec 3, …, +0x0C rate 48000, …, +0x34 data size}` (MPEG-1 Layer III, 48 kHz, 288-byte frames).
+
+On the disc, 182 banks hold 4,792 sounds and 12,806 tone grains (2,297 MP3). Of 3,966 audio records, 3,373 name a bank sound. The sound index at +12 forms a permutation in all 182 banks; in hud.bnk, +8 has 232 distinct values for 359 sounds.
+
+The bank tone `hud.bnk/drake-impact-foot` carries extended PS3 VAG predictor indices 5, 6 and 9 in ordinary frames. All eleven extra indices (5–15) occur before the end marker somewhere on this disc. Flag 1 ends playback after the final samples; flag 7 is a silent pad. The shared decoder represents the extended coefficients in units of 1/256, retaining its existing rounded accumulation. [Extended predictor table and frame semantics in vgmstream](https://github.com/vgmstream/vgmstream/blob/025860b137a392e017942c078161b67a25bdc016/src/coding/psx_decoder.c).
+
+Player animation effects use the ARTGROUP_DATA pointer at +0x10 in `proto-eff.pak`. A clip table contains triples of clip SID, cue count and cue pointer (PPU 0x7C624). Each cue contains the effect SID, authored frame, tag count and tag pointer (0x7C5E8–0x7C600). The on-disk count includes the frame already stored in the header. Tags such as name, joint, volume and type occupy 8 bytes apiece. The installed config has 244 mesh audio profiles (`mesh-audio-config.bin`). The dispatcher at 0x30CBF8 passes direct sound IDs through, formats gear sounds from the mesh gear prefix, and uses 0x30B0E8 to combine the character prefix, contact name, PAT surface and mesh suffix for foot and hand effects. The adapter follows the presenting player's primary clip across authored 30 Hz cue frames and self-loops. Its contact probes use the support or held edge; articulated per-joint contact and the original blend-limiter policy remain unverified.
+
+## Vehicles
+
+`src/vehicle.rs`, `src/ss_vehicle.rs`. The tank natives are registered at run time (`sub_83BF50` calls `sub_1538C0(slot, &opd, "DcTank…", script name)`; `native_names.rs` now carries these addresses) and post command events to the tank process through `sub_83AED4`, which checks the argument count against each native's range (`tank-teleport` 2, `tank-30cal-fire-at-location`/`-object` 2, `tank-30cal-cease-fire` 1, `tank-move-tracking-object` 3–6 `(tank object min max speed accel)`, `wait-tank-move-to` 2–4 `(tank position speed accel)`, `wait-tank-fire-at-object` 2–3 `(tank object pause)`). Tank hit points are process +0x1040 and their maximum +0x1044; `tank-set-health` clamps (`sub_832808`) and 0 destroys the tank (vtable +0x118). The helicopter natives find the heli process (`sub_808BC0`) and write: aim point +0x240 (radius) with the object handle +0x244/+0x248 cleared; target object handle +0x244/+0x248 (default `player`); firing state +0x2EC and enable +0x2CC (both default true); MG stats burst +0x2E4 (20), spread +0x2D8 (0), +0x2D4 (1.0), +0x2DC (5.0); base pitch +0x31C in radians from degrees. `heli-enable-wind` is script setting 0xC28245EB held 30 frames. The tank aim and fire natives are `sub_83AED4` commands with their argument ranges and events: `tank-aim-forward (tank)` 1 / 0x1348E62B, `tank-aim-at-location (tank position)` 2 / 0x9F55DAFF, `tank-aim-at-object (tank object)` 2 / 0x1583C2B2, `tank-fire-at-location (tank position [pause])` 2–3 / 0x62B2F34F, `tank-move-to (tank position [speed] [accel])` 2–4; the wait forms (`sub_83B6C0`) take the same commands (the fire form 2–4 arguments) and end on event 0x6E9B6EF2. `tank-fire (tank)` needs exactly one argument and sends event 0xD310256D. `in-front-of-tank? (tank object)` compares the object's offset with the tank's forward axis. `heli-fire-missile (heli target [delay] [flag])` launches through `sub_803D10`; its wait form also waits for the missile. `heli-animate-gun` and `heli-set-hover` (heli [on]) set flags +1133 and +1132 (default on).
+
+## Game-state natives
+
+`src/ss_misc.rs`: `spawn-explosion` (locator type …, `sub_EE608`); `c-spawn-npc` (spawner [at-spawner], `sub_80E00`); `npc-collect-one` culls one NPC when more than ten live (`sub_2231A8`); `grenade-director-enable`/`-disable` (player +0x20B0, single player only); `set-table-shader-material-values-param` (table t) blends each 20-byte `{material, parameter, components 1|3, from, to}` entry to `(1 − t)·from + t·to` (`sub_145720`); `set-character-wet-mask-value` and `set-state-character-accumulates-snow-from-sky` (+0x4E1) write the character weather object; the journal page is game state +0x1F1C (`journal-set-page` stores page − 1 for pages from 2, `journal-clear-page` −1); `grab-rope` sends the grabber event 0x37DDF093; `hide-hud` sets HUD +0x64D; `spawn-message` (`sub_D45C4`); `kill-all-breakables` (`sub_70F788`).
+
+Further natives (`src/ss_misc.rs`): `set-render-settings` (name [name blend]) applies a `render-settings` record at priority 140 (`sub_12A7D0`) or a field-wise blend of two (`sub_127BA4`), returning 1 when the records exist (the lookup table is 0x30DD9F2D, or 0x9EC6D522 while an FMA plays); `set-render-settings-defaults` returns to the regions' choice. `from-ups` (value dt) is `value·dt` (PPU 0x2DB580) and `from-ups-no-dt` multiplies by the frame time (`sub_46938`). `fma-request-part-module` loads a particle module (`sub_76CFC0`); `kill-part-spawner` needs a `PartSpawner` (0xA51C3C09) and sends it event 0x188467CC. In single player `sub_4466F4` (network game) is false, so `net-is-host` and the coop id/task natives return 0. `event-sender`/`event-sender?` read the sender of the event being handled (`sub_84DF4`, `sub_846A8`); `get-state-time` counts 1/300 s ticks since the state began (`sub_7D7318`); `wait-until` waits until that many seconds into the state; `get-self-id` is the `self` object's id word (+0x4C).
+
+### Particle motion
+
+The spawn and update programs never write `posX..Z`/`velX..Z`: birth velocity comes from the emitter shape and motion from the force nodes, integrated by the SPU update job. The shape and node fields are Maya emitter and field attributes exported in order. Point shape (`#1d9d708e`): +0x04 mode (0 omni, 1 directional), +0x30 direction, +0x40 speed, +0x44 speed random, +0x48 spread (fraction of 180°), +0x4C/+0x50 minimum/maximum distance. Volume shape (`#aee75cf5`, read by the SPU function at 0x7B38: a vector at +0x40 and seven curve-capable scalars +0x50..+0x68): direction +0x40, speed +0x50 (a multiplier — 561 volume emitters keep the Maya default away-from-centre 1 with speed 0 and stay still), speed random +0x54, away-from-centre +0x58, away-from-axis +0x5C, along-axis +0x60, around-axis +0x64, random direction +0x68. Nodes `{kind, 0, magnitude +0x8, …, max distance +0x10 (−1 unlimited), position +0x20, …, direction/frequency +0x50}`: kind 2 drag, 3 gravity (9.8 along (0, −1, 0) on the disc), 5 radial about a position, 8 turbulence (+0x50 frequency). The menu dust has speed 0 and moves by drag 3, gravity 0.5 along (0.2, −1, −0.2) and turbulence.
+
+## Combat
+
+`src/combat.rs`. `weapons.bin` maps weapon names to `weapon-def` records: +0x28/+0x2C/+0x30 the fire, reload and empty sound names (`p-fire`, `ak-fire`), +0x34 the weapon art group, +0x50 the shell-ejection effect, +0x54 the shell sound, +0x8C the muzzle-flash effect, +0x08 automatic, +0x0C class (0 pistol, 1 rifle, 2 shotgun), +0x14 seconds between shots, +0x18 clip, +0xE0 bullet, +0xE4 pellets, +0xE8 pellet spread (degrees). `ai.bin` maps archetype names (the spawner tag `archetype`, e.g. `medium-mg-burst`) to `ai-archetype` records: +0x10 vision range, +0x14 class name, +0x18 damage class (`light-class`, `medium-class`, `heavy-class`, `armor-class`, `sla-class`, …), +0x3C hit points, +0x50 `ai-weapon-skill` (+0x00 weapon, +0x28/+0x2C pause between bursts, +0x30/+0x34 shots per burst). `damage-settings.bin` `*weapon-damage-settings*` maps weapon → damage class → boxed `int32` hit points per bullet. `dda-settings.bin` holds `{low, mid, high}` triples per difficulty (normal 2.5/5/8). On the disc: 42 weapons, 133 archetypes, 83 weapon skills, 349 damage entries. Other soldier spawner tags: `character-variant`, `starting-gun-state`, `combat-behavior`, `starting-demeanor`, `vision-set`, `patrol_route`, `investigate-radius`, `collision-settings`, `prop-set`, `inert`, `DontAllowHide`.
+
+### Feature flags
+
+The debug printer `sub_62EC50` names the feature flag bits. Edges: `EdgeNoSwing` 0x1, `EdgeCanStand` 0x2, `EdgeCanHang` 0x4, `EdgeResistWalk` 0x8, `EdgeCanUseLowCover` 0x10, `EdgeLadder` 0x20, `EdgeNoJumpAim` 0x40, `EdgeForeground` 0x2000, `EdgeLoop` 0x4000, `EdgeDummy` 0x8000. Corners: `CornerHandPlaced` 0x1, `CornerLowCover` 0x2, `CornerCanStepOut` 0x4, `CornerPeekLeft` 0x8, `CornerPeekRight` 0x10, `CornerPeekOver` 0x20, `CornerNoPlayer` 0x40, `CornerForeground` 0x2000, `CornerIsActive` 0x8000. (The earlier reading of corner 0x20 as wildfire cover was wrong: it is peek-over, i.e. low cover.)
+
+## Water
+
+`WATER_DATA` package items (`src/water.rs`): +0x4 count, +0x8 records of 0x70 bytes: +0x1C surface plane normal, +0x28 plane constant (`n·p = d`), +0x2C bounding box minimum, +0x38 maximum. `dig-02-ship-water` holds six bodies (the first level at y = −103.5, the second tilted, normal (0.038, 0.999, −0.0096)).
+
+## HUD
+
+`hud-settings.bin` holds 32 `hud-button` records (`src/hud.rs`): `{x, y, w, h}` floats on the 1280×720 screen, +0x28 a text catalog key (`EXPLOSIVE_1`, `HINT_HOLD`, `OBJECTIVE`, …), +0x30/+0x34 text offset, +0x38 RGBA colour, +0x48 an array of material paths (`general/hud/buttons/circle-button-pulse-small/Default`). The materials are in `pak22/hud.pak` (`MATERIAL_TABLE_1`, lowercase `…/default`): pass 0 holds a colour texture and a grey mask. `display-button-hud` (element) shows an element (`sub_8A26D0`); `hide-hint` clears the hint and sets script setting 0x01827BE9 (`sub_14209C`).
+
+## Splines, trains and rail vehicles
+
+`src/follow.rs`, `src/ss_rail.rs`. Game objects that can track splines hold a tracker at object +312 (`sub_71124C`): `set-spline-follow-speed (object speed [immediate])` writes the target speed +0xD8 and, with the third argument, the current speed +0xDC (clearing +0xD4); `follow-spline (object [spline])` calls the tracker's first virtual with the spline (none detaches); `set-spline-follow-distance` writes +0x38 then recomputes (`sub_16842C`); `wait-spline-distance (object metres)` waits until the object is that far along (no wait when already there or off a spline); `transfer-to-spline (object spline [mode 1|2])` sends event 0xF5157C98; `get-spline-length` is `sub_343FC`. Train cars are process type `TrainCar` (0xDFDDF753): `train-set-speed-mph (head-car mph [immediate])` multiplies by 0.44704 and sets the target (`sub_7F6EE8`) or current speed (`sub_7F6DF8`); `train-set-acceleration` writes +916 on every coupled car (links +1676/+1680); `train-spawn-on-track (spawner car offset [exclusion-region]…)` places the spawner at the car's `train-get-spline`/`train-get-distance` plus the offset unless it falls in an exclusion region (`sub_115EE0`, 0.1 m). Rail vehicles follow rail movers kept by the manager at 0xFE2CDC (`sub_821DC0` by index): a mover's speed is +0x14 (m/s; `rail-set-mover-speed (speed [mover])`), its follow distance +0x1C and followed object +0x20 (`rail-set-mover-follow-distance (metres [mover] [object])`, `sub_8212B4`); `rail-activate-mover (index [spline])` defaults to `main-mover-spline-1`; `rail-set-speed (vehicle fraction [immediate])` takes a fraction of the vehicle's maximum (`sub_80EBA0`, derived from the mover's speed; logged as mph × 2.23694).
+
+## Player settings, pad buttons and player requests
+
+`src/ss_player.rs`. `sub_15F480(owner, variable, &value, priority, …, &extra)` overrides the variable for nine frames plus `extra` ticks; `FLAG_SETTINGS` lists the 26 natives that set a flag variable to true (addresses resolved from the TOC: `player-disable-jump` 0xF504E4, `player-disable-cover` 0xF504EA, `player-no-reload` 0xF5041C, `player-hide-weapons` 0xF50536, `player-disable-roll` 0xF504E9, …). `set-player-max-fall-height (metres)` is a float override (`sub_15F934`) of 0xF5050C, default 8 m; `player-force-aiming-time (seconds)` holds 0xF503FE for `seconds × 300` extra ticks; `set-reverse-jump-enable (on)` writes 0xF50495; `set-reload-pistol-if-empty (on)` writes 0xF5049A persistently (`sub_15F8AC`). `sub_137B28` translates libpad's digital buttons into the bits scripts see: up 0x1, left 0x2, right 0x4, down 0x8, L2 0x10, R2 0x20, cross 0x40, L1 0x80, R1 0x100, square 0x200, triangle 0x400, circle 0x800, R3 0x1000, start 0x2000, select 0x4000, L3 0x8000; `pad-get-info` returns held, pressed and released words in that order. `kill-player` sends event 0xC888CE24 and `fall-to-death (flag value)` event 0x9C13A939 to the player; `set-player-health`/`get-player-health` call the health system at player +348 (virtuals +0x10 and +0x24, whole hit points); `get-player-speed` is the length of the horizontal velocity; `player-turn-to (point)` is `sub_5794C0`; `set-move-mode` selects a `*player-move-modes*` entry (108-byte records, `sub_644BC0`). The start-phase natives (`calc-start-phase`, `-range`, `-max-frames`) match the player's two foot channels (sids 0x14645816, 0x219592F1) against the clip (`sub_4F5468` → `sub_4F4DD0`).
+
+## Further NPC and object natives
+
+`set-object-health (object fraction)` sets hit points to `fraction ×` the health system's maximum (virtuals +0x28, +0x10; NPCs only). `wait-npc-use-closest-cover (npc [threat] [radius])` runs the cover skill (`sub_299C14`); `wait-npc-use-scripted-ap`, `wait-for-npc-not-busy` wait on the scripted skill. `translate-y-loop (object speed min max)` moves the object up by `speed ×` the frame time per call and back to `min` past `max`. `attach-flashlight (object joint index r g b …)`, `turn-on-flashlight (object on)` and `kill-flashlight (object)` manage a light on a joint. `shut-up (object [seconds])` stops the speaker and mutes it; `suppress-idle-speech (seconds)` mutes idle chatter. `swap-entity (process spawner)` kills the process's object and spawns the spawner.
+
+## Remaining script natives
+
+Handlers listen for the `Attack` event (0x0539335E; found as the event of the handler blocks whose lambdas call these queries). Attack events carry an attack record as their first argument (`sub_81ADC`: +4 attack type 0–8, +8/+12 the source process handle checked against +0x38, +24 damage); `event-attack-type?`, `event-attack-source?` and `event-object-damage` read it. `make-vector (x y z [w])` allocates 16 bytes, defaults 0 and w 1 (`sub_910094`). `pow-float (x)` is `sub_ABB33C`. `facing-point? (frame frame)` asserts two arguments. `set-rain-state (state)` goes to the weather system (`sub_84F8E0`) and `set-time-to-dry-period (seconds)` to `sub_379244`. The multiplayer natives see no network game in single player (`sub_4466F4`).
+
+## Free ropes
+
+Free ropes are `ProcessFreeRope` (0xAAF85EAD) spawners hanging from the spawner position; the art group names the length (`rope5m`, `rope8m`). Their tags include floats 0xA7527A3B (2.0, 2.5, 5.0 on the disc) and 0xD712F161 (1.0) whose meanings are not decoded. The player's rope states are `free-rope-grab`, `free-rope-idle`, `free-rope-swing-{mid^front,mid^back,front^mid,back^mid}` and `free-rope^jump-long`; overhead bars use `ledge-overhead-swing-enter`, `ledge-overhead-swing` and `ledge-overhead-swing-jump`; wall jumps `wall-jump-ant-90` and `wall-jump-90-long-jump`.
+
+## Hints, wall ropes and events to native processes
+
+`Hint` spawners (process type 0x9711BC65) are native processes. Their tags: `message-type` (the HUD element, `*hud-hint*` 0xD38744BD: the triangle-down button with `HINT_HINT`), `message` (the text key, `HINT_MOVE_PLAYER`, `HINT_X_JUMP`, …), `on-timer`, `display-time-initial`, `display-time-repeat`, `repeat-time`, `repeat-count` (−1 without end), `off-leave-region`, `dpad-activate`, `category`, `vox`, `vox-speaker`, `contextual-look-object`/`-spawner` and `camera-entity-fade-time`. Scripts drive them with events: `turn-on` (0x93F72B34), `turn-off` (0xE31EE130) and `reset` (0xD8B09E0C); `hide-hint` hides the shown one. The same `turn-on`/`turn-off` events switch script dynamic lights (`fx-lit-…`), and `disable-object-features` (0x0CEB848A) removes an object's climbing features. `WallRope` spawners (0xF9CB4287) hang from their position with tags `Length` (0xFDC4BC55, metres), `disable-swing`, `physStartIndex`, `physJointSpacing`, `physStartUnusable`, `physStartInactive`, `spawn-task` and `spawn-sub-task`; `ProcessFreeRope` adds `play-idle-swing-anim`, `grab-dist-from-bottom`, `no-hang-from` and `no-features`.
+
+## BCAS20097 movie and music playback
+
+The 47 task-film resources in `movie1` use elementary MPEG video and separate
+soundtracks. The unlocalized `sce-ndi-logos` mix is in `sound1/streams`. The
+other 46 same-stem mixes are in `sound1/speech/english` on this disc.
+`start-movie-audio` (0x13C5E0) passes the C string and signed second argument to
+0xD919C and returns zero. The helper starts the stream once and retains the
+offset at +0x1A0. The movie update at 0xDACB4 reads the audio clock and subtracts
+the offset for picture timing. Task entry reuses a matching prestarted voice.
+The engine projects the six encoded planes to stereo using their XVAG speaker
+roles. The logo and story film mixes put the centre channel on different planes.
+
+The menu subnode points at its audio settings at +0x2C. Slot +0x0C of those
+settings selects music-settings record 0x824AFBB3. Records of type 0x40A43830
+contain a selection mode at +0, four previous indices starting at +0x98,
+and an entry count and pointer at +0xA8/+0xAC. Each eight-byte entry has a
+filename pointer and a binary16 dB adjustment at +4. The menu mode starts on
+entry zero, `81_UNCH2_NatesTheme`, at −8 dB. Script native
+`play-music-stinger` (0x13BA68) passes a record ID to 0x319F78 and returns
+zero. Cue selection follows 0x319598. CrySirror uses its own deterministic
+random sequence. Native mixer snapshots, layered adaptive transitions and the
+exact sub-frame timing of the two scripted flashback handoffs remain unverified.
+
+
+### Wall-rope traversal (BCAS20097 01.00)
+
+The edge-to-rope requests in `anim-player.bin` are 0xCE340538 (right) and
+0xB1FB62DF (left). The reverse requests are 0x08FDB8EC and 0x7732DF0B.
+Each plays two clips in the same align frame, then automatically enters
+`wall-rope-idle` or `ledge-grab` with a 0.4 s fade. The right-hand pair in
+`proto.pak` moves the root horizontally by about 0.49 m and vertically by
+0.47 m. The player fits this trajectory to the selected world-space grips.
+
+`sub_6A4618` requests 0x668C107F on a swing reversal. The turn's auto
+transition returns to swing with a 0.5 s fade. `anim-proto-ropes.pak` holds
+the run, walk, turn, release and catch clips. The movement direction feeds
+the mirror lambda at instance +0x1C. The turn uses its inverse. Absolute
+tangential speed drives the run/walk blend at info +0xDC between 1.6 and
+5.0 m/s. The portable pendulum retains its own pump and damping constants.
+
+For a parallel edge, `sub_7058CC` tests the wall normal (0.7), lateral travel
+against the normal (0.3), and grab height against horizontal distance.
+`sub_705634` sets the targeted jump duration using horizontal travel and
+height with gravity 10 m/s². The catch begins at the target edge transformed
+by the clip's action-pack reference and initial align. The adapter samples
+the resulting arc, checks it against solid geometry and completes the catch
+through the native animation table. It currently searches nearby collision
+edges and uses ray segments for clearance. Exact native candidate generation,
+the swept-volume test and the perpendicular catch variants are outside this
+parallel-edge implementation. A release with no selected target enters
+`wall-rope-jump-miss` and carries the swing tangent into airborne movement.
+
+### BCAS20097 title text
+
+The retail descriptor `PS3_GAME/USRDIR/data/fonts/main.fnt` names Adelon-Serial
+DB, bold, size 42, line height 42 and baseline 34. Its 204 Unicode glyphs
+and 621 kerning pairs refer to the 256 × 128 `main_00.tga` VRAM descriptor
+in `build/main/misc1/debugrenderingf.pak`. The packed mask values 1, 2, 4, 8
+select alpha, red, green, blue of the decoded surface with Y inverted. In
+that orientation every glyph's outer texel border is clear. The English
+catalog string “Press the START button” advances 324 pixels at native size
+and “New Game” advances 160. Title text uses the shared retained image-glyph
+path with per-character offsets, advances and pair kerning. The disc also
+provides Japanese, Korean, Chinese and Russian menu font descriptors.
+
+The PPU root-page path in `sub_4196E8` requests drawable type 8 aligned to
+horizontal centre and top. `sub_42EC60` gives it a 1024 × 256 rectangle.
+`sub_426C40` computes the alignment and `sub_429720` case 8 adds 80 pixels
+to Y before drawing material slot 0. This yields (128, 80) at 1280 × 720.
+`sub_428558` populates slots 0 and 1 with the logo and edge materials. In
+a user-supplied video frame, the best correlation between the English disc
+logo and the normalized capture was 0.963 at (128.84, 79.37), with scale
+(1.002, 1.006). The root prompt and legal notice use measured tracking,
+line spacing, neutral tints and downward shadows from the same English frame.
+Their exact native colour constants and other locales' visual layout are
+unverified. Submenu coordinates and focus styles have independent layout.
+
+The menu drawer loads `general/menu/menu-edge/Default` into slot 1 at
+`sub_428558`. Before drawing widgets, `sub_431E18` checks that page flag
+`0x2` is clear and calls the edge draw through `sub_431CB0` and
+`sub_4271A0`. `sub_4242FC` spans the current viewport. The root page has
+flags `0x5001`. All five passes of the edge material in `pak22/menu.pak`
+bind colour `0x3290a96d` and mask `0x4bd4efea`. The shared image layer
+reads the 256 × 256 board below the logo and text and clears it when the VM
+leaves the menu. The mask's red channel is 186 at the corners, 140 at the
+middle of the top edge and zero at the centre. Its corner colour is sRGB
+(24, 34, 28). The tomb's distance and height fog and the statue's material
+are separate world draws.

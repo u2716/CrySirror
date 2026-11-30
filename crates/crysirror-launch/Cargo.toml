@@ -14,6 +14,7 @@ smb = ["crysirror-network/smb", "crysirror-siglus-integrated/smb", "crysirror-bg
 crysirror-malie.workspace = true
 crysirror-cm3d2 = { workspace = true, features = ["runtime"] }
 crysirror-exhibit.workspace = true
+crysirror-renpy.workspace = true
 crysirror-amanatsu = { workspace = true, features = ["runtime"] }
 crysirror-naughty-dog = { workspace = true, features = ["runtime"] }
 crysirror-cmvs = { workspace = true, features = ["runtime"] }
@@ -73,7 +74,6 @@ windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "W
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bzip2 = "0.6.1"
 sha2 = "0.10"
-tempfile = "3.12"
 
 [dev-dependencies]
 tempfile = "3.12"

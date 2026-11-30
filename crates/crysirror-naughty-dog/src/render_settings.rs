@@ -11,11 +11,14 @@
 //! step, min, max}` per group) and the group bases from the EBOOT's
 //! settings writer (`sub_123C1C`): lighting at 0 (`:ambient-scale` +0xcc),
 //! post at 0x440 (tint, ambient, light-scale and shadow-colour RGBI), the
-//! tonemap at 0x4b0; the `:fog` group at 0x3d0 is the only offset where
-//! every record's fog fields fall in their menu ranges (the menu temple's
-//! warm (0.33, 0.31, 0.25) over 150 m, train-wreck's blue (0.17, 0.31,
-//! 0.52) over 800 m above 260 m). Other groups (shadow, sky-fog, wind, sky, skydome,
-//! particles, rain, environment) are not mapped.
+//! tonemap at 0x4b0, `:fog` at 0x1b0 and `:sky-fog` at 0x3d0 (the writer
+//! prints both groups from these offsets). The fog writer (`sub_7587F8`)
+//! turns the group into the shader terms of a Gaussian fog: opacity
+//! `density·(1 − exp(−(max((w − start)/range, 0)·max(1 − (y −
+//! height-start)/height-range, 0))²))` at view depth `w` and height `y`,
+//! `density` applying only with a multiplier of at least 1. Other groups
+//! (shadow, sky-fog, wind, sky, skydome, particles, rain, environment) are
+//! not mapped.
 use crate::dc::Dc;
 use anyhow::Result;
 
@@ -35,7 +38,7 @@ pub struct Tonemap {
     pub exposure_bias: f32,
 }
 
-/// The `:fog` group (record +0x3d0).
+/// The `:fog` group (record +0x1b0).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fog {
     pub colour: [f32; 3],
@@ -49,7 +52,14 @@ pub struct Fog {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderSettings {
+    /// First light-info in the lighting group (the sun), before normalization.
+    pub sun_direction: [f32; 3],
+    pub sun_colour: [f32; 3],
+    pub sun_intensity: f32,
+    pub sun_shadow_distance: f32,
     pub ambient_scale: f32,
+    /// Misc group +0, material vertex uniform g_basis3InGameScalar.
+    pub baked_vertex_scale: f32,
     /// RGB × intensity.
     pub tint: [f32; 3],
     pub ambient: [f32; 3],
@@ -62,7 +72,7 @@ pub struct RenderSettings {
 const LIGHTING_AMBIENT_SCALE: u32 = 0xcc;
 const POST: u32 = 0x440;
 const TONEMAP: u32 = 0x4b0;
-const FOG: u32 = 0x3d0;
+const FOG: u32 = 0x1b0;
 
 /// The record named `name` (a `StringId`) of the loaded `render-settings`
 /// module.
@@ -80,7 +90,12 @@ pub fn read(dc: &Dc, name: u32) -> Result<Option<RenderSettings>> {
     };
     let t = |o: u32| f(TONEMAP + o);
     Ok(Some(RenderSettings {
+        sun_direction: [f(0x20)?, f(0x24)?, f(0x28)?],
+        sun_colour: [f(0)?, f(4)?, f(8)?],
+        sun_intensity: f(0xc)?,
+        sun_shadow_distance: f(0xc0)?,
         ambient_scale: f(LIGHTING_AMBIENT_SCALE)?,
+        baked_vertex_scale: f(0x7e0)?,
         tint: rgbi(POST)?,
         ambient: rgbi(POST + 0x20)?,
         light_scale: rgbi(POST + 0x30)?,
@@ -109,4 +124,53 @@ pub fn read(dc: &Dc, name: u32) -> Result<Option<RenderSettings>> {
             exposure_bias: t(0x3c)?,
         },
     }))
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+impl RenderSettings {
+    /// Field-wise blend toward `other` (`set-render-settings a b t`,
+    /// `sub_127BA4`).
+    pub fn blend(&self, other: &Self, t: f32) -> Self {
+        let m = |a: f32, b: f32| a + (b - a) * t;
+        let (a, b) = (&self.tonemap, &other.tonemap);
+        let (fa, fb) = (&self.fog, &other.fog);
+        Self {
+            sun_direction: mix3(self.sun_direction, other.sun_direction, t),
+            sun_colour: mix3(self.sun_colour, other.sun_colour, t),
+            sun_intensity: m(self.sun_intensity, other.sun_intensity),
+            sun_shadow_distance: m(self.sun_shadow_distance, other.sun_shadow_distance),
+            ambient_scale: m(self.ambient_scale, other.ambient_scale),
+            baked_vertex_scale: m(self.baked_vertex_scale, other.baked_vertex_scale),
+            tint: mix3(self.tint, other.tint, t),
+            ambient: mix3(self.ambient, other.ambient, t),
+            light_scale: mix3(self.light_scale, other.light_scale, t),
+            shadow_colour: mix3(self.shadow_colour, other.shadow_colour, t),
+            fog: Fog {
+                colour: mix3(fa.colour, fb.colour, t),
+                multiplier: m(fa.multiplier, fb.multiplier),
+                distance_start: m(fa.distance_start, fb.distance_start),
+                distance_range: m(fa.distance_range, fb.distance_range),
+                height_start: m(fa.height_start, fb.height_start),
+                height_range: m(fa.height_range, fb.height_range),
+                density: m(fa.density, fb.density),
+            },
+            tonemap: Tonemap {
+                light_range: [m(a.light_range[0], b.light_range[0]), m(a.light_range[1], b.light_range[1])],
+                manual_exposure: m(a.manual_exposure, b.manual_exposure),
+                adaption_time: m(a.adaption_time, b.adaption_time),
+                set_point: m(a.set_point, b.set_point),
+                white: m(a.white, b.white),
+                shoulder: m(a.shoulder, b.shoulder),
+                linear: m(a.linear, b.linear),
+                angle: m(a.angle, b.angle),
+                toe: m(a.toe, b.toe),
+                toe_numerator: m(a.toe_numerator, b.toe_numerator),
+                toe_denominator: m(a.toe_denominator, b.toe_denominator),
+                exposure_bias: m(a.exposure_bias, b.exposure_bias),
+            },
+        }
+    }
 }
