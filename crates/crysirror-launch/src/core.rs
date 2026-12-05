@@ -38,7 +38,7 @@ pub fn adapter_registry() -> Result<AdapterRegistry> {
     crysirror_bgi_integrated::flash::register(&mut registry)?;
     crysirror_softpal::register(&mut registry)?;
     crysirror_circus::register(&mut registry)?;
-    crysirror_cmvs::adapter::register(&mut registry)?;
+    crysirror_cmvs_integrated::register(&mut registry)?;
     crysirror_catsystem2::register(&mut registry)?;
     crysirror_majiro::adapter::register(&mut registry)?;
     crysirror_qlie::adapter::register(&mut registry)?;
@@ -79,6 +79,9 @@ pub fn load_project(path: &Path) -> Result<Project> {
     }
     for c in project.clients.iter().filter(|c| c.adapter == "rfvp") {
         serde_json::from_value::<crysirror_rfvp_integrated::Config>(c.config.clone())?.validate()?;
+    }
+    for c in project.clients.iter().filter(|c| c.adapter == "cmvs") {
+        serde_json::from_value::<crysirror_cmvs_integrated::Config>(c.config.clone())?.validate()?;
     }
     for c in project.clients.iter().filter(|c| c.adapter == "reallive") {
         serde_json::from_value::<crysirror_reallive::Config>(c.config.clone())?.validate()?;
@@ -272,9 +275,14 @@ pub fn materialize_canvases(renderer: &mut Renderer, rt: &mut Runtime) -> Result
     rt.prepare_world_photos(|scene,size,assets| renderer.world_photo(scene,size,assets));
     rt.prepare_frame_captures(|rt| {
         let _span = profiler.span(frame, "canvas.frame_capture");
-        let canvas = rt.project.canvas;
-        renderer.set_engine_frame(rt.host.engine.frame(canvas)?)?;
-        let image = renderer.capture(&rt.host.scene, &mut rt.assets, canvas, rt.project.background)?;
+        // The whole presented frame: 3D world and PBR views as well as layers.
+        let snapshot = rt.schedule_render_snapshot()?.wait(rt)?;
+        renderer.set_scene3d(snapshot.simple.as_ref())?;
+        renderer.set_pbr_scene(snapshot.pbr)?;
+        renderer.set_engine_frame(snapshot.layers)?;
+        renderer.set_transition(snapshot.transition)?;
+        let (canvas, background) = (rt.project.canvas, rt.project.background);
+        let image = rt.assets.with_frame_surfaces(snapshot.surfaces, |assets| renderer.capture(&snapshot.scene, assets, canvas, background))?;
         Ok(image.into_raw())
     })?;
     rt.prepare_canvas_images(|request,assets| {

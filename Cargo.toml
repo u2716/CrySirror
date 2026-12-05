@@ -11,6 +11,7 @@ members = [
     "crates/crysirror-io",
     "crates/crysirror-tasks",
     "crates/crysirror-vfx",
+    "crates/crysirror-dxbc",
     "crates/crysirror-core",
     "crates/crysirror-compat",
     "crates/crysirror-host",
@@ -79,6 +80,8 @@ members = [
     "crates/crysirror-circus",
     "crates/crysirror-catsystem2",
     "crates/crysirror-cmvs",
+    "crates/crysirror-cmvs-native",
+    "crates/crysirror-cmvs-integrated",
     "crates/crysirror-system4",
     "crates/crysirror-system-nnn",
     "crates/crysirror-majiro",
@@ -132,6 +135,7 @@ crysirror-network = { path = "crates/crysirror-network", default-features = fals
 crysirror-io = { path = "crates/crysirror-io" }
 crysirror-tasks = { path = "crates/crysirror-tasks" }
 crysirror-vfx = { path = "crates/crysirror-vfx" }
+crysirror-dxbc = { path = "crates/crysirror-dxbc" }
 crysirror-core = { path = "crates/crysirror-core" }
 crysirror-compat = { path = "crates/crysirror-compat" }
 crysirror-host = { path = "crates/crysirror-host" }
@@ -153,6 +157,8 @@ crysirror-console = { path = "crates/crysirror-console" }
 crysirror-capfs = { path = "crates/crysirror-capfs" }
 crysirror-launch = { path = "crates/crysirror-launch" }
 crysirror-cmvs = { path = "crates/crysirror-cmvs" }
+crysirror-cmvs-native = { path = "crates/crysirror-cmvs-native", default-features = false }
+crysirror-cmvs-integrated = { path = "crates/crysirror-cmvs-integrated" }
 crysirror-wgpu-deko3d = { path = "crates/crysirror-wgpu-deko3d" }
 crysirror-wgpu-gxm = { path = "crates/crysirror-wgpu-gxm" }
 crysirror-vita-io = { path = "crates/crysirror-vita-io" }
