@@ -54,6 +54,7 @@ The [desktop guide](DESKTOP_API.md) lists the available launch options.
 | [RPG Maker XP / VX / VX Ace](../crates/crysirror-rgss/README.md) | RGSS1–3 script packages, tile maps, windows, input, audio and Marshal saves. Knight-Blade, Legionwood and Crysalis reached their titles, saved and resumed on desktop. |
 | [Malie / MalieSystem](../crates/crysirror-malie/README.md) | EXEC scenarios, LIBP resources, MGF/DZI graphics, SVG/Squirrel UI, dialogue, choices, audio, movies and portable saves. Original-save and platform limits are recorded in the adapter reference. |
 | [WillPlus / AdvHD](native-api/willplus.md) | WS2 V3 scenarios, ARC/PNA resources, Lua system scripts, layers, text, audio and movies. |
+| [Aoi / AGS](native-api/aoi.md) | VFS archives, BOX8 containers, `AOIEV8` event scripts, the shared `aoi/iph`/`aoi/aog` media path, the native `GameStart`/`Title` tasks and the script-reachable `AGS.dll` syscall inventory. 24 of 47 used opcodes dispatch, 22 are recorded, 1 is open ([crate](../crates/crysirror-aoi/README.md)). |
 
 ## KiriKiri
 
@@ -142,6 +143,22 @@ PCM/Ogg audio, transitions, falling sprite effects, native save slots and thumbn
 The older DC4 MES format can be recognized but cannot be played. XPCM spectral
 audio formats are unavailable.
 
+ADV32 MES `0xA6B9` is recognized and runs through the DC4 Plus Harmony executor
+after its native +3 opcode and operand shift is normalized. Save and full-game
+acceptance for that profile are separate and not claimed here.
+
+DC4 MES `0xAAB6` uses the shared native dispatcher with its own operand
+boundaries. ADV32 MES `0x9E97` uses the earlier classic opcode remap without
+the `0x9F9A` retiming. Neither profile has a commercial-title acceptance claim
+here.
+
+ADV32 MES `0x9F9A` (Dal Segno) maps the classic opcode set onto the same
+executor at parse time, including the `0x6a` continuation and the dialogue-only
+`+0x20` byte shift. Dal Segno boots to the title screen and plays the opening
+movie with subtitles. The installation-key dialog is native DRM, not an MES
+compatibility path; local engine validation can build with the off-by-default
+`validation-bypass-license` feature. Save and full-game acceptance are separate.
+
 ## CatSystem2
 
 Reads INT archives, automatically decodes supported FWP-wrapped resources, and
@@ -221,6 +238,27 @@ scene replay, music), backlog, skip and auto use the original screens.
 GAMEnn.SAV, CONFIG.SAV and Novel.ini keep their original formats in
 CrySirror's save directory; copy existing files there to use them. Other
 N-System builds need their own profile. See [native-api/nsystem.md](native-api/nsystem.md).
+
+## Aoi / AGS
+
+Aoi (the AGS engine family) is an `adopt` integration under ABI profile
+`aoi-win32-x86-box8`: VFS version `0x0101`, BOX8 bodies as XOR-`0x5F`
+ciphertext, `AOIEV8` event scripts. The crate is
+[`crysirror-aoi`](../crates/crysirror-aoi/README.md).
+
+* Archives mount through the shared `aoi/vfs` reader; BOX8 containers are parsed
+  in the adapter because they are engine-specific.
+* Images go to the shared `aoi/iph`/`aoi/agf` decoders, audio to the shared
+  `aoi/aog` transform. The adapter owns no decoder, renderer or mixer.
+* The title frame is a native task (`0x409d51`), not a script draw; scripts
+  never reference a `tit_*` entry. `native::boot_title` reproduces that task over
+  the shared decoder, and the adapter runs it once when `GameStart` ends and then
+  waits for input instead of ending the session.
+* The syscall surface is the 63 `AGS.dll` exports the instruction handlers
+  reach, each with one status: 9 handled, 48 recorded, 1 open (Indeo 5 movies,
+  ADR 0105), 5 original no-ops.
+* Native saves (`dragon.sav/dragon.dat` + `dragon.red`) are read-only in this
+  state: the field layout is not established, so no save is written.
 
 ## Network storage
 
