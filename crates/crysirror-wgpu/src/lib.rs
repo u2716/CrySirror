@@ -20,6 +20,7 @@ mod coverage;
 mod pipeline;
 pub use pipeline::PreparationPending;
 mod puppet;
+mod puppet_backdrop;
 mod ray_geometry;
 mod raytrace;
 mod ray_lite;
@@ -344,6 +345,10 @@ struct DrawPipelines {
     coverage_white: wgpu::BindGroup,
     _coverage_white_texture: wgpu::Texture,
 }
+/// Default admissible GPU texture bytes (desktop-class; see
+/// [`Renderer::set_texture_budget`]).
+pub const DEFAULT_TEXTURE_BUDGET: u64 = 256 * 1024 * 1024;
+
 pub struct Renderer {
     draw_pipelines: Arc<DrawPipelines>,
     programs: layer_program::Programs,
@@ -358,6 +363,7 @@ pub struct Renderer {
     profiler: crysirror_tasks::profile::Profiler,
     profile_frame: u64,
     gpu_timings: profile::GpuTimings,
+    profile_intermediate_stages: bool,
     pub gpu: Arc<Gpu>,
     pub format: wgpu::TextureFormat,
     compositor: Option<composite::Compositor>,
@@ -370,6 +376,12 @@ pub struct Renderer {
     filter_binds: std::collections::HashMap<(String, String), wgpu::BindGroup>,
     engine_frame: Vec<Primitive>,
     sampler: wgpu::Sampler,
+    /// Admissible GPU texture bytes. Desktop-class hosts keep the 256 MiB
+    /// default; an embedded mobile host may raise it through
+    /// [`Renderer::set_texture_budget`] when a retail frame legitimately
+    /// references more (a scene held 325 textures / 268 MB in the Artemis
+    /// 七人 boot, 2026-12-09).
+    texture_budget: u64,
     textures: BTreeMap<String, Texture>,
     /// Explicit capture-only generations are bounded even in a headless host
     /// that prepares images without submitting a normal display frame.
@@ -404,6 +416,16 @@ pub struct Renderer {
     puppets: puppet::PuppetRenderer,
 }
 impl Renderer {
+    /// Raises or lowers the admissible GPU texture bytes.
+    ///
+    /// The budget bounds the textures one presented frame may reference; a
+    /// portable host keeps the 256 MiB default, while an embedded mobile
+    /// host may raise it when a retail scene legitimately holds more
+    /// (per-platform memory budgets: console hosts keep the default).
+    pub fn set_texture_budget(&mut self, bytes: u64) {
+        self.texture_budget = bytes;
+    }
+
     /// Captures are consecutive movie frames: keep temporal history between
     /// captures instead of re-accumulating warm-up passes for each one.
     pub fn set_movie_capture(&mut self, enabled: bool) {
@@ -836,6 +858,7 @@ impl Renderer {
             blend_origin: [0.;2],
             histories: frame_history::Provider::new(gpu.clone()),
             gpu_timings: profile::GpuTimings::new(&gpu),
+            profile_intermediate_stages: false,
             profiler: Default::default(),
             profile_frame: 0,
             puppets,
@@ -851,6 +874,7 @@ impl Renderer {
             filter_binds: std::collections::HashMap::new(),
             engine_frame: Vec::new(),
             sampler,
+            texture_budget: DEFAULT_TEXTURE_BUDGET,
             textures: BTreeMap::new(),
             snapshot_readbacks: Default::default(),
             scene_texture_keys: Default::default(),
@@ -978,10 +1002,24 @@ impl Renderer {
             p.set_profiler(self.profiler.clone(), frame);
         }
     }
+    /// Also sample the GPU work that produces puppet layer textures before composition.
+    pub fn set_intermediate_gpu_profiling(&mut self, enabled: bool) {
+        self.profile_intermediate_stages = enabled;
+    }
+
     pub fn profile_report(&mut self) -> Result<serde_json::Value> {
         self.gpu_timings.poll(&self.gpu)?;
+        let mut atlases = BTreeSet::new();
+        for primitive in &self.engine_frame {
+            if let Some(puppet) = &primitive.puppet {
+                atlases.extend(puppet.textures.iter().map(|asset| (primitive.owner, asset.as_str())));
+            }
+        }
+        let mut puppets = self.puppets.resource_counts();
+        puppets["referenced_sources"] = atlases.len().into();
+        puppets["output_textures"] = self.textures.keys().filter(|key| key.starts_with("puppet:")).count().into();
         Ok(
-            serde_json::json!({"timings":self.profiler.snapshot(),"cpu_trace":self.profiler.chrome_trace(),"gpu_timestamps_enabled":self.gpu_timings.enabled(),"gpu_samples_pending":self.gpu_timings.pending(),"gpu_samples_dropped":self.gpu_timings.dropped,"gpu_samples_failed":self.gpu_timings.failures,"snapshot_rasterizations":self.snapshot_rasterizations,"frame_history":self.histories.stats()}),
+            serde_json::json!({"timings":self.profiler.snapshot(),"cpu_trace":self.profiler.chrome_trace(),"gpu_timestamps_enabled":self.gpu_timings.enabled(),"gpu_samples_pending":self.gpu_timings.pending(),"gpu_samples_dropped":self.gpu_timings.dropped,"gpu_samples_failed":self.gpu_timings.failures,"snapshot_rasterizations":self.snapshot_rasterizations,"frame_history":self.histories.stats(),"puppets":puppets}),
         )
     }
     /// Explicit capture/shutdown completion; interactive frames use profile_report.
@@ -1212,9 +1250,14 @@ impl Renderer {
         );
         let bytes = u64::from(width) * u64::from(height) * 4;
         ensure!(bytes == rgba.len() as u64, "invalid RGBA length");
+        let held: u64 = self.textures.values().map(|t| t.bytes).sum();
         ensure!(
-            self.textures.values().map(|t| t.bytes).sum::<u64>() + bytes <= 256 * 1024 * 1024,
-            "GPU texture cache exceeds 256 MiB"
+            held + bytes <= self.texture_budget,
+            "GPU texture cache exceeds the budget: `{key}` adds {bytes} bytes ({}x{}) over {held} held of {} and {} textures",
+            width,
+            height,
+            self.texture_budget,
+            self.textures.len()
         );
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(&key),
@@ -1287,9 +1330,13 @@ impl Renderer {
     /// An empty sRGB texture the GPU renders into (puppet layers).
     fn render_texture(&mut self, key: String, size: [u32; 2]) -> Result<()> {
         let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+        let held: u64 = self.textures.values().map(|t| t.bytes).sum();
         ensure!(
-            self.textures.values().map(|t| t.bytes).sum::<u64>() + bytes <= 256 * 1024 * 1024,
-            "GPU texture cache exceeds 256 MiB"
+            held + bytes <= 256 * 1024 * 1024,
+            "GPU texture cache exceeds 256 MiB: render target `{key}` adds {bytes} bytes ({}x{}) over {held} held and {} textures",
+            size[0],
+            size[1],
+            self.textures.len()
         );
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(&key),
@@ -1775,9 +1822,17 @@ impl Renderer {
                     }
                     let textures = &self.textures;
                     if history_render.get(&(p.owner, p.id)) != Some(&false) {
-                        self.puppets.render(
+                        let mut encoder = self.gpu.device.create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor { label: Some("puppet") },
+                        );
+                        let sample = if self.profile_intermediate_stages {
+                            self.gpu_timings.begin(&mut encoder, self.profiler.clone(), self.profile_frame, "puppet")
+                        } else {
+                            None
+                        };
+                        self.puppets.encode(
                             &self.gpu.device,
-                            &self.gpu.queue,
+                            &mut encoder,
                             &self.draw_pipelines.texture_layout,
                             &self.sampler,
                             &key,
@@ -1791,6 +1846,9 @@ impl Renderer {
                             },
                             &textures[&key].view,
                         )?;
+                        self.gpu_timings.end(&mut encoder, sample);
+                        self.gpu.queue.submit(Some(encoder.finish()));
+                        self.gpu_timings.submitted(&self.gpu, sample);
                         if let Some(mesh) = &p.puppet {
                             self.histories.complete(
                                 p.owner,
@@ -2096,7 +2154,7 @@ impl Renderer {
         }
         let gpu_sample =
             self.gpu_timings
-                .begin(&mut encoder, self.profiler.clone(), self.profile_frame);
+                .begin(&mut encoder, self.profiler.clone(), self.profile_frame, "frame");
         let pbr_active = !self.flushing_target_writes && self.pbr_active();
         // Compose into a retained frame; `transitions.finish` presents it.
         if !self.flushing_target_writes { self.transitions.begin(&self.gpu.device, target.size); }

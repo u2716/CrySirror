@@ -2006,6 +2006,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-artemis"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-lua",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "flate2",
+ "log",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "tempfile",
+]
+
+[[package]]
 name = "crysirror-asset"
 version = "0.2.0"
 dependencies = [
@@ -2154,6 +2171,24 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "crysirror-bishop"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-image",
+ "crysirror-lua",
+ "crysirror-resource",
+ "crysirror-runtime",
+ "crysirror-scene",
+ "crysirror-tasks",
+ "encoding_rs",
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2702,9 +2737,11 @@ dependencies = [
  "core-foundation 0.10.1",
  "crysirror-amanatsu",
  "crysirror-aoi",
+ "crysirror-artemis",
  "crysirror-audio",
  "crysirror-avg32",
  "crysirror-bgi-integrated",
+ "crysirror-bishop",
  "crysirror-catsystem2",
  "crysirror-circus",
  "crysirror-cm3d2",
@@ -2724,6 +2761,7 @@ dependencies = [
  "crysirror-network",
  "crysirror-nscripter",
  "crysirror-nsystem",
+ "crysirror-pasture",
  "crysirror-puppet",
  "crysirror-puppet-eluna",
  "crysirror-qlie",
@@ -2743,6 +2781,7 @@ dependencies = [
  "crysirror-siglus",
  "crysirror-siglus-integrated",
  "crysirror-softpal",
+ "crysirror-srpgstudio",
  "crysirror-sugarpot",
  "crysirror-system-nnn",
  "crysirror-system4",
@@ -2949,6 +2988,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-pasture"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-image",
+ "crysirror-launch",
+ "crysirror-runtime",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "crysirror-physics"
 version = "0.2.0"
 dependencies = [
@@ -3016,6 +3072,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3534,6 +3591,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-srpgstudio"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "boa_engine",
+ "cbc 0.2.1",
+ "crysirror-audio",
+ "crysirror-core",
+ "crysirror-image",
+ "crysirror-runtime",
+ "log",
+ "md-5",
+ "rc2",
+ "rc4",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-sugarpot"
 version = "0.2.0"
 dependencies = [
@@ -3795,6 +3871,7 @@ dependencies = [
  "crysirror-core",
  "crysirror-image",
  "crysirror-puppet",
+ "crysirror-puppet-eluna",
  "crysirror-raytrace",
  "crysirror-runtime",
  "crysirror-scene",
@@ -9464,6 +9541,24 @@ dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
  "wasm_sync",
+]
+
+[[package]]
+name = "rc2"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceda21af1ae61033b63175653a1af86cae399d79cd03ca80ba347eb3a6c4a7fe"
+dependencies = [
+ "cipher 0.5.2",
+]
+
+[[package]]
+name = "rc4"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "840038b674daa9f7a7957440d937951d15c0143c056e631e529141fd780e0c92"
+dependencies = [
+ "cipher 0.5.2",
 ]
 
 [[package]]

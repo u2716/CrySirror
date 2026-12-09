@@ -20,6 +20,7 @@ crysirror-tyrano.workspace = true
 crysirror-exhibit.workspace = true
 crysirror-renpy.workspace = true
 crysirror-amanatsu = { workspace = true, features = ["runtime"] }
+crysirror-pasture = { workspace = true, features = ["runtime"] }
 crysirror-naughty-dog = { workspace = true, features = ["runtime"] }
 crysirror-cmvs-native = { workspace = true, features = ["std-fs"] }
 crysirror-cmvs-integrated.workspace = true
@@ -49,6 +50,9 @@ crysirror-system4 = {path="../crysirror-system4",features=["runtime"]}
 crysirror-core.workspace = true
 crysirror-tasks.workspace = true
 crysirror-willplus.workspace = true
+crysirror-srpgstudio.workspace = true
+crysirror-artemis.workspace = true
+crysirror-bishop.workspace = true
 crysirror-resource.workspace = true
 crysirror-network = { workspace = true, default-features = false, features = ["http"] }
 crysirror-formats-arc.workspace = true

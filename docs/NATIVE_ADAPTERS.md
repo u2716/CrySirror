@@ -55,6 +55,9 @@ The [desktop guide](DESKTOP_API.md) lists the available launch options.
 | [Malie / MalieSystem](../crates/crysirror-malie/README.md) | EXEC scenarios, LIBP resources, MGF/DZI graphics, SVG/Squirrel UI, dialogue, choices, audio, movies and portable saves. Original-save and platform limits are recorded in the adapter reference. |
 | [WillPlus / AdvHD](native-api/willplus.md) | WS2 V3 scenarios, ARC/PNA resources, Lua system scripts, layers, text, audio and movies. |
 | [Aoi / AGS](native-api/aoi.md) | VFS archives, BOX8 containers, `AOIEV8` event scripts, the shared `aoi/iph`/`aoi/aog` media path, the native `GameStart`/`Title` tasks and the script-reachable `AGS.dll` syscall inventory. 24 of 47 used opcodes dispatch, 22 are recorded, 1 is open ([crate](../crates/crysirror-aoi/README.md)). |
+| [Artemis / pf8](../crates/crysirror-artemis/README.md) | `pf8` volumes with `SHA-1(index)` payload pads, Artemis Script `.iet`/`.asb` tag streams, the Lua 5.1 framework and `CLua` surface, layers, text, audio and native save containers. |
+| [Bishop / BSXX](#bishop) | BSA archives, BSG/GSA images, `BSXScript 3.3` containers on the shared Lua VM, `.layout` panels and `*_anim_sc.txt` playlists over the shared frame clock, the 638-row native denominator (3 `Handled`) and the native save envelope. The retail boot stalls at `LoadExScript` ([crate](../crates/crysirror-bishop/README.md)). |
+| [Pasture (Prison / cabi)](#pasture) | The private engine's format layer (`.tad` picture containers, the exe-embedded text pool, the 261-slot `system.dat`, the `save.dat` record layout) and a native-logic port of its first title archive: the day, economy, trust and outcome rules. |
 
 ## KiriKiri
 
@@ -259,6 +262,100 @@ ciphertext, `AOIEV8` event scripts. The crate is
   ADR 0105), 5 original no-ops.
 * Native saves (`dragon.sav/dragon.dat` + `dragon.red`) are read-only in this
   state: the field layout is not established, so no save is written.
+
+## SRPG Studio
+
+Onboarding only, not a playable port yet. `data.dts` (`SDTS`, version 1) and
+`runtime.rts` (`SRTS`, version 10) are read in place: the record stores
+(255 UTF-16LE JavaScript units plus the image store), the per-record transform
+(RC4 under the `system.dat` key) and the unnamed media pool (1,308 PNG, 79 JPEG
+and 157 Ogg divisions in the tested copy). The game's own scripts run on the
+workspace's pinned Boa context with the `sys_*` prelude and the declared `root.*`
+surface.
+
+Engine id `srpgstudio` registers with the player, and the folder is recognised
+from the two container headers. The data section after the store run decrypts
+under its `_dynamic` key, its key copy is checked against `system.dat`, and the
+command-record grammar and five command classes are decoded; the frame machine
+runs the enter/move cycle over a decoded list. The event driver locates the retail record list, and
+`root.getEventCommandObject()` exposes the running command's decoded fields.
+Of the 98 exercised `root.*` members, 59 are still open and fail by name.
+Saves are refused in both directions. See
+[native-api/srpgstudio.md](native-api/srpgstudio.md) for the contract and
+[validation/srpgstudio.md](validation/srpgstudio.md) for what one copy was
+observed doing.
+
+## Artemis
+
+Artemis Engine titles keep everything in `root.pfs` and its `root.pfs.NNN`
+patch volumes: `pf8` archives whose 20-byte payload pad is `SHA-1` of the
+volume's own index, so nothing is hard-coded and a later volume overrides an
+earlier name. The adapter mounts the volumes through the client's asset
+capability (network directories work the same as local ones), reads the pack's
+`system.ini` for the stage and boot script, and executes the original tag
+streams. `CLua` and `tags.*` run on the shared Lua 5.1 engine; the game's own
+Lua framework is data and is never rewritten.
+
+Native saves (`BOWG`/`BOWX`), video frames, custom shaders, network and
+platform calls are explicit refusals rather than silent fallbacks, and the
+static native surface has an unknown denominator. Profile, mounts, gaps and the
+platform matrix are in the
+[adapter README](../crates/crysirror-artemis/README.md); the per-name contract
+is [native-api/artemis.md](native-api/artemis.md).
+
+## Bishop
+
+An adoption of the `BSXX` engine's own formats and Lua start-up. Detection reads
+the folder only: `bsxx.ini`, the `data/*.bsa` volumes, a `data/embed.bsa` that
+opens as `bishop/bsa` and carries its `boot.lua`, and a `data/bsxx.dat` that
+begins with `BSXScript 3.3`. The packed engine image is never named and never
+executed.
+
+Supported: BSA index reads (versions 1–3, index at the tail, three bounded
+reads), BSG and GSA pixel decoding with `BSS-Composition` layer spans, the
+`BSXScript 3.3` container, `boot.lua` on the shared Lua 5.1 VM, `.layout` panels
+and `*_anim_sc.txt` playlists over the shared frame clock, and the native save
+envelope.
+
+Not yet: the retail boot stops at `LoadExScript`, because the six unit bodies it
+requests are in no shipped `data/` file, and every BSXScript record fails by name
+with its program counter because the instruction effects are not recovered. 3 of
+the 638 native targets are `Handled` and 635 are `Open` under ten registered
+keys. The engine image is stored and read for analysis only, never run: the
+copy carries no licence file, so the packer's self-check blocks even the
+emulated runtime. See [native-api/bishop.md](native-api/bishop.md), the
+[adapter README](../crates/crysirror-bishop/README.md) and the
+[validation note](validation/bishop.md).
+
+## Pasture
+`Pasture` is the private engine; `Prison` / `cabi` is its first implemented
+title archive. A native-logic port rather than a VM adoption: the archive carries
+no script carrier, so its behaviour is reimplemented against the shared services
+from static analysis of `game.exe`. Detection is two-layered. The engine is
+recognised from the folder structure (`system/system.dat` plus `pic/**/*.tad`
+plus `Shaders/*.hlsl` plus `game.exe`, no archive container), and the
+executable's SHA-256 then selects the title archive whose RVA tables the port
+implements. A structurally matching folder with an unknown digest fails as
+`unsupported Pasture title archive <digest>` with the implemented archives
+listed, instead of running under foreign offsets. Second-hand evidence (⚠️
+forum posts, not re-measured) reports other パスチャーソフト titles sharing the
+`system.dat`/`.tad` format layer; no second archive is implemented.
+
+Supported: `.tad` containers decoded through the shared PNG decoder, the
+UTF-16LE text pool rebuilt from the user's own executable at boot, `system.dat`
+read and written byte-for-byte, the original `system.dat` as an importable and
+exportable save, the day counter with its capped autosave, the record block, the
+shop/economy, trust, dark-web, outbreak, roll, action and gallery rules, the
+`DAY   %d` HUD through the shared text layout, and the three `sound\{bgm,se,voice}`
+channel groups.
+
+Not yet: the per-scene dialogue flow that supplies pool segment ids, the
+examination flow, and the per-record update at `0x29480`. The original
+`save.dat` is imported byte-for-byte as 21 × `0xC18` records through
+`save::import_original`; mapping those records into the port state remains
+`SATD-pasture-save-import`. The original program is never executed; see
+[native-api/pasture.md](native-api/pasture.md) and the
+[validation note](validation/pasture.md).
 
 ## Network storage
 
