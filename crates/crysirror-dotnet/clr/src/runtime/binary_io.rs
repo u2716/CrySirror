@@ -69,19 +69,35 @@ fn stream_method(vm: &mut Runtime, stream: &Value, name: &str, arity: usize) -> 
 fn read_bytes(vm: &mut Runtime, stream: &Value, count: usize) -> Result<Vec<u8>> {
     let object = stream.as_object()?;
     if vm.value_type(stream)?.is_builtin() {
-        let mut out = Vec::with_capacity(count);
+        // Transfer the stream's buffer directly to the packed array on
+        // a complete read. Bound speculative reads near EOF on a large count.
+        let mut out = Vec::new();
         while out.len() < count {
-            let chunk = vm.io_stream_read(object, count - out.len())?;
+            let chunk = vm.io_stream_read(object, (count - out.len()).min(1024 * 1024))?;
             if chunk.is_empty() {
                 break;
             }
-            out.extend(chunk);
+            if out.is_empty() {
+                out = chunk;
+            } else {
+                out.try_reserve(chunk.len()).map_err(|_| managed(
+                    "System.OutOfMemoryException", "read buffer allocation failed",
+                ))?;
+                out.extend_from_slice(&chunk);
+            }
+        }
+        if out.len() < count {
+            out.shrink_to_fit();
         }
         return Ok(out);
     }
     let read = stream_method(vm, stream, "Read", 3)?.ok_or_else(|| Error::Unsupported("stream without Read(byte[], int, int)".into()))?;
-    let ty = vm.builtin_type("System.Byte");
-    let buf = vm.make_array(ty, vec![Value::I32(0); count])?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(count).map_err(|_| managed(
+        "System.OutOfMemoryException", "read buffer allocation failed",
+    ))?;
+    bytes.resize(count, 0);
+    let buf = vm.new_byte_array(bytes)?;
     let root = vm.root(buf)?;
     let mut done = 0;
     while done < count {
@@ -91,6 +107,9 @@ fn read_bytes(vm: &mut Runtime, stream: &Value, count: usize) -> Result<Vec<u8>>
             .unwrap_or(0);
         if n <= 0 {
             break;
+        }
+        if n as usize > count - done {
+            return Err(managed("System.IO.IOException", "Stream returned too many bytes"));
         }
         done += n as usize;
     }
@@ -109,8 +128,7 @@ fn write_bytes(vm: &mut Runtime, stream: &Value, bytes: &[u8]) -> Result<()> {
         return vm.io_stream_write(object, bytes);
     }
     let write = stream_method(vm, stream, "Write", 3)?.ok_or_else(|| Error::Unsupported("stream without Write(byte[], int, int)".into()))?;
-    let ty = vm.builtin_type("System.Byte");
-    let buf = vm.make_array(ty, bytes.iter().map(|&b| Value::I32(i32::from(b))).collect())?;
+    let buf = vm.new_byte_array(bytes.to_vec())?;
     vm.invoke(write, &[stream.clone(), Value::Object(buf), Value::I32(0), Value::I32(bytes.len() as i32)])?;
     Ok(())
 }
@@ -148,35 +166,39 @@ fn write_7bit(out: &mut Vec<u8>, v: i32) {
     out.push(v as u8);
 }
 
-fn byte_array(vm: &mut Runtime, bytes: &[u8]) -> Result<Value> {
-    let ty = vm.builtin_type("System.Byte");
-    Ok(Value::Object(vm.make_array(ty, bytes.iter().map(|&b| Value::I32(i32::from(b))).collect())?))
-}
-
 fn array_bytes(vm: &Runtime, v: &Value) -> Result<Vec<u8>> {
     let ObjectData::Array { elements, .. } = vm.heap.get(v.as_object()?)? else { return Err(invalid("byte array")) };
+    if let Some(bytes) = elements.bytes() {
+        return Ok(bytes.to_vec());
+    }
     Ok(elements.iter().map(|x| x.as_i32().unwrap_or(0) as u8).collect())
 }
 
-pub(crate) fn call(vm: &mut Runtime, e: &ExternalMethod, args: &[Value]) -> Option<VmResult<Option<Value>>> {
+pub(crate) fn call(
+    vm: &mut Runtime, e: &ExternalMethod, args: &[Value], key: &MethodKey,
+) -> Option<VmResult<Option<Value>>> {
     if !e.owner.is_builtin() || !e.signature.has_this {
         return None;
     }
-    let mut owner_name = vm.base_type_name(&e.owner).ok()?;
-    if owner_name == "System.IDisposable" && e.name == "Dispose" {
+    // The dispatcher already resolved this exact signature. Only an
+    // interface Dispose needs the runtime receiver type.
+    let receiver;
+    let owner_name = if key.type_name == "System.IDisposable" && e.name == "Dispose" {
         let actual = vm.value_type(args.first()?).ok()?;
         if !actual.is_builtin() {
             return None;
         }
-        owner_name = vm.base_type_name(&actual).ok()?;
-    }
-    let reader = match owner_name.as_str() {
+        receiver = vm.base_type_name(&actual).ok()?;
+        receiver.as_str()
+    } else {
+        key.type_name.as_str()
+    };
+    let reader = match owner_name {
         "System.IO.BinaryReader" => true,
         "System.IO.BinaryWriter" => false,
         _ => return None,
     };
-    let key = vm.external_key(e).ok()?;
-    let params: Vec<String> = key.parameter_types.clone();
+    let params = key.parameter_types.as_slice();
     Some((|| -> VmResult<Option<Value>> {
         let this = args[0].as_object()?;
         if e.name == ".ctor" {
@@ -214,7 +236,7 @@ pub(crate) fn call(vm: &mut Runtime, e: &ExternalMethod, args: &[Value]) -> Opti
         if reader {
             let enc = get(vm, this, true, ENCODING)?;
             let fixed = |vm: &mut Runtime, n: usize| exact(vm, &stream, n);
-            let v = match (e.name.as_str(), params.as_slice()) {
+            let v = match (e.name.as_str(), params) {
                 ("ReadBoolean", []) => Value::I32(i32::from(fixed(vm, 1)?[0] != 0)),
                 ("ReadByte", []) => Value::I32(i32::from(fixed(vm, 1)?[0])),
                 ("ReadSByte", []) => Value::I32(i32::from(fixed(vm, 1)?[0] as i8)),
@@ -231,7 +253,7 @@ pub(crate) fn call(vm: &mut Runtime, e: &ExternalMethod, args: &[Value]) -> Opti
                         return Err(managed("System.ArgumentOutOfRangeException", "count").into());
                     }
                     let b = read_bytes(vm, &stream, n as usize)?;
-                    byte_array(vm, &b)?
+                    Value::Object(vm.new_byte_array(b)?)
                 }
                 ("ReadString", []) => {
                     let n = read_7bit(vm, &stream)?;

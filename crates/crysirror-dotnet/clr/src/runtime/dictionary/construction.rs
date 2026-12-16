@@ -52,7 +52,7 @@ impl Runtime {
         let _next = self.heap.root(next)?;
         let _hashes = self.heap.root(hashes)?;
         if !same_comparer {
-            let pair = self.dict_type(PAIR, &ty.generic_args);
+            let pair = self.dict_related_type(PAIR, ty);
             for index in 0..length {
                 self.dict_tick()?;
                 if self.dict_at(next, index)?.as_i32()? >= -1 {
@@ -84,8 +84,27 @@ impl Runtime {
             }
             let bucket = hash as u32 as usize % capacity;
             let head = self.dict_at(target_buckets, bucket)?;
-            let entry = self.dict_at(data, index)?;
-            self.dict_set(target_data, destination, entry)?;
+            // Internal packed numeric pairs contain no GC references.
+            // Copy the exact eight bytes (including signed zero / NaN bits)
+            // without allocating a temporary managed KeyValuePair. Reborrow
+            // after dict_tick: it can switch managed threads.
+            let raw = match self.heap.get(data)? {
+                ObjectData::Array { elements, .. } => elements.packed()
+                    .filter(|p| p.stride() == 8)
+                    .and_then(|p| p.bytes().chunks_exact(8).nth(index))
+                    .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()),
+                _ => None,
+            };
+            if let Some(raw) = raw
+                && let ObjectData::Array { elements, .. } = self.heap.get_mut(target_data)?
+                && let Some(slot) = elements.packed_mut().filter(|p| p.stride() == 8)
+                    .and_then(|p| p.bytes_mut().chunks_exact_mut(8).nth(destination))
+            {
+                slot.copy_from_slice(&raw);
+            } else {
+                let entry = self.dict_at(data, index)?;
+                self.dict_set(target_data, destination, entry)?;
+            }
             self.dict_set(target_hashes, destination, Value::I32(hash))?;
             self.dict_set(target_next, destination, head)?;
             self.dict_set(target_buckets, bucket, Value::I32(count(destination)?))?;
@@ -105,7 +124,7 @@ impl Runtime {
         ty: &TypeHandle,
         source: Value,
     ) -> VmResult<()> {
-        let pair = self.dict_type(PAIR, &ty.generic_args);
+        let pair = self.dict_related_type(PAIR, ty);
         let actual = self.value_type(&source)?;
         if actual == *ty {
             let other = source.as_object()?;

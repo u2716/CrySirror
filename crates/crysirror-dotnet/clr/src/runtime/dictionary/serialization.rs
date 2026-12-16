@@ -37,8 +37,13 @@ impl Runtime {
         ty: &TypeHandle,
         own: bool,
     ) -> Option<VmResult<Option<Value>>> {
-        let owner = self.base_type_name(&e.owner).ok()?;
         let name = e.name.as_str();
+        if !matches!(name, "GetObjectData" | "OnDeserialization")
+            && !(name == ".ctor" && e.signature.params.len() == 2)
+        {
+            return None;
+        }
+        let owner = self.base_type_name(&e.owner).ok()?;
         let info = self.builtin_type(INFO);
         let context = self.builtin_type(CONTEXT);
         if name == ".ctor" {
@@ -53,8 +58,6 @@ impl Runtime {
             if params != [info.clone(), context.clone()] {
                 return None;
             }
-        } else if !matches!(name, "GetObjectData" | "OnDeserialization") {
-            return None;
         }
         Some((|| {
             let allowed = match name {
@@ -110,7 +113,7 @@ impl Runtime {
         let size = self.box_for_type(Value::I32(capacity), &integer)?;
         self.serialization_info_add(info, "HashSize", size, integer)?;
         if capacity != 0 {
-            let pair = self.dict_type(PAIR, &ty.generic_args);
+            let pair = self.dict_related_type(PAIR, ty);
             let mut values = Vec::new();
             values
                 .try_reserve_exact(self.dict_number(object, COUNT)? as usize)
@@ -145,7 +148,7 @@ impl Runtime {
             );
         }
         let capacity = storage::prime(requested as usize)?;
-        let pair = self.dict_type(PAIR, &ty.generic_args);
+        let pair = self.dict_related_type(PAIR, ty);
         let default = self.default_value(&pair)?;
         let mut replacements = Vec::new();
         for (token, element, default) in [
@@ -154,15 +157,8 @@ impl Runtime {
             (NEXT, TypeHandle::builtin(8), Value::I32(0)),
             (BUCKETS, TypeHandle::builtin(8), Value::I32(-1)),
         ] {
-            let mut data = Vec::new();
-            data.try_reserve_exact(capacity).map_err(|_| {
-                managed(
-                    "System.OutOfMemoryException",
-                    "deserialized dictionary capacity",
-                )
-            })?;
-            data.resize(capacity, default);
-            replacements.push((token, Value::Object(self.make_array(element, data)?)));
+            let data = self.dict_slots(token, &element, capacity, default)?;
+            replacements.push((token, Value::Object(self.dict_allocate(element, data)?)));
         }
         // CoreCLR Initialize replaces arrays and the free-list head, but does
         // not reset count/freeCount/version. This matters after a failed callback.
@@ -210,7 +206,7 @@ impl Runtime {
             self.dict_put(object, COMPARER, comparer)?;
             if capacity != 0 {
                 self.dict_deserialization_initialize(object, ty, capacity)?;
-                let pair = self.dict_type(PAIR, &ty.generic_args);
+                let pair = self.dict_related_type(PAIR, ty);
                 let array_type = self.compound_type(pair.clone(), CompoundTypeKind::Vector)?;
                 let array =
                     self.serialization_info_get(info, "KeyValuePairs", &array_type, false)?;

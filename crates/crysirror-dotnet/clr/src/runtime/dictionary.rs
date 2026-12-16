@@ -79,10 +79,86 @@ impl Runtime {
         ty.generic_args = (arguments.to_vec()).into();
         ty
     }
+    // Dictionary, its views and KeyValuePair all close over the same
+    // (K, V). TypeArgs is copy-on-write. Never share the instance fields.
+    fn dict_related_type(&mut self, name: &str, owner: &TypeHandle) -> TypeHandle {
+        let mut ty = self.builtin_type(name);
+        ty.generic_args = owner.generic_args.clone();
+        ty
+    }
+
+    // Packed entries are initialized directly in their final storage.
+    // A boxed default KeyValuePair would be discarded before the first write.
+    fn dict_entry_slots(
+        &mut self, pair: &TypeHandle, len: usize, preflight: bool,
+    ) -> Result<crate::value::Elements> {
+        if len != 0 && let Some(layout) = self.dict_layout(DATA, pair) {
+            // Packed storage is only enabled without a managed payload limit.
+            if preflight {
+                self.heap.check_array_allocation_for_type(pair, len, 1, &Value::Null)?;
+            }
+            return crate::value::Elements::zeroed(layout, len);
+        }
+        let default = self.default_value(pair)?;
+        if preflight {
+            self.heap.check_array_allocation_for_type(pair, len, 1, &default)?;
+        }
+        self.dict_slots(DATA, pair, len, default)
+    }
+
+    // Only private dictionary storage. A Dictionary<K,V> with managed
+    // references must keep its keys and values visible to the collector.
+    fn dict_layout(
+        &mut self, slot: u32, element: &TypeHandle,
+    ) -> Option<std::sync::Arc<crate::value::PackedLayout>> {
+        use crate::value::{PackedLayout, PackedScalar};
+        if !self.game_host || self.heap.payload_limited() {
+            return None;
+        }
+        match slot {
+            DATA => self.numeric_entry_layout(element),
+            HASHES | NEXT | BUCKETS if *element == TypeHandle::builtin(8) => {
+                static INT: std::sync::OnceLock<std::sync::Arc<PackedLayout>> = std::sync::OnceLock::new();
+                Some(INT.get_or_init(|| std::sync::Arc::new(
+                    PackedLayout::scalar(TypeHandle::builtin(8), PackedScalar::I32)
+                )).clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn dict_slots(
+        &mut self, slot: u32, element: &TypeHandle, len: usize, default: Value,
+    ) -> Result<crate::value::Elements> {
+        if len != 0 && let Some(layout) = self.dict_layout(slot, element) {
+            // DATA is a default pair of two numeric zeroes. NEXT and BUCKETS
+            // use negative sentinels, including the free-list encoding.
+            let mut elements = crate::value::Elements::zeroed(layout, len)?;
+            if matches!(slot, NEXT | BUCKETS) {
+                elements.fill(0, len, &default)?;
+            }
+            return Ok(elements);
+        }
+        let mut values = Vec::new();
+        values.try_reserve_exact(len)
+            .map_err(|_| managed("System.OutOfMemoryException", "dictionary slots"))?;
+        values.resize(len, default);
+        Ok(values.into())
+    }
+
+    fn dict_allocate(&mut self, element: TypeHandle, elements: crate::value::Elements) -> Result<ObjectRef> {
+        self.note_array_elements(&element)?;
+        self.heap.allocate(ObjectData::Array {
+            element_type: element,
+            lengths: vec![elements.len()],
+            lower_bounds: vec![0],
+            elements,
+        })
+    }
     fn dict_get(&self, object: ObjectRef, token: u32) -> Result<Value> {
         match self.heap.get(object)? {
             ObjectData::Instance { ty, fields } => fields
-                .get(&field(ty, token))
+                .synthetic(ty, token)
                 .cloned()
                 .ok_or_else(|| invalid("Dictionary storage is uninitialized")),
             _ => Err(invalid("Dictionary requires an instance")),
@@ -91,7 +167,7 @@ impl Runtime {
     fn dict_put(&mut self, object: ObjectRef, token: u32, value: Value) -> Result<()> {
         match self.heap.get_mut(object)? {
             ObjectData::Instance { ty, fields } => {
-                fields.insert(field(ty, token), value);
+                fields.set_synthetic(ty, token, value);
                 Ok(())
             }
             _ => Err(invalid("Dictionary requires an instance")),
@@ -152,7 +228,7 @@ impl Runtime {
     }
     fn dict_element(&mut self, ty: &TypeHandle, which: Kind) -> TypeHandle {
         match which {
-            Kind::Dictionary => self.dict_type(PAIR, &ty.generic_args),
+            Kind::Dictionary => self.dict_related_type(PAIR, ty),
             Kind::Keys => ty.generic_args[0].clone(),
             Kind::Values => ty.generic_args[1].clone(),
         }
@@ -181,7 +257,7 @@ impl Runtime {
                 .params
                 .iter()
                 .all(|sig| self.linq_signature_type_kind(e, sig, 0))
-            && e.signature.params.clone().iter().zip(params).all(|(s, t)| {
+            && e.signature.params.iter().zip(params).all(|(s, t)| {
                 // Core-library IL names its own definitions of native types.
                 self.resolve_sig(e.assembly, s, &e.owner.generic_args, &[])
                     .and_then(|ty| self.canonical_corlib_type(&ty))
@@ -208,6 +284,18 @@ impl Runtime {
         let own = self.base_type_name(&e.owner).ok()?;
         if own == "System.Object" {
             return None;
+        }
+        // An exact closed receiver needs no base walk or interface search.
+        // Still use the ordinary overload, comparer and exception checks.
+        if own == DICT && e.owner.is_builtin() && e.owner.generic_args.len() == 2
+            && let Some(Value::Object(object)) = args.first()
+            && matches!(self.heap.get(*object), Ok(ObjectData::Instance { ty, .. }) if *ty == e.owner)
+        {
+            let mark = self.transient_roots.len();
+            self.transient_roots.extend_from_slice(args);
+            let result = self.dict_api(e, args, &e.owner, Kind::Dictionary, own.as_str());
+            self.transient_roots.truncate(mark);
+            return Some(result);
         }
         let declared = kind(&own).is_some() || is_dictionary_value_type(&own);
         let interface = matches!(
@@ -289,7 +377,7 @@ impl Runtime {
             let result = if let Some(which) = name.strip_suffix("+Enumerator").and_then(kind) {
                 self.dict_enumerator_call(e, args, ty, which)
             } else if let Some(which) = kind(name) {
-                self.dict_api(e, args, ty, which)
+                self.dict_api(e, args, ty, which, own.as_str())
             } else {
                 Err(unsupported(e))
             };
