@@ -6,7 +6,7 @@ Generated from the class registry, the command table, serde defaults and Rust do
 `CRYSIRROR_BLESS=1 cargo test --release -p crysirror-engine --test api_docs`.
 Policy and change log: [README](README.md), [CHANGES](CHANGES.md).
 
-API fingerprint: `baaddcafd570b9d0`
+API fingerprint: `127d16f4e4da3184`
 
 The same classes are exposed to Rust (`EngineContext` calls), to JavaScript/TypeScript (bindings generated from the registry, [crysirror.d.ts](crysirror.d.ts)) and to inspection tools.
 
@@ -963,7 +963,7 @@ Every typed engine command and the API member that issues it. `tests/api_coverag
 | runtime | `snapshot` | `Save.save` |
 | runtime | `restore` | `Save.load` |
 
-Unmapped `world` commands: ["set_node_pose", "set_program", "set_diffuse_probe", "set_planar_reflection", "set_drawable_uv_mask", "set_projected_normals"]
+Unmapped `world` commands: ["set_node_pose", "set_program", "set_diffuse_probe", "set_planar_reflection", "set_native_sun_atlas", "set_drawable_uv_mask", "set_projected_normals"]
 
 Unmapped `layer` commands: ["set_pose_copies", "set_blend"]
 
@@ -6021,6 +6021,8 @@ Used by: `World.setEnvironment`, `world.set_environment`.
 | Field | Rust type | Default | Description |
 |---|---|---|---|
 | `glow` | `Option<Glow>` | — | Optional scene-linear glow. When present it replaces the legacy bloom mix. |
+| `nd_title_glow` | `Option<NdTitleGlow>` | — | Opt-in original title HDR RGB glow, separate from generic PBR bloom and display HDR. The field is published only by the exact engine view. |
+| `nd_title_sdr_camera` | `Option<Camera>` | — | Title-only native SDR display transfer; the exact authored camera must match the camera in the current scene submission. |
 | `color_lut` | `Option<ColorLut>` | — | Display RGB cube flattened to a strip of horizontal blue slices. |
 | `vignette` | `Option<Vignette>` | — | Scene-only edge attenuation, before the display transfer and UI. |
 | `screen_surface_lighting` | `bool` | `false` | Resolve unshadowed spherical irradiance and sun visibility into a screen attachment before opaque materials sample it. Opt in only when the client has authored screen-light receivers. |
@@ -6029,6 +6031,7 @@ Used by: `World.setEnvironment`, `world.set_environment`.
 | `projected_normals` | `Option<std::sync::Arc<crate::surface_print::ProjectedNormals>>` | — | Sparse projection of authored detail normals onto visible receiver positions. |
 | `drawable_uv_mask` | `Option<std::sync::Arc<Vec<u32>>>` | — | Shared 64×64 R8 UV mask, four texels per word, x first. |
 | `planar_reflection` | `Option<[f32;4]>` | — | World-space mirror plane (n·x+w=0) for surfaces requesting the camera-projected reflection buffer; never a global environment reflection. |
+| `native_sun_atlas` | `Option<NativeSunAtlas>` | — | Native sunlight depth atlas. Not a replacement for ordinary PBR shadows. |
 | `hdr` | `Option<String>` | `null` | Equirectangular Radiance `.hdr` asset for image-based lighting and the sky. `None` uses a procedural gradient sky. |
 | `intensity` | `f32` | `1.0` | Multiplier of the environment light (sky, IBL, GI fallback). |
 | `rotation_degrees` | `f32` | `0.0` | Rotation of the environment around +Y, degrees. |
@@ -6232,6 +6235,7 @@ Used by: `EntitySpec.material`, `Entity.setMaterial`.
 | `specular_factor` | `f32` | `1.0` | Dielectric specular strength (KHR_materials_specular `specularFactor`). |
 | `indirect_light_scale` | `f32` | — | Multiplier of this drawable's indirect illumination only; never scales its key light. |
 | `uv_mask_diffuse` | `Option<f32>` | — | At a value of one in the runtime UV mask, multiply linear albedo by this value. |
+| `temple_stone_normal` | `Option<[f32; 2]>` | — | Opt-in UC1 Temple legacy point receiver. [height softness, secondary normal UV multiplier]. Normal/metallic-roughness/opacity slots carry the original T1/T2/T0 respectively; these do not alter PBR opacity or metalness. AUX.w carries the source pre-interpolated mask. |
 | `alpha_mode` | `AlphaMode` | `"opaque"` | Opaque, mask (cutout) or one of the transparent blend modes. |
 | `shadow_only` | `bool` | — | This source subset is an invisible lighting proxy, even on an otherwise visible model. |
 | `raster_queue` | `Option<RasterQueue>` | `null` | Explicit raster queue and forward depth state. Omission keeps the alpha mode's default passes. |
@@ -6346,6 +6350,7 @@ Variants are tagged by `"kind"`.
 | `window_glass` | `env: f32, gloss: [f32;2], exponent: f32, clamp: [f32;2], incidence: [f32;2], sun: bool` | Translucent late-pass glass with authored local cubemap and opacity mask. |
 | `leaf_blinn` | `specular_color: [f32; 3], strength: f32, exponent: f32, translucency: [f32; 4], vertex_light: bool` | Two-sided foliage with a masked, tinted Blinn highlight, not a reflection from the global scene environment. |
 | `hair_strands` | `lobe1: [f32;4], lobe2: [f32;4], shift: [f32;2], exponent: [f32;2], noise_repeat: f32, noise_scale: f32, env_scale: f32, spec_saturation: f32` | Shifted strand lobes; optional material-local reflection cube (packed in the emissive atlas) is lit and tinted by the hair albedo, not emissive. |
+| `probe_lit_surface` | `scatter: [f32; 3], occluded: [f32; 3], occlusion_gain: f32, primary: [f32; 3], secondary: [f32; 3], environment_gain: f32` | Directional diffuse from the model's irradiance probe, with optional coloured backscatter and two specular lobes. Each lobe stores [strength, exponent at blue=0, exponent at blue=1]. Specular red masks both lobes, occlusion green controls the indirect tint. |
 | `masked_local_gloss` | `tint: [f32; 3], strength: f32, exponent: f32, second_strength: f32, second_exponent: f32` | Up to two direct-light Blinn lobes masked by the green channel of the specular map. Neither Fresnel nor a scene reflection is added. |
 | `actor_contact_frost` | `slope: [f32;4], snow_in: [f32;3], snow_out: [f32;3], diffuse: [f32;3]` | A material-local second UV connects the actor contact atlas to its original slope map, bump and the two diffuse snow colors. Other lighting remains in the host forward pass (not a full RSX shader emulation). |
 | `planar_water` | `brightness: f32, exponent: f32, clamp: [f32;2], incidence: [f32;2]` | Original projective water reflection lobe. The primary scene behind the transparent receiver remains available as transmitted light. |
@@ -6468,6 +6473,7 @@ Distance attenuation inside [`LightSpec::range`]. Variants are tagged by `"kind"
 | `inverse_square` | — | Physical 1/d² with a smooth window ending at the range. |
 | `exponent` | `exponent: f32` | `(1 − d²/r²)^exponent` with no 1/d² term (UE's non-inverse-squared lights, and artist-tuned lights of older engines). Intensity is then the illuminance at the light's position. |
 | `linear` | `exponent: f32` | `(1 − d/r)^exponent` with no 1/d² term, linear in distance (the punctual lights of WebGL engines without physical units). Intensity is the illuminance at the light's position. |
+| `linear_ramp256` | — | Direct diffuse response of a legacy 256-texel R8 linear ramp, bilinear sampled at u=1-d/r and clamped at both ends. Only admissible on a point light, with independently attested source. |
 
 ### ReflectionProbeSpec
 
@@ -8354,6 +8360,7 @@ Variants are tagged by `"op"`.
 | `set_streaming` | `name: String, level: Option<StreamingLevel>` | Issued by `World.streamLevel`. |
 | `set_video` | `name: String, video: Option<VideoSpec>` | Create, replace (keeping its surface slot) or remove a named video. |
 | `set_planar_reflection` | `plane: Option<[f32;4]>` | — |
+| `set_native_sun_atlas` | `packet: Option<crate::view::NativeSunAtlas>` | — |
 | `set_drawable_uv_mask` | `field: Option<std::sync::Arc<Vec<u32>>>` | — |
 | `set_projected_normals` | `field: Option<std::sync::Arc<crate::surface_print::ProjectedNormals>>` | — |
 | `set_environment` | `environment: crate::view::Environment` | Issued by `World.setEnvironment`. |

@@ -27,7 +27,7 @@ impl Ctx<'_> {
     }
     /// Argument `i`, or the caller when absent (the natives' fallback to
     /// the current process).
-    fn arg_or_self(&self, a: &[u32; MAX_ARGS], n: usize, i: usize) -> u32 {
+    pub(super) fn arg_or_self(&self, a: &[u32; MAX_ARGS], n: usize, i: usize) -> u32 {
         if n > i { a[i] } else { self.self_name() }
     }
     fn agent(&mut self, name: u32) -> Option<&mut Agent> {
@@ -159,6 +159,29 @@ impl Ctx<'_> {
                 }
                 ok(0)
             }
+            // UC1 195010 -> 3db040 resolves the live named NPC,
+            // d9c68/a2bf8 resolves the actual spawner frame, and
+            // 1950f8..19510c copies XYZ while retaining +10540 radius.
+            "npc-set-zone-center" if dc.uc1 => {
+                if n >= 2
+                    && let Some(((center, _), _)) = self.world.spawner_locator(a[1])
+                    && center.iter().all(|v| v.is_finite())
+                    && let Some(control) = self.world.uc1_npc_control(a[0])
+                {
+                    control.zone_center = Some(center);
+                }
+                ok(0)
+            }
+            // UC1 194f58 ... 194fe4 stores the authored float in W
+            // without touching the center (no UC2 abs() conversion).
+            "npc-set-zone-radius" if dc.uc1 => {
+                if n >= 2 && f(1).is_finite()
+                    && let Some(control) = self.world.uc1_npc_control(a[0])
+                {
+                    control.zone_radius = Some(f(1));
+                }
+                ok(0)
+            }
             // (npc-set-zone-center npc spawner), `sub_1B2DA0(npc, 0)`.
             "npc-set-zone-center" => {
                 let who = self.arg_or_self(a, n, 0);
@@ -278,7 +301,15 @@ impl Ctx<'_> {
                 }
                 ok(0)
             }
-            // Configuration +0x20 skill bits.
+            // UC1 wrappers 0x194080/0x194008 resolve a raw NPC SID
+            // then update its own 32-bit word, not sequel configuration.
+            "npc-add-skill" | "npc-remove-skill" if dc.uc1 => {
+                if n >= 2 && let Some(control) = self.world.uc1_npc_control(a[0]) {
+                    control.skill(a[1], name == "npc-add-skill");
+                }
+                ok(0)
+            }
+            // Configuration +0x20 skill bits (UC2/3).
             "npc-add-skill" | "npc-remove-skill" => {
                 let who = self.arg_or_self(a, n, 0);
                 let bit = 1u64 << ((if n > 1 { a[1] } else { 0 }) & 63);
@@ -347,7 +378,8 @@ impl Ctx<'_> {
                 }
                 ok(0)
             }
-            "npc-set-can-die" => {
+            // UC1 has its own named vitality owner; it is not an Agent flag.
+            "npc-set-can-die" if !dc.uc1 => {
                 let who = self.arg_or_self(a, n, 0);
                 if let Some(agent) = self.agent(who) {
                     agent.can_die = flag(1);
@@ -398,6 +430,16 @@ impl Ctx<'_> {
             "set-object-faction" => {
                 if n <= 1 {
                     self.inner.error(format!("{name}: needs two arguments. got {n}"));
+                    return ok(0);
+                }
+                if dc.uc3 {
+                    // 8180C checks original faction bounds (38B3C +
+                    // 82ACC0) before updating live Character slot +276.
+                    if let Some(value) = npc::RetailUc3Faction::new(a[1]) {
+                        if let Some(agent) = self.agent(a[0]) { agent.uc3_faction = Some(value); }
+                        return ok(0);
+                    }
+                    self.inner.error(format!("{name}: Invalid UC3 faction type {} specified", a[1] as i32));
                     return ok(0);
                 }
                 if a[1] > 11 {
@@ -465,12 +507,31 @@ impl Ctx<'_> {
                 if !self.has_agent(who) {
                     return Ok(self.missing_npc("npc-move-to-spawner", who));
                 }
-                let Some((target, rotation)) = self.world.locator(spawner) else {
+                // BCAS25009 139DC8 validates the authored spawner
+                // frame via 88FD84; DA9D0 queues that spawner, not its
+                // currently animated object. The mode-3 receiver samples
+                // the same source, including a valid parent's frame.
+                let destination = if dc.uc3 { self.world.spawner_locator(spawner) }
+                    else { self.world.locator(spawner).map(|frame| (frame,None)) };
+                let Some(((target, rotation), parent)) = destination else {
                     self.inner.error("npc-move-to-spawner: Expected at least two arguments (npc-name string) (spawner-name string)".into());
                     return ok(0);
                 };
                 let radius = match self.world.property(spawner, TAG_ZONE_RADIUS) {
                     Some(super::Property::Float(r)) if r > 0. => r,
+                    // BCAS25009 139F94 supplies .5 to 11894 when
+                    // +A28A0AEC is absent. DA9D0 stores it separately
+                    // from the named spawner. Scope to the four proved
+                    // Docks terminal callbacks and their live wharf.
+                    None if dc.uc3 && name == "wait-npc-move-to-spawner"
+                        && parent == Some(sid("wharf-cluster-b-1"))
+                        && self.world.object_type(who) == Some(sid("Pirate"))
+                        && [
+                            (sid("npc-docks-runner-1"), sid("pos-runner-goal-a-3")),
+                            (sid("npc-docks-runner-2"), sid("pos-runner-goal-b-3")),
+                            (sid("npc-docks-runner-3"), sid("pos-runner-goal-c-3")),
+                            (sid("npc-docks-runner-4"), sid("pos-runner-goal-d-3")),
+                        ].contains(&(who,spawner)) => 0.5,
                     _ => 0.,
                 };
                 let forward = glam::Quat::from_array(rotation).normalize() * glam::Vec3::Z;
@@ -756,7 +817,31 @@ impl Ctx<'_> {
                 }
                 ok(0)
             }
-            // (npc-update-move-dest npc point): re-path a move order.
+            // BCAS25009 1373DC parses the living NPC and the frame,
+            // taking only its translation (920894). 85609C reaches the
+            // active lower mode-2 navigation receiver, not the ScriptSkill
+            // order issuer. Preserve the in-flight upper motion ticket.
+            "npc-update-move-dest" if dc.uc3 => {
+                if n < 2 || a[1] == 0 { return ok(0); }
+                let to = Self::vec3(dc, a[1])?;
+                if !to.iter().all(|c| c.is_finite()) { return ok(0); }
+                let who = self.object(who);
+                let Some(from) = self.world.agents_ref().and_then(|a| a.get(who)).and_then(|actor|
+                    (actor.hit_points > 0. && matches!(actor.order, Some(Order::Move { .. })))
+                        .then_some(actor.position)) else { return ok(0); };
+                let walk = self.world.scripted_nav_path(from, to);
+                let crossing = self.world.scripted_nav_crossing(who, from, to, walk.as_deref());
+                // Admit only a proved walking retarget to the existing
+                // travel lane. No invented straight-line/final pivot when
+                // the receiver would need an unported traversal or terminal.
+                if crossing.is_none() && let Some(walk) = walk.filter(|p| !p.is_empty())
+                    && let Some(actor) = self.agent(who)
+                    && let Some(Order::Move { path, .. }) = actor.order.as_mut() {
+                    *path = walk;
+                }
+                ok(0)
+            }
+            // Legacy (npc-update-move-dest npc point) compatibility.
             "npc-update-move-dest" => {
                 if n < 2 || a[1] == 0 {
                     return ok(0);
@@ -835,7 +920,9 @@ impl Ctx<'_> {
             // 228868 calls F36C4(actor,1); 0 is Object, not Player.
             "npc-set-to-player-faction" => {
                 if let Some(agent) = self.agent(who) {
-                    agent.faction = Some(npc::PLAYER_FACTION);
+                    // UC3 13C2B8 → 38A24 selects raw player faction 2.
+                    if dc.uc3 { agent.uc3_faction = Some(npc::RetailUc3Faction::PLAYER); }
+                    else { agent.faction = Some(npc::PLAYER_FACTION); }
                 }
                 ok(0)
             }

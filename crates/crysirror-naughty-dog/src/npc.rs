@@ -13,6 +13,38 @@
 use glam::Vec3;
 use std::collections::HashMap;
 
+/// Two independent bits in the BCAS25009 actor’s +0x578 word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetailMeleeInitiative {
+    configured: bool,
+    effective: bool,
+    explicit_script: bool,
+}
+impl RetailMeleeInitiative {
+    // 137258 copies one explicit script Boolean into bits 16 and 17.
+    pub(crate) const fn from_setting(allowed: bool) -> Self {
+        Self { configured: allowed, effective: allowed, explicit_script:true }
+    }
+    // E7078 and E7088 fill both original bits from the matching scenario
+    // birth value, not from an authored script write.
+    pub(crate) const fn from_retail_birth() -> Self {
+        Self { configured:true, effective:true, explicit_script:false }
+    }
+    // EF3B8 reads the transient bit only; 196768/196774 distinguish them.
+    pub(crate) const fn effective(self) -> bool { self.effective }
+
+    // 196860–196870 restores bit 17 from the authored bit 16 only after
+    // the stock PlayerMeleeSkillNew guard accepts the handoff.
+    pub(crate) fn restore_after_native_handoff(&mut self) {
+        self.effective = self.configured;
+    }
+}
+
+/// A report originally written by the BCAS25009 `npc-add-combat-contact`:
+/// its contact kind 5 is not interchangeable with common confirmed status 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetailContactKind { ScriptCombat }
+
 /// Movement types of `npc-move-to(-spawner)`: argument 0 walk, 1 run,
 /// 2 sprint map to the native motion codes 1, 3 and 5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +144,52 @@ pub fn spawn_faction(kind:u32)->Option<u32> {
     else if kind==sid("Flynn") {Some(8)}
     else if kind==sid("Rescuer") {Some(1)} // 1FB5E8@1FB634, before common AI spawn
     else {None}
+}
+
+/// BCAS25009 faction byte. UC3 uses a separate 18-entry table; raw 2
+/// is Player here, not an enemy under the twelve-entry UC2 mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RetailUc3Faction(u8);
+impl RetailUc3Faction {
+    pub(crate) const PLAYER: Self = Self(2);
+    pub(crate) const SOLDIER: Self = Self(3);
+    pub(crate) const SULLIVAN: Self = Self(6);
+    pub(crate) const CUTTER: Self = Self(7);
+    // 38B8C..38D40 decodes the native symmetric table at D79BA7.
+    // 66F7F4's known dynamic relation 3 ↔ 6 does not affect Player row 2.
+    const DEFAULT_RELATIONS: [&'static [u8; 18]; 18] = [
+        b".-..........-.....",
+        b"-.----------------",
+        b".-+--+++++++-+-..-",
+        b".--++---------+..+",
+        b".--++.--------+..+",
+        b".-+-.+++++++-+-..-",
+        b".-+--+++++++-+-..-",
+        b".-+--+++++++-+-..-",
+        b".-+--+++++++-+-..-",
+        b".-+--+++++++-+-..-",
+        b".-+--+++++++-+-..-",
+        b".-+--+++++++-+-..-",
+        b"------------------",
+        b".-+--+++++++-+----",
+        b".--++---------+---",
+        b".-..........---+--",
+        b".-..........----+-",
+        b".--++------------+",
+    ];
+    pub(crate) fn new(raw: u32) -> Option<Self> { (raw < 18).then(|| Self(raw as u8)) }
+    pub(crate) fn hostile_to_player(self) -> bool {
+        Self::DEFAULT_RELATIONS[usize::from(Self::PLAYER.0)][usize::from(self.0)] == b'-'
+    }
+    pub(crate) fn known_spawn(kind: u32) -> Option<Self> {
+        use crate::dc::sid;
+        // EuroThug +0x10 → 10DFE0 (Soldier); Cutter 1025A4, Sullivan
+        // 10FE0C. All use the native faction setter through +0x114.
+        if kind == sid("EuroThug") { Some(Self::SOLDIER) }
+        else if kind == sid("Cutter") { Some(Self::CUTTER) }
+        else if kind == sid("Sullivan") { Some(Self::SULLIVAN) }
+        else { None }
+    }
 }
 
 /// Contact status codes of `npc-override-contact-status` (argument 0, 1,
@@ -303,6 +381,10 @@ pub struct Agent {
     pub knowledge: u32,
     /// Contact statuses by process name (`npc-override-contact-status`).
     pub contacts: HashMap<u32, u32>,
+    uc3_player_script_contact: bool,
+    // BCAS25009 13BAA8 stores the observer's 300Hz clock for the
+    // visual script row. Keep the target incarnation separately from LOS.
+    uc3_player_script_visual: Option<(u64, u32)>,
     /// Posed point of the last ordinary player report (contact +64),
     /// from perception or script. A report does not select a primary.
     pub player_sight_point: Option<[f32; 3]>,
@@ -324,6 +406,18 @@ pub struct Agent {
     /// Health component's invulnerability toggle (+0x15C vtable +0x4C).
     pub can_die: bool,
     pub can_be_hit: bool,
+    /// Script overrides belong to this live actor, not its spawner or team.
+    /// UC3 keeps targeting and initiating on different native objects.
+    pub(crate) ai_off: bool,
+    /// BCAS25009 scripted AI binding, separate from Off. The bound
+    /// actor is still present for explicit movement, pose and attacks.
+    pub(crate) uc3_ai_interrupt: bool,
+    pub(crate) uc3_demeanor: Option<crate::uc3_npc_demeanor::Slots>,
+    pub(crate) melee_blocked: bool,
+    pub(crate) melee_initiative: Option<RetailMeleeInitiative>,
+    /// UC3 NPC +0x938, script-selected attack list (zero clears it).
+    pub(crate) forced_melee_list: u32,
+    pub(crate) finisher_disabled: bool,
     /// Targeting flag bit 14 (`npc-set-ignore`).
     pub ignored: bool,
     /// Focusable +0x38 bit 7. The actor is already in a grapple.
@@ -332,6 +426,7 @@ pub struct Agent {
     pub defunct: bool,
     /// Faction 0–11 (`set-object-faction`, `sub_F36C4`).
     pub faction: Option<u32>,
+    pub(crate) uc3_faction: Option<RetailUc3Faction>,
     pub zones: [Zone; 2],
     /// +0x1858 bit 30. Without a secondary override 0x1CDAE0
     /// copies all three primary fields, even on static zones.
@@ -370,6 +465,11 @@ pub struct Agent {
     /// (`npc-set-patrol-route`, `sub_1CDFC0`).
     pub patrol: Option<(u32, f32, f32)>,
     pub(crate) entry_patrol: Option<EntryPatrol>,
+    pub(crate) uc3_retained_patrol_route: Option<u32>,
+    // Ordinary first sight belongs to this actor, not the generic
+    // combat knowledge table or another generation of the spawner.
+    pub(crate) uc3_first_contact: Option<crate::vision::Uc3FirstContact>,
+    pub(crate) uc3_ordinary_visibility: Option<crate::vision::Uc3CurrentVisibility>,
     /// Skill 26 navigation only. Not a skill-2 script order or a
     /// completed action. Occupancy needs an animation-owner callback.
     pub(crate) cine_walk: Option<CineWalk>,
@@ -441,6 +541,8 @@ impl Agent {
             traversal_mask: u32::MAX,
             knowledge: KNOWLEDGE_UNAWARE,
             contacts: HashMap::new(),
+            uc3_player_script_contact:false,
+            uc3_player_script_visual:None,
             player_sight_point: None,
             prefer_target: None,
             demeanor: 0,
@@ -451,10 +553,18 @@ impl Agent {
             combat_behavior_since: 0,
             can_die: true,
             can_be_hit: true,
+            ai_off: false,
+            uc3_ai_interrupt: false,
+            uc3_demeanor: None,
+            melee_blocked: false,
+            melee_initiative: None,
+            forced_melee_list: 0,
+            finisher_disabled: false,
             ignored: false,
             grappled: false,
             defunct: false,
             faction: None,
+            uc3_faction: None,
             zones: [Zone::default(); 2],
             separate_secondary_zone: false,
             weapon_visible: true,
@@ -473,6 +583,9 @@ impl Agent {
             gun: crate::combat::Gun { ammo: 30, ..Default::default() },
             patrol: None,
             entry_patrol: None,
+            uc3_retained_patrol_route: None,
+            uc3_first_contact: None,
+            uc3_ordinary_visibility: None,
             cine_walk: None,
             nav_owner: None,
             took_cover: false,
@@ -672,6 +785,41 @@ impl Agent {
     /// actor's overall knowledge. An explicit null asks about any record.
     pub fn has_confirmed_contact(&self, object: u32) -> bool {
         confirmed(&self.contacts, object)
+    }
+
+    pub(crate) fn can_oppose_player(&self) -> bool {
+        // An unfactioned scripted encounter can still explicitly grant
+        // permission. Never acquire a known companion or neutral object.
+        if let Some(faction) = self.uc3_faction { return faction.hostile_to_player(); }
+        default_relation_to_player(self.faction).is_none_or(|relation| relation == 2)
+    }
+
+    pub(crate) fn record_uc3_script_combat_contact(&mut self, target:u32) {
+        if target==crate::dc::sid("player") && self.has_confirmed_contact(target)
+            && !self.defunct && self.hit_points>0. {
+            self.uc3_player_script_contact=true;
+        }
+    }
+
+    pub(crate) fn uc3_confirmed_contact_kind(&self, target:u32) -> Option<RetailContactKind> {
+        (target==crate::dc::sid("player") && self.uc3_player_script_contact
+            && self.has_confirmed_contact(target) && !self.defunct && self.hit_points>0.)
+            .then_some(RetailContactKind::ScriptCombat)
+    }
+
+    pub(crate) fn autonomous_ai_enabled(&self) -> bool {
+        !self.ai_off && !self.uc3_ai_interrupt
+    }
+
+    pub(crate) fn melee_targetable(&self) -> bool {
+        !self.melee_blocked && !self.ignored && !self.grappled && !self.defunct && self.health > 0.
+    }
+
+    /// Only an explicit permission plus an active controller is evidence of
+    /// script-authorized initiation. Targetability is a separate decision.
+    pub(crate) fn scripted_melee_allowed(&self) -> bool {
+        self.melee_initiative.is_some_and(|v|v.explicit_script && v.effective()) && !self.ai_off && !self.defunct
+            && !self.grappled && self.health > 0.
     }
 
     /// `npc-is-player-in-front?` (`sub_228A40`): the player is within 2 m
@@ -1204,12 +1352,20 @@ impl Agents {
 
     pub(crate) fn on_defeat(&mut self, name: u32) {
         if let Some(a) = self.agents.get_mut(&name) {
+            a.uc3_player_script_contact=false;
+            a.uc3_player_script_visual=None;
             self.defeated_contacts.insert(name, std::mem::take(&mut a.contacts));
         }
     }
 
     pub(crate) fn release_contacts(&mut self, name: u32) {
         self.defeated_contacts.remove(&name);
+        if name==crate::dc::sid("player") {
+            for agent in self.agents.values_mut() {
+                agent.uc3_player_script_contact=false;
+                agent.uc3_player_script_visual=None;
+            }
+        }
         for contacts in self.defeated_contacts.values_mut() {
             contacts.remove(&name);
         }
@@ -1222,7 +1378,30 @@ impl Agents {
         self.defeated_contacts.get(&name).or_else(|| self.agents.get(&name).map(|a| &a.contacts))
     }
 
-    pub(crate) fn override_contact(&mut self, who: u32, contact: u32, status: u32, player_point: Option<[f32; 3]>) {
+    /// BCAS25009 13B9B4→159394: script-sourced contact kind 5 and
+    /// 13BAA8's observer clock, distinct from directly observed sight.
+    /// Only the resolved hostile Soldier→Player branch is owned here.
+    /// The optional native demeanor request has its own clock predicate.
+    pub(crate) fn uc3_script_visual_player(&mut self, who:u32, generation:u64, now:u32) {
+        let name=self.object_name(who);
+        let player=crate::dc::sid("player");
+        if name==player || self.defeated_contacts.contains_key(&name) {return;}
+        let Some(actor)=self.agents.get_mut(&name).filter(|a|
+            a.uc3_faction==Some(RetailUc3Faction::SOLDIER) && !a.defunct && a.hit_points>0.)
+            else {return};
+        actor.contacts.insert(player,3);
+        actor.uc3_player_script_contact=false;
+        actor.uc3_player_script_visual=Some((generation,now));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uc3_script_visual_stamp(&self, who:u32, generation:u64)->Option<u32> {
+        let actor=self.get(who)?;
+        let (target,now)=actor.uc3_player_script_visual?;
+        (target==generation && actor.has_confirmed_contact(crate::dc::sid("player"))).then_some(now)
+    }
+
+    pub(crate) fn override_contact(&mut self, who: u32, contact: u32, status: u32, player_point: Option<[f32; 3]>) -> bool {
         let name = self.object_name(who);
         let contact = self.object_name(contact);
         // 1D6748 checks identity, faction and the *target* focusable
@@ -1230,7 +1409,7 @@ impl Agents {
         // ignored observer may still learn about another actor; +80
         // (grappled) is a separate flag. Keep legacy admission for an
         // unresolved faction (e.g. a defeated, still registered owner).
-        if name == contact { return; }
+        if name == contact { return false; }
         let observer = self.agents.get(&name).and_then(|a| a.faction);
         let target = self.agents.get(&contact);
         let faction = if contact == crate::dc::sid("player") {
@@ -1240,24 +1419,32 @@ impl Agents {
         };
         if target.is_some_and(|a| a.ignored)
             || default_relation(observer, faction).is_some_and(|r| r != 2) {
-            return;
+            return false;
         }
         // Only statuses 2/3 can allocate (+1D1F50); 1 updates an
         // existing slot without creating an otherwise absent contact.
         if status == 1 && !self.contacts(who).is_some_and(|c| c.contains_key(&contact)) {
-            return;
+            return false;
         }
         if let Some(table) = self.defeated_contacts.get_mut(&name) {
             table.insert(contact, status);
         } else if let Some(agent) = self.agents.get_mut(&name) {
             agent.contacts.insert(contact, status);
+            // A generic projection alone is not proof of an exact class-5
+            // row even when it keeps the same status. Only the typed
+            // caller can restore that witness after this write.
             if contact == crate::dc::sid("player") {
+                agent.uc3_player_script_contact=false;
+                agent.uc3_player_script_visual=None;
                 // 1D6B60..1D6B94 and 1D6CDC..1D6D08 use 23A97C for
                 // both a new and an existing contact, even at equal status.
                 // Never substitute the player's origin or reuse a stale pose.
                 agent.player_sight_point = player_point;
             }
+        } else {
+            return false;
         }
+        true
     }
 
     /// Step every order; returns the agents whose order completed.
@@ -1594,4 +1781,17 @@ mod tests {
         assert!(!a.in_front([1.5, 0., 0.5]));
         assert!(!a.in_front([0., 0., -1.]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn uc3_retail_initiative_restores_configured_not_last_effective_value() {
+    let mut on = RetailMeleeInitiative::from_setting(true);
+    on.effective = false;
+    on.restore_after_native_handoff();
+    assert!(on.effective());
+    let mut off = RetailMeleeInitiative::from_setting(false);
+    off.effective = true;
+    off.restore_after_native_handoff();
+    assert!(!off.effective());
 }

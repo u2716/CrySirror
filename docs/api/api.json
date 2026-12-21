@@ -22254,6 +22254,18 @@
         },
         {
           "default": null,
+          "doc": "Opt-in original title HDR RGB glow, separate from generic PBR bloom and display HDR. The field is published only by the exact engine view.",
+          "name": "nd_title_glow",
+          "rust_type": "Option<NdTitleGlow>"
+        },
+        {
+          "default": null,
+          "doc": "Title-only native SDR display transfer; the exact authored camera must match the camera in the current scene submission.",
+          "name": "nd_title_sdr_camera",
+          "rust_type": "Option<Camera>"
+        },
+        {
+          "default": null,
           "doc": "Display RGB cube flattened to a strip of horizontal blue slices.",
           "name": "color_lut",
           "rust_type": "Option<ColorLut>"
@@ -22299,6 +22311,12 @@
           "doc": "World-space mirror plane (n·x+w=0) for surfaces requesting the camera-projected reflection buffer; never a global environment reflection.",
           "name": "planar_reflection",
           "rust_type": "Option<[f32;4]>"
+        },
+        {
+          "default": null,
+          "doc": "Native sunlight depth atlas. Not a replacement for ordinary PBR shadows.",
+          "name": "native_sun_atlas",
+          "rust_type": "Option<NativeSunAtlas>"
         },
         {
           "default": null,
@@ -23124,6 +23142,12 @@
           "rust_type": "Option<f32>"
         },
         {
+          "default": null,
+          "doc": "Opt-in UC1 Temple legacy point receiver. [height softness, secondary normal UV multiplier]. Normal/metallic-roughness/opacity slots carry the original T1/T2/T0 respectively; these do not alter PBR opacity or metalness. AUX.w carries the source pre-interpolated mask.",
+          "name": "temple_stone_normal",
+          "rust_type": "Option<[f32; 2]>"
+        },
+        {
           "default": "opaque",
           "doc": "Opaque, mask (cutout) or one of the transparent blend modes.",
           "name": "alpha_mode",
@@ -23734,6 +23758,12 @@
         },
         {
           "default": null,
+          "doc": "Directional diffuse from the model's irradiance probe, with optional coloured backscatter and two specular lobes. Each lobe stores [strength, exponent at blue=0, exponent at blue=1]. Specular red masks both lobes, occlusion green controls the indirect tint.",
+          "name": "probe_lit_surface",
+          "rust_type": "scatter: [f32; 3], occluded: [f32; 3], occlusion_gain: f32, primary: [f32; 3], secondary: [f32; 3], environment_gain: f32"
+        },
+        {
+          "default": null,
           "doc": "Up to two direct-light Blinn lobes masked by the green channel of the specular map. Neither Fresnel nor a scene reflection is added.",
           "name": "masked_local_gloss",
           "rust_type": "tint: [f32; 3], strength: f32, exponent: f32, second_strength: f32, second_exponent: f32"
@@ -24060,6 +24090,12 @@
           "doc": "`(1 − d/r)^exponent` with no 1/d² term, linear in distance (the punctual lights of WebGL engines without physical units). Intensity is the illuminance at the light's position.",
           "name": "linear",
           "rust_type": "exponent: f32"
+        },
+        {
+          "default": null,
+          "doc": "Direct diffuse response of a legacy 256-texel R8 linear ramp, bilinear sampled at u=1-d/r and clamped at both ends. Only admissible on a point light, with independently attested source.",
+          "name": "linear_ramp256",
+          "rust_type": ""
         }
       ],
       "name": "Falloff",
@@ -30223,6 +30259,12 @@
         {
           "default": null,
           "doc": "",
+          "name": "set_native_sun_atlas",
+          "rust_type": "packet: Option<crate::view::NativeSunAtlas>"
+        },
+        {
+          "default": null,
+          "doc": "",
           "name": "set_drawable_uv_mask",
           "rust_type": "field: Option<std::sync::Arc<Vec<u32>>>"
         },
@@ -31714,7 +31756,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "baaddcafd570b9d0",
+  "fingerprint": "127d16f4e4da3184",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

@@ -52,15 +52,27 @@ pub fn package_origin(p: &Loaded) -> Result<glam::Vec3> {
 pub(crate) fn no_display_key(k:u32)->bool{
     k==sid("level-no-display") || (1..=8).any(|i|k==sid(&format!("level-no-display-{i}")))
 }
-fn level_key(k:u32)->bool{
+pub(crate) fn level_key(k:u32)->bool{
     k==KEY_ALWAYS || k==sid("level") || k==sid("level-no-display") ||
         (1..=8).any(|i|k==sid(&format!("level-{i}"))||k==sid(&format!("level-no-display-{i}")))
+}
+
+/// The package writer emits a null grid and null first region for an
+/// empty tree (retail UC1 menu-ingame.pak, payload 0x6b78).
+/// Nonzero unrelocated values remain errors.
+pub(crate) fn tree_grid(p: &Loaded, payload: usize) -> Result<Option<usize>> {
+    if p.u32(payload)? == 0 && p.u32(payload + 4)? == 0
+        && p.ptr(payload).is_err() && p.ptr(payload + 4).is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(p.ptr(payload)?))
 }
 
 /// The level-selection regions of a `REGION_TREE` payload.
 pub fn load_regions(p: &Loaded, payload: usize) -> Result<Vec<LoadRegion>> {
     let mut out = Vec::new();
-    let grid=p.ptr(payload)?;
+    let Some(grid) = tree_grid(p, payload)? else { return Ok(out) };
     for i in 1..=65536 {
         let Ok(r) = p.ptr(payload + 4 * i) else { break };
         if r==grid{break;}
@@ -72,7 +84,7 @@ pub fn load_regions(p: &Loaded, payload: usize) -> Result<Vec<LoadRegion>> {
         if let Ok(t) = p.ptr(r + 0x20) {
             for k in 0..tags {
                 if p.u32(t + 8 * k)? == TAG_SCHEME {
-                    scheme = p.ptr(t + 8 * k + 4).and_then(|holder| p.ptr(holder)).ok();
+                    scheme = tag_lambda(p, t + 8 * k + 4).ok();
                 }
             }
         }
@@ -91,6 +103,14 @@ pub fn load_regions(p: &Loaded, payload: usize) -> Result<Vec<LoadRegion>> {
         if entries.iter().any(|(k,_)|level_key(*k)){out.push(LoadRegion { name, scheme, entries });}
     }
     Ok(out)
+}
+
+/// The script lambda of a region tag value at `at`. UC2 points at a holder
+/// of a pointer to a typed lambda; UC3 points at an untyped lambda record
+/// `{code, statics, 'function, ...}` ([`crate::script::is_lambda`]).
+pub(crate) fn tag_lambda(p: &crate::mesh::Loaded, at: usize) -> Result<usize> {
+    let holder = p.ptr(at)?;
+    if p.u32(holder + 8)? == crate::script::LAMBDA_FUNCTION { Ok(holder) } else { p.ptr(holder) }
 }
 
 /// Levels of scheme `n`: `(displayed, loaded without display)`.

@@ -606,6 +606,32 @@ impl PostFogLayers {
             .chain(&self.remote_range).chain(&self.remote_color).all(|v|v.is_finite()) && self.remote_density.is_finite()
     }
 }
+/// Authored per-view four-region depth caster projections and receiver
+/// lookup. Only explicit native-atlas programs can activate this pass.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSunAtlas {
+    pub camera: Camera,
+    pub canvas: [u32; 2],
+    pub view_proj_columns: [[[f32; 4]; 4]; 4],
+    pub lookup: [[f32; 4]; 4],
+}
+
+impl NativeSunAtlas {
+    pub fn valid(&self) -> bool {
+        self.canvas.into_iter().all(|n| (1..=32768).contains(&n))
+            && self.lookup.iter().flatten().all(|v| v.is_finite())
+            && self.view_proj_columns.iter().all(|m| {
+                m.iter().flatten().all(|v| v.is_finite())
+                    && [m[0][3], m[1][3], m[2][3], m[3][3]] == [0., 0., 0., 1.]
+                    && {
+                        let det = glam::Mat4::from_cols_array_2d(m).determinant();
+                        det.is_finite() && det != 0.
+                    }
+            })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Environment {
@@ -647,6 +673,9 @@ pub struct Environment {
     /// camera-projected reflection buffer; never a global environment reflection.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub planar_reflection: Option<[f32;4]>,
+    /// Native sunlight depth atlas. Not a replacement for ordinary PBR shadows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_sun_atlas: Option<NativeSunAtlas>,
     /// Equirectangular Radiance `.hdr` asset for image-based lighting and the
     /// sky. `None` uses a procedural gradient sky.
     #[serde(default)]
@@ -723,6 +752,9 @@ pub struct Environment {
     /// Authored screen resolve bank. Never apply together with per-surface fog.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub post_fog_layers:Option<PostFogLayers>,
+    /// The original opaque HDR screen fog pass, without reduced particles.
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub native_scene_fog:bool,
     /// Bloom mix strength (0 disables).
     #[serde(default = "bloom")]
     pub bloom: f32,
@@ -831,6 +863,7 @@ impl Default for Environment {
             thin_lens: None,
             drawable_uv_mask: None,
             planar_reflection: None,
+            native_sun_atlas: None,
             hdr: None,
             intensity: 1.,
             rotation_degrees: 0.,
@@ -846,7 +879,7 @@ impl Default for Environment {
             baked_vertex_scale: 1.,
             material_directional_radiance: None,
             snow_sheen: None,
-            particle_ambient_tint: None, particle_field_lighting:None, particle_tint:None, particle_layer_distances:None, reduced_particle_edge:None, post_fog_layers:None,
+            particle_ambient_tint: None, particle_field_lighting:None, particle_tint:None, particle_layer_distances:None, reduced_particle_edge:None, post_fog_layers:None, native_scene_fog:false,
             color_lut: None,
             glow: None,
             nd_title_glow: None,
@@ -871,6 +904,7 @@ impl Default for Environment {
 }
 impl Environment {
     pub fn validate(&self) -> Result<()> {
+        ensure!(self.native_sun_atlas.as_ref().is_none_or(|p| p.valid()), "invalid native sun atlas packet");
         ensure!(self.smaa.is_none_or(|q| q <= 2 && !self.temporal_aa), "invalid or conflicting SMAA quality");
         ensure!(self.drawable_uv_mask.as_ref().is_none_or(|p|p.len()==1024),"invalid drawable UV mask");
         if let Some(p) = &self.projected_normals { p.validate()?; }
@@ -936,6 +970,7 @@ impl Environment {
                 && self.particle_tint.is_none_or(|v|v.iter().all(|x|x.is_finite() && *x>=0.))
                 && self.particle_field_lighting.is_none_or(|v|v.finite())
                 && self.post_fog_layers.is_none_or(|v|v.finite())
+                && (!self.native_scene_fog || self.post_fog_layers.is_some() && self.fog.is_none())
                 && self.particle_ambient_tint.is_none_or(|v|v.iter().all(|x|x.is_finite() && *x>=0.))
                 && self.snow_sheen.is_none_or(|s|s.rim.iter().chain(&s.scatter).all(|v|v.is_finite() && *v>=0.) && s.cosines.iter().all(|v|v.is_finite()))
                 && self.material_directional_radiance.is_none_or(|v|v.iter().all(|c| c.is_finite() && *c>=0.))

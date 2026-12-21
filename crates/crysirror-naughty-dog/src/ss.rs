@@ -42,14 +42,49 @@ pub use camera_natives::{AnimatedCameraRequest, CameraRequester, CameraSuccessor
 use camera_natives::{Applied as CameraApplied, Handoff as CameraHandoff, Requests as CameraRequests};
 #[path = "ss_rail.rs"]
 pub mod rail_natives;
+#[path = "ss_uc3.rs"]
+mod uc3_natives;
+#[path = "ss_uc3_joypad.rs"]
+mod uc3_joypad;
+#[path = "ss_uc1.rs"]
+pub(crate) mod uc1_natives;
 
-/// A script setting override (`sub_15F480`): its value and the frame it
-/// expires after.
+/// A script setting override and its inclusive expiration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Setting {
-    pub value: u32,
-    pub until: u64,
+    value: u32,
+    until: SettingClock,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SettingClock {
+    HostFrame(u64),
+    Uc3GameTick(u64),
+}
+
+impl Setting {
+    fn through_frame(value: u32, until: u64) -> Self {
+        Self { value, until: SettingClock::HostFrame(until) }
+    }
+    fn uc3_through_tick(value: u32, now: f64, ticks: u64) -> Self {
+        Self { value, until: SettingClock::Uc3GameTick(Self::uc3_tick(now).saturating_add(ticks)) }
+    }
+    fn uc3_tick(now: f64) -> u64 {
+        // Same session game clock used by the player graph (900/300 = 3 s).
+        (now * 300.).round() as u64
+    }
+    fn active(self, frame: u64, now: f64) -> bool {
+        match self.until {
+            SettingClock::HostFrame(until) => frame <= until,
+            SettingClock::Uc3GameTick(until) => Self::uc3_tick(now) <= until,
+        }
+    }
+}
+
+/// Native PlayerMelee attack list selector, not the NPC's forced list.
+pub(crate) const UC3_PLAYER_ATTACK_LIST: u32 = 0x7b8e_670d;
+pub(crate) const UC3_PLAYER_BRAWL: u32 = sid("player-enable-brawl-mode");
+pub(crate) const UC3_STEALTH_TRAINING_GATE: u32 = sid("melee-disable-neckbreak");
 
 pub const KIND_BEGIN: u32 = 0;
 pub const KIND_END: u32 = 1;
@@ -63,6 +98,9 @@ pub const KIND_UPDATE: u32 = 3;
 /// `wait-frames` converts frames at 1/30 s (`*(toc-0x7cb4)` = 0.0333).
 const FRAME_SECONDS: f32 = 1. / 30.;
 const MAX_ERRORS: usize = 256;
+/// Type of UC3 entity groups (`{count, names}`, e.g. `npc-upstairs` in
+/// `ss-london`); its type name is not among the recovered strings.
+const UC3_ENTITY_GROUP: u32 = 0x0372_cf7e;
 /// State changes applied per process and frame.
 const MAX_TRANSITIONS: usize = 8;
 
@@ -146,6 +184,14 @@ pub enum ScriptedApExitAdmission {
 
 /// Engine services natives use. Names are `StringId`s.
 pub trait World {
+    /// Presence of a live, title-specific NPC configuration, not a mesh alone.
+    fn uc1_npc_control_ready(&self, _object: u32) -> bool { false }
+    fn uc1_npc_control(&mut self, _object: u32) -> Option<&mut crate::uc1_npc::ScriptControl> { None }
+    /// Reports whether all three original Jungle birth calls have a real
+    /// resident factory, before the stock callback consumes its one-shot.
+    fn uc1_jungle_wave_ready(&self) -> bool { false }
+    fn uc1_jungle_combat_birth(&mut self, _object: u32) -> bool { false }
+
     /// Seconds since the level started.
     fn now(&self) -> f64;
     /// 0x97DF4: selected content region and active language channels.
@@ -153,6 +199,8 @@ pub trait World {
     fn real_seconds(&self) -> f64 { self.now() }
     /// Script 13C84C consumes an authorized, selected save destination.
     fn request_script_autosave(&mut self) {}
+    /// UC3 PlayerMelee component time stamp; no effect on NPCs.
+    fn uc3_delay_air_punch(&mut self, _owner: u32, _ticks: u64) {}
     fn print(&mut self, text: &str);
     fn level_spawned(&self, level: u32) -> bool;
     /// 140E50 resolves the primary player's current incarnation and its
@@ -186,6 +234,8 @@ pub trait World {
     /// Fade the screen to `color` at `alpha` (1 opaque) over `seconds`.
     fn fade(&mut self, color: [f32; 3], alpha: f32, seconds: f32);
     fn camera(&mut self, name: u32, seconds: f32);
+    #[doc(hidden)]
+    fn uc1_camera_command(&mut self, _request: crate::uc1_camera::Command, _fixed_default: Option<f32>) {}
     fn named_follow_camera(&mut self,name:u32,seconds:f32){self.camera(name,seconds);}
     fn pivot_camera(&mut self, name: u32, seconds: f32) { self.camera(name, seconds); }
     fn semi_fixed_camera(&mut self,name:u32,seconds:f32){self.camera(name,seconds);}
@@ -226,6 +276,7 @@ pub trait World {
     fn predict_on_physics_driven(&mut self,_object:u32,_on:bool)->bool {false}
     fn freeze_nonphysical_binding(&mut self,_object:u32,_freeze:bool)->bool { false }
     fn player_focus_ignored(&self) -> bool { false }
+    fn uc3_current_visibility(&self, _observer: u32, _target: u32) -> bool { false }
     /// Current posed slot zero for an ordinary player contact, if available.
     fn player_contact_point(&self) -> Option<[f32; 3]> { None }
     fn set_focusable(&mut self, _object: u32, _grapple: bool, _enabled: bool) -> bool { false }
@@ -234,6 +285,14 @@ pub trait World {
     /// A scripted walk owns its wait until it arrives or another order replaces it.
     fn walk_player_to(&mut self, _point: [f32; 3]) -> Option<u64> { None }
     fn player_walk_pending(&self, _order: u64) -> bool { false }
+    fn uc2_walk_player_to(&mut self, _point: [f32; 3], _keep_speed: bool) -> Option<u64> { None }
+    fn uc2_player_walk_completed(&mut self, _order: u64) -> bool { false }
+    fn uc2_turn_player_to(&mut self, _point: [f32; 3]) -> Option<u64> { None }
+    fn uc2_player_turn_completed(&mut self, _order: u64) -> bool { false }
+    fn uc3_movement_row_exists(&self, _gait: u32) -> bool { false }
+    fn uc3_queue_directed_move(&mut self, _target: [f32; 3], _rotation: [f32; 4], _speed: f32) -> bool { false }
+    // Returns recognition of an authored route, not an arrival/track receipt.
+    fn uc3_queue_precise_move(&mut self, _target: [f32; 3], _rotation: [f32; 4]) -> bool { false }
     fn player_controls(&mut self, enabled: bool);
     /// sub_673FC8 sends a selector, not an explicit restriction bitset.
     fn player_control_preset(&mut self, preset: u32) { self.player_controls(preset == 5); }
@@ -253,6 +312,10 @@ pub trait World {
     }
     /// Identity of the request currently occupying a SimpleAnimator.
     fn animation_token(&self,_object:u32)->u64 {0}
+    fn foreground_animation(&self, _object: u32) -> Option<u32> { None }
+    fn uc3_start_direct_melee(&mut self, _roles: [u32;2], _action: u32,
+        _locator: ([f32;3],[f32;4])) -> bool { false }
+    fn uc3_start_london_escape(&mut self, _roles: [u32; 2], _action: u32) -> bool { false }
     /// Capture the dispatched instance and request before the script yields.
     fn animation_wait_receipt(&self, object: u32) -> (u32, u64) {
         (object, self.animation_token(object))
@@ -263,6 +326,9 @@ pub trait World {
     fn animation_request_finished(&self, owner: u32, request: u64) -> bool {
         self.animation_token(owner) != request || self.animation_wait_complete(owner)
     }
+    /// A stock UC1 @~done callback requires the exact loaded animation.
+    /// The ordinary waiter also wakes on failure or replacement.
+    fn uc1_igc_clip_finished(&self, _instance: u32, _serial: u64) -> bool { false }
     /// Whether the first requested playthrough has reached its end event.
     /// A looping animation can continue playing after the waiting script wakes.
     fn animation_wait_complete(&self, object: u32) -> bool {
@@ -273,6 +339,35 @@ pub trait World {
     fn in_region(&self, _object: u32, _region: u32) -> bool {
         false
     }
+    /// UC1 OldPlayer queries the already-updated region contact list.
+    fn uc1_encounter_spawnable(&self, _actor: u32, _limits: &[u32]) -> Option<bool> { None }
+    fn uc1_encounter_draw(&mut self) -> Option<u32> { None }
+    fn uc1_ocean_camera_supported(&self) -> bool { false }
+    fn uc1_ocean_camera_active(&mut self, _active: bool) {}
+    fn uc1_spawn_mist_boat(&mut self, _actor: u32) -> Result<bool, &'static str> {
+        Err("stock pirate-boat mist controller is not implemented")
+    }
+    fn uc1_sync_wheelhouse_task(&mut self, _active: bool) {}
+    fn uc1_dive_ground_task_blend_started(&mut self, _task: u32, _flags: u32) {}
+    fn uc1_dive_prop_event(&mut self, _object: u32, _event: u32) -> bool { false }
+    fn uc1_wheelhouse_event(&mut self, _object: u32, _event: u32) -> bool { false }
+    fn uc1_rescue_tail_ready(&self) -> bool { false }
+    fn uc1_rescue_lock_observed(&self) -> bool { false }
+    fn uc1_rescue_releases_observed(&self) -> bool { false }
+    fn uc1_apply_dive_scene_scalar(&mut self, _object: u32, _event: u32, _value: f32) -> bool { false }
+    fn uc1_arm_swim_igc(&mut self, _id: u32) -> bool { false }
+    fn uc1_set_swim_enabled(&mut self, _enabled: bool) {}
+    fn uc1_request_walk_mode(&mut self, _mode: u32) {}
+    fn uc1_amazon_head_nod(&mut self) -> bool { false }
+    fn uc1_amazon_motion_finished(&self, instance:u32,serial:u64)->bool{
+        self.uc1_igc_clip_finished(instance,serial)
+    }
+    fn uc1_action_pack_reference(&self, _object: u32, _clip: u32) -> Option<([f32; 3], [f32; 4])> { None }
+
+
+    fn uc1_encounter_actor_alive(&self, _actor: u32) -> Option<bool> { None }
+    fn uc1_encounter_crew_reply(&self, _actor: u32) -> Option<crate::uc1_encounter::CrewReply> { None }
+    fn uc1_player_in_region(&self, _region: u32) -> bool { false }
     /// 8B8BF4: resolve the gameplay spawner's current weak pair. Scene
     /// cast handles come from the admitted manager's separately ordered slots.
     fn cutscene_game_actor(&self, _name: u32) -> Option<crate::cutscene::WeakActor> { None }
@@ -298,6 +393,12 @@ pub trait World {
     }
     /// NPC predicate 2296A8. Requires an owned player pair, not any
     /// attack, animation, generic contact, or KO.
+    fn character_in_melee(&self, name: u32) -> bool {
+        self.npc_in_melee_with_player(name)
+    }
+    /// UC3's event-94/definition flag query. None means a present owner
+    /// with an unsupported transition program, not an interruptible owner.
+    fn uc3_melee_interrupt_lock(&self, _name: u32) -> Option<bool> { Some(false) }
     fn npc_in_melee_with_player(&self, _name: u32) -> bool {
         false
     }
@@ -315,6 +416,10 @@ pub trait World {
     fn scripted_npc_die(&mut self,name:u32,_disable_physics:bool)->bool{
         self.npc_die(name)
     }
+    /// UC1's named ScriptDamage path, not a weapon hit or crew aggregate.
+    fn uc1_scripted_npc_die(&mut self, _name: u32, _dont_ragdoll: bool) -> bool { false }
+    /// The UC1 lookup reads only the current resident object's terminal state.
+    fn uc1_npc_killed(&self, name: u32) -> bool { self.npc(name) == Some(true) }
     /// Live NPC processes.
     fn npc_alive_count(&self) -> u32 {
         0
@@ -350,6 +455,15 @@ pub trait World {
     fn on_screen(&self, _point: [f32; 3]) -> bool {
         false
     }
+    /// UC1's water manager resolves a resident unit by its numeric id.
+    fn water_enabled(&self, _id: u32) -> bool { false }
+    fn set_water_enabled(&mut self, _id: u32, _enabled: bool) -> anyhow::Result<()> {
+        anyhow::bail!("world does not provide UC1 water units")
+    }
+    /// Read/write the original UC1 water unit's numeric ID offset. It
+    /// is a different ABI from the sequel's named spawner command.
+    fn uc1_water_offset(&self, _id: u32) -> [f32; 3] { [0.; 3] }
+    fn uc1_set_water_offset(&mut self, _id: u32, _offset: [f32; 3]) {}
     /// Move water object `name` to its spawner plus `offset`. False when
     /// unknown.
     fn set_water_offset(&mut self, _name: u32, _offset: [f32; 3]) -> bool {
@@ -361,6 +475,9 @@ pub trait World {
     fn sync_mp_voices(&mut self, _voices: crate::vox::VoxTable) {}
     fn say(&mut self, _speaker: u32, _id: u32) -> bool {
         false
+    }
+    fn start_uc1_igc_speech(&mut self, _speaker: u32, _id: u32) -> Option<crate::vox::SpeechReceipt> {
+        None
     }
     fn start_wait_speech(&mut self, speaker: u32, id: u32) -> crate::vox::SpeechStart {
         if self.say(speaker, id) { crate::vox::SpeechStart::Legacy } else { crate::vox::SpeechStart::Unavailable }
@@ -385,6 +502,7 @@ pub trait World {
     /// Show HUD element `name` (`display-button-hud`) for this frame;
     /// `None` hides the hint element (`hide-hint`).
     fn display_hud(&mut self, _name: Option<u32>) {}
+    fn uc1_display_button_hud(&mut self, name: u32) { self.display_hud(Some(name)); }
     /// An explosion of `kind` at a frame.
     fn spawn_explosion(&mut self, _kind: u32, _position: [f32; 3], _rotation: [f32; 4]) {}
     /// Show text `id` as an on-screen message.
@@ -407,6 +525,9 @@ pub trait World {
     fn play_sound(&mut self, _id: u32, _at: sound_natives::SoundAt, _volume: f32, _pitch: f32) -> u32 {
         0
     }
+    /// UC1 PlaySound takes a literal Scream name rather than an audio.bin ID.
+    fn play_uc1_sound(&mut self, _name: &str, _volume: f32, _pitch: f32) {}
+    fn play_uc1_positioned_sound(&mut self, _name: &str, _position: [f32; 3], _volume: f32, _pitch: f32) {}
     fn stop_sound(&mut self, _handle: u32) {}
     fn set_mixer(&mut self, _mixer: u32) {}
     fn request_audio_rain(&mut self, _level: i32) {}
@@ -442,6 +563,7 @@ pub trait World {
         false
     }
     fn camera_shake(&mut self, _shake: object_natives::Shake) {}
+    fn uc1_grenade_camera_shake(&mut self, _amount: f32) -> bool { false }
     fn set_collision_layer(&mut self, _object: u32, _layer: u32) -> bool {
         false
     }
@@ -476,6 +598,12 @@ pub trait World {
         None
     }
     /// The player process's native state class (`StringId`).
+    /// UC1 0x18ff70 looks up the literal name and reads the current native
+    /// object's virtual state; it is not a lookup in the UC2 script table.
+    fn uc1_object_state(&self, _name: &str) -> Option<u32> { None }
+    fn uc3_live_melee_base_state(&self) -> Option<u32> { None }
+    fn uc3_victorian_back_attack_root(&self, _player: u32, _actor: u32, _degrees: f32) -> bool { false }
+    fn uc3_victorian_ai_interrupt(&mut self, _actor: u32, _active: bool) {}
     fn player_state(&self) -> Option<u32> {
         None
     }
@@ -506,6 +634,7 @@ pub trait World {
     fn agents_ref(&self) -> Option<&crate::npc::Agents> {
         None
     }
+    fn uc3_npc_demeanor_request(&mut self,_actor:u32,_slot:u32,_assigned:Option<u32>)->bool {false}
     /// Corners of a navigation path from `from` to `to` ending at `to`;
     /// `None` when either point is off the nav meshes.
     fn nav_path(&self, _from: [f32; 3], _to: [f32; 3]) -> Option<Vec<[f32; 3]>> {
@@ -592,6 +721,9 @@ pub trait World {
     fn button_press_interval(&self, _pad: u32, _button: u32) -> f32 {
         f32::MAX
     }
+    fn uc1_button_press_interval(&self, pad: u32, button: u32) -> f32 {
+        self.button_press_interval(pad, button)
+    }
     /// The camera's forward direction.
     fn camera_forward(&self) -> Option<[f32; 3]> {
         None
@@ -602,6 +734,8 @@ pub trait World {
     fn initiate_melee(&mut self) {}
     fn player_can_melee(&mut self, _script_owner:Option<u32>) -> bool { false }
     fn player_request(&mut self, _request: player_natives::PlayerRequest) {}
+    /// UC1 0x195368 sends only to the live generation of OldPlayer.
+    fn uc1_has_live_weapon_controller(&self) -> bool { false }
     /// 673B28 -> 5792D8 resolves the current weak primary actor. A
     /// back-end locator alone cannot admit the C8887624 message.
     fn request_primary_kill(&mut self) -> bool { false }
@@ -611,6 +745,14 @@ pub trait World {
     fn pad_buttons(&self, _pad: u32) -> [u32; 3] {
         [0; 3]
     }
+    /// UC3 uses physical rising, falling and held masks for the coupled
+    /// command profile. Legacy pad-get-info has already reduced them to
+    /// one action and is not a suitable source for this path.
+    fn uc3_joypad_pad(&self) -> crate::pad::Pad { crate::pad::Pad::default() }
+    fn uc3_joypad_extra_buttons(&self) -> [u32;3] { [0;3] }
+    /// Time the physical digital bit became fresh, not the last time a
+    /// script queried or approved that command. Zero is the reset value.
+    fn uc3_joypad_press_at(&self, _mask: u32) -> Option<f64> { None }
     /// A scripted shot from `shooter` at an object or point
     /// (`fire-weapon-at-target`, `emit-bullet-from-spawner`, …); resolved
     /// by the combat step.
@@ -699,6 +841,8 @@ enum Wait {
     /// Concrete actor and request, independent of later role lookup.
     Animation(u32, u64),
     PlayerWalk(u64),
+    Uc2PlayerTurn(u64),
+    Uc2PlayerWalk(u64),
     /// Existing role-level busy observation for separate NPC natives.
     Npc(u32),
     /// ScriptSkill +164 acceptance binds the concrete actor/request to this
@@ -939,6 +1083,15 @@ struct TaskRetry {
     record: u32,
 }
 
+/// Accepted original Dive Boat Fail, held separately from the UC2
+/// immediate retry path and the normal task-complete record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Uc1DiveFail {
+    owner: TaskIncarnation,
+    target: (usize, usize),
+    ready_after: u64,
+}
+
 /// Runtime state outside the DC memory (so natives can borrow both).
 pub struct Inner {
     pub procs: Vec<Process>,
@@ -966,10 +1119,18 @@ pub struct Inner {
     // two-owner path. No priority arbitration or camera stack outside it.
     camera_requests: CameraRequests,
     task_retry: Option<TaskRetry>,
+    uc1_dive_fail: Option<Uc1DiveFail>,
     /// Module names requested by `add-load-module`/`add-import-module`.
     pub module_requests: Vec<u32>,
+    /// Exact names currently mounted for the UC1 DC loader. Shared with Game.
+    pub(crate) uc1_module_catalog: std::sync::Arc<HashMap<u32, String>>,
+    /// UC1 global AI atom truth values (0x1067e7b0). Checkpoint
+    /// serialization/restoration of that table is separate.
+    uc1_ai_atoms: HashSet<u32>,
+    pub(crate) uc1_messages: crate::hud::Uc1Messages,
     /// `pad-get-info` records by pad (one 28-byte heap record each).
     pads: HashMap<u32, u32>,
+    uc3_joypad_filter: uc3_joypad::Filter,
     /// Player movement types from `set-walk-type`/`set-run-type`.
     pub movement: [u32; 2],
     move_tracker: Option<player_natives::MoveTracker>,
@@ -985,6 +1146,7 @@ pub struct Inner {
     pub settings: HashMap<u32, Setting>,
     /// The player's weapons and their ammo (-1: the weapon's full load).
     pub weapons: BTreeMap<u32, i32>,
+    uc1_starting_weapon_set: Option<player_natives::Uc1StartingSet>,
     /// Existing host progression-save request, distinct from script autosave.
     pub save_requested: bool,
     /// The weapon the player holds (the last given).
@@ -1056,6 +1218,12 @@ fn process_defaults(dc: &Dc, script: u32) -> Result<(HashMap<u32,u32>,HashMap<u3
             let v=dc.mem.u32(ptr)?;(v,Property::Int(v as i32))
         } else if ty==sid("float") {
             let v=dc.mem.u32(ptr)?;(v,Property::Float(f32::from_bits(v)))
+        } else if dc.uc3 && ty==sid("symbol") {
+            // BCAS25009 DcTagSymbol 9c2544 -> 9bb164 -> 9badcc(kind 0).
+            // For a c4ab6121 declaration, 9bb214 reads the data
+            // pointer and 9bb228 returns its first word, including a
+            // valid zero SID. UC2 identifier wraps its SID at +4.
+            let v=dc.mem.u32(ptr)?;(v,Property::Sid(v))
         } else if ty==sid("identifier") {
             let v=dc.mem.u32(ptr+4)?;(v,Property::Sid(v))
         } else {continue};
@@ -1111,10 +1279,15 @@ fn group(dc: &Dc, kind: u32, event: u32, args: EventArgs, g: u32) -> Result<Grou
     Ok(Group { signals: Signals::default(), pending_common_event: false, kind, event, args, sender: None, tracks })
 }
 
+/// BCUS-98103 b1a30 passes Normal=1 to b1928, which writes both
+/// options words (+330/+334) on the same object as the title selection.
+pub(crate) const DEFAULT_UC1_DIFFICULTY: u32 = 1;
+
 impl Runtime {
     pub fn new(dc: Dc) -> Self {
         static NEXT_CAMERA_VM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let native_ids = NATIVES.iter().enumerate().map(|(i, (n, _))| (sid(n), i as u32)).collect();
+        let native_ids = crate::native_names::all_natives().map(|(i, n)| (sid(n), i)).collect();
+        let difficulty = if dc.uc1 { DEFAULT_UC1_DIFFICULTY } else { 2 };
         Self {
             dc,
             inner: Inner {
@@ -1134,16 +1307,22 @@ impl Runtime {
                 camera_request_number: 0,
                 camera_requests: CameraRequests::default(),
                 task_retry: None,
+                uc1_dive_fail: None,
                 module_requests: Vec::new(),
+                uc1_module_catalog: Default::default(),
+                uc1_ai_atoms: HashSet::new(),
+                uc1_messages: Default::default(),
                 prints: Vec::new(),
                 pads: HashMap::new(),
+                uc3_joypad_filter: Default::default(),
                 movement: [0; 2],
                 move_tracker: None,
                 rng: 0x2545_f491,
                 stats: HashMap::new(),
-                names: NATIVES.iter().map(|(n, _)| (sid(n), (*n).to_owned())).collect(),
+                names: crate::native_names::all_natives().map(|(_, n)| (sid(n), n.to_owned())).collect(),
                 settings: HashMap::new(),
                 weapons: BTreeMap::new(),
+                uc1_starting_weapon_set: None,
                 prone: None,
                 current_weapon: None,
                 holstered: true, // 0x6b3014: kNoWeapon; possessing a slot is not drawing it.
@@ -1155,7 +1334,7 @@ impl Runtime {
                 fma: false,
                 task_graphs: Vec::new(),
                 task_menu_dirty: false,
-                difficulty: 2,
+                difficulty,
                 tutorial_hints: true,
                 game: misc_natives::GameState::new(),
             },
@@ -1219,6 +1398,25 @@ impl Runtime {
         let process=&self.inner.procs[owner];
         !process.dead && process.groups.iter().any(|g| g.tracks.iter().any(|track|
             track.thread.is_some() && matches!(track.wait, Wait::Speech(..)|Wait::SpeechReceipt(..)|Wait::Until(..))))
+    }
+
+    #[cfg(all(test, feature = "runtime"))]
+    pub(crate) fn waits_on_authored_time_for_test(&self, owner: usize, lambda_index: u32, until: f64) -> bool {
+        self.inner.procs[owner].groups.iter().flat_map(|g| &g.tracks)
+            .any(|track| track.next == lambda_index && track.thread.is_some()
+                && matches!(track.wait, Wait::Until(time) if time == until))
+    }
+
+    #[cfg(all(test, feature = "runtime"))]
+    pub(crate) fn waits_for_uc2_script_walk_for_test(&self, owner: usize) -> bool {
+        self.inner.procs[owner].groups.iter().flat_map(|g| &g.tracks)
+            .any(|track| track.thread.is_some() && matches!(track.wait, Wait::Uc2PlayerWalk(_)))
+    }
+
+    #[cfg(all(test, feature = "runtime"))]
+    pub(crate) fn waits_for_uc2_script_turn_for_test(&self, owner: usize) -> bool {
+        self.inner.procs[owner].groups.iter().flat_map(|g| &g.tracks)
+            .any(|track| track.thread.is_some() && matches!(track.wait, Wait::Uc2PlayerTurn(_)))
     }
 
     #[cfg(all(test, feature = "runtime"))]
@@ -1451,6 +1649,34 @@ impl Runtime {
         live
     }
 
+    /// The currently selected UC3 primary pad's exact command restriction.
+    /// Physical receivers opt in by command ID; never filter all buttons
+    /// mapped to a given gesture when an unrelated command is suppressed.
+    pub(crate) fn uc3_joypad_command_blocked(&self, command: u32) -> bool {
+        self.dc.uc3 && self.inner.uc3_joypad_filter.blocks(command)
+    }
+
+    pub(crate) fn uc3_excludes_every_physical_command(&self) -> bool {
+        self.dc.uc3 && self.inner.uc3_joypad_filter.excludes_every_command()
+    }
+
+    /// BCAS25009 3CF4D4/401BCC/6217E8 use melee-attack + query mode 0.
+    /// Ask the mounted profile after the actual command gate; script mode
+    /// 1 can independently read the same raw rising edge while this is off.
+    pub(crate) fn uc3_physical_melee_requested(&self, world: &dyn World) -> bool {
+        const MELEE_ATTACK: u32 = sid("melee-attack"); // 187BB094
+        self.dc.uc3 && !self.uc3_joypad_command_blocked(MELEE_ATTACK)
+            && uc3_joypad::active(&self.dc, MELEE_ATTACK, world)
+    }
+
+    /// 6188DC -> 842D2C -> 876A1C, physical filter mode 0.
+    /// Independent of the script release command bound to the same button.
+    pub(crate) fn uc3_london_struggle_pressed(&self, world:&dyn World)->bool {
+        const STRUGGLE:u32=0x8340_9d18;
+        self.dc.uc3 && !self.uc3_joypad_command_blocked(STRUGGLE)
+            && uc3_joypad::active(&self.dc,STRUGGLE,world)
+    }
+
     /// Advance every process by one frame.
     pub fn tick(&mut self, world: &mut dyn World) -> Result<()> {
         world.service_animation_receipts();
@@ -1491,7 +1717,8 @@ impl Runtime {
         self.inner.game.wet_masks.advance(self.inner.now as f32, frame as u64);
         let contacts = if self.inner.game.wet_masks.ground_enabled { world.player_ground_snow_contacts()? } else { 0 };
         self.inner.game.wet_masks.accept_ground_contacts(contacts);
-        self.inner.settings.retain(|_, s| s.until >= frame);
+        let now = self.inner.now;
+        self.inner.settings.retain(|_, s| s.active(frame, now));
         let mut i = 0;
         while i < self.inner.procs.len() {
             self.step_process(world, i)?;
@@ -1684,7 +1911,7 @@ impl Runtime {
             Wait::Signal(_) => false,
             Wait::Var { process, var, value } => self.inner.procs.get(*process).is_none_or(|p| p.vars.get(var).copied().unwrap_or(0) == *value),
             // Resolved against the world in `run_track`.
-            Wait::PlayerWalk(_) | Wait::Animation(..) | Wait::Npc(_) | Wait::NpcScriptOrder(_) | Wait::NpcBind(_) | Wait::NpcScriptedAp(_) | Wait::NpcScriptedApExit(_) | Wait::Speech(_) | Wait::SpeechReceipt(..) | Wait::Vehicle(_) | Wait::Spline { .. } => false,
+            Wait::PlayerWalk(_) | Wait::Uc2PlayerTurn(_) | Wait::Uc2PlayerWalk(_) | Wait::Animation(..) | Wait::Npc(_) | Wait::NpcScriptOrder(_) | Wait::NpcBind(_) | Wait::NpcScriptedAp(_) | Wait::NpcScriptedApExit(_) | Wait::Speech(_) | Wait::SpeechReceipt(..) | Wait::Vehicle(_) | Wait::Spline { .. } => false,
         }
     }
 
@@ -1695,6 +1922,8 @@ impl Runtime {
             let t = &self.inner.procs[i].groups[gi].tracks[ti];
             let done = match t.wait {
                 Wait::PlayerWalk(order) => !world.player_walk_pending(order),
+                Wait::Uc2PlayerTurn(order) => world.uc2_player_turn_completed(order),
+                Wait::Uc2PlayerWalk(order) => world.uc2_player_walk_completed(order),
                 Wait::Animation(object,token) => world.animation_request_finished(object,token),
                 Wait::Speech(speaker) => !world.speaking(speaker),
                 Wait::SpeechReceipt(ref receipt,not_played_until) => receipt.done(now,not_played_until),
@@ -1787,7 +2016,7 @@ impl Runtime {
         let camera_ack = self.inner.procs[i].pending_camera_ack.take();
         let script = self.inner.procs[i].script;
         let Some(target) = state_by_name(&self.dc, script, next)? else {
-            self.inner.error(format!("process {:#010x}: go to unknown state {next:#010x}", self.inner.procs[i].name));
+            self.inner.error(format!("process {:#010x}: script {script:#010x} has no state {next:#010x}", self.inner.procs[i].name));
             return Ok(());
         };
         // 7C8B74 → 7C8828 / 7DDFE0 resolves --all-- independently for
@@ -1836,6 +2065,10 @@ impl Runtime {
     pub(crate) fn finish_task(&mut self, world: &mut dyn World, at: (usize, usize), complete: bool) -> Result<()> {
         let mut ctx = Ctx { inner: &mut self.inner, world, proc: None, wait: Wait::None, track: None, group_kind: None, camera_handoff: None, jump: None };
         ctx.finish_task(&mut self.dc, at, complete)
+    }
+
+    pub(crate) fn uc1_ai_atom(&self, id: u32) -> bool {
+        self.dc.uc1 && self.inner.uc1_ai_atoms.contains(&id)
     }
 
     pub(crate) fn task_incarnation(&self) -> Option<TaskIncarnation> {
@@ -1902,6 +2135,104 @@ impl Runtime {
         Ok(Checkpoint)
     }
 
+    /// The stock encounter runner calls vtable +0x48 at end-of-table
+    /// (51be04/51bf14 -> 525c58). That makes a TaskManager/Complete
+    /// request for this running manager, not for the parallel common lane.
+    /// Never promote a waiting or unsupported command to completion.
+    pub(crate) fn complete_uc1_dive_wave(&mut self, world: &mut dyn World, owner: TaskIncarnation,
+        encounter: u32, result: crate::uc1_encounter::Stop,
+    ) -> Result<bool> {
+        use crate::task::{Activation, Manager};
+        let at = owner.task;
+        if !self.dc.uc1 || result != crate::uc1_encounter::Stop::EndOfCommands
+            || self.task_incarnation() != Some(owner) || self.inner.task_change.is_some()
+            || self.inner.task_retry.is_some() || self.inner.uc1_dive_fail.is_some()
+            || self.inner.tasks.activation(&self.dc, at)? != Activation::Running
+        { return Ok(false); }
+        let node = &self.inner.tasks.nodes[at.0];
+        let sub = &node.subnodes[at.1];
+        let next_id = match sub.name.as_str() {
+            "encounter-first-wave" if encounter == sid("*dive-boat-encounter-first-wave*") => sid("encounter-second-wave"),
+            "encounter-second-wave" if encounter == sid("*dive-boat-encounter-second-wave*") => sid("encounter-turret-boat"),
+            "encounter-turret-boat" if encounter == sid("*dive-boat-encounter-turret-boat*") => sid("movie-1"),
+            _ => return Ok(false),
+        };
+        if node.name != "dive-boat" || sub.level != "dive-boat"
+            || !matches!(sub.manager, Manager::Uc1DiveBoatEncounter(id) if id == encounter)
+            || !node.edges.contains(&(sub.id, next_id))
+        { return Ok(false); }
+        let Some(next) = self.inner.tasks.next(at).filter(|&next| next.0 == at.0
+            && node.subnodes[next.1].id == next_id) else { return Ok(false); };
+        if next_id == sid("movie-1")
+            && !matches!(&node.subnodes[next.1].manager, Manager::PlayMovie(clip) if clip == "01c-01d-02a-sequence")
+        { return Ok(false); }
+        // Keep the original turret on_end lambda, which finishes the
+        // parallel common task as a consequence of this foreground end.
+        self.finish_task(world, at, true)?;
+        if self.inner.task_change.is_none()
+            && self.inner.tasks.activation(&self.dc, next)? == Activation::Eligible
+        {
+            self.inner.task_change = Some(next);
+        }
+        Ok(true)
+    }
+
+    /// Original Fail_StateCreator 5233d8 installs 100b0d38. Entry
+    /// 524cc8 -> 526620 fixes the transition clock once; update
+    /// 525518 uses max(v60 + 2s, v64 + 1s). Dive Boat's v60 is
+    /// 2s (523270); the verified no-ragdoll swim-cue path has no
+    /// combat hit on OldPlayer+853, so v64 is at most 3s. Do not
+    /// offer this fixed clock to hit-driven deaths or other managers.
+    pub(crate) fn queue_uc1_dive_swim_fail(&mut self, owner: TaskIncarnation, now: u64) -> Result<bool> {
+        let at = owner.task;
+        if self.task_incarnation() != Some(owner) || self.inner.uc1_dive_fail.is_some()
+            || self.inner.task_change.is_some() || self.inner.task_retry.is_some()
+            || self.inner.tasks.activation(&self.dc, at)? != crate::task::Activation::Running
+        { return Ok(false); }
+        let Some(target) = self.uc1_dive_playable_retry(at)? else { return Ok(false); };
+        let Some(ready_after) = now.checked_add(1200) else { return Ok(false); };
+        self.inner.uc1_dive_fail = Some(Uc1DiveFail { owner, target, ready_after });
+        Ok(true)
+    }
+
+    /// The reverse selector and its result are separate from cold-load
+    /// capability. Only a playable ship checkpoint with an authored
+    /// Player is covered by this eligibility gate. A graph altered to
+    /// select the movie does not make the gameplay restart a film.
+    pub(crate) fn uc1_dive_playable_retry(&self, source: (usize, usize)) -> Result<Option<(usize, usize)>> {
+        let Some(target) = self.inner.tasks.uc1_dive_retry_target(&self.dc, source)? else { return Ok(None); };
+        let sub = &self.inner.tasks.nodes[target.0].subnodes[target.1];
+        Ok((sub.continue_player.is_some() && sub.level == "dive-boat"
+            && matches!(sub.manager, crate::task::Manager::Uc1DiveBoatEncounter(_))).then_some(target))
+    }
+
+    pub(crate) fn cancel_uc1_dive_swim_fail(&mut self, owner: TaskIncarnation) {
+        if self.inner.uc1_dive_fail.is_some_and(|request| request.owner == owner) {
+            self.inner.uc1_dive_fail = None;
+        }
+    }
+
+    /// 525664 -> 51efc8 -> 521120 selects Cold Continue; the success
+    /// callback is not run. Revalidate both the sending task and its
+    /// independently selected checkpoint after the manager wait.
+    pub(crate) fn consume_uc1_dive_swim_fail(&mut self, active: Option<(usize, usize)>, now: u64)
+        -> Result<Option<(usize, usize)>>
+    {
+        let Some(fail) = self.inner.uc1_dive_fail else { return Ok(None); };
+        let at = fail.owner.task;
+        if active != Some(at) || self.task_incarnation() != Some(fail.owner)
+            || self.inner.task_change.is_some()
+            || self.inner.tasks.activation(&self.dc, at)? != crate::task::Activation::Running
+            || self.uc1_dive_playable_retry(at)? != Some(fail.target)
+        {
+            self.inner.uc1_dive_fail = None;
+            return Ok(None);
+        }
+        if now < fail.ready_after { return Ok(None); }
+        self.inner.uc1_dive_fail = None;
+        Ok(Some(fail.target))
+    }
+
     /// Consume a reason-0 request only for the stage's current task and
     /// still-current manager. The stage calls the cold-entry path separately;
     /// this is neither the task's +3C success callback nor an autosave.
@@ -1934,6 +2265,10 @@ impl Runtime {
             self.inner.side_needs_scan = false;
         }
         let parallel = self.active_side_arms(at);
+        let amazon_statue=self.inner.tasks.uc1_amazon_statue_side(&self.dc,at)?
+            .filter(|side|!self.inner.side_completed.contains(side));
+        let temple_forward=self.inner.tasks.uc1_temple_forward_side(&self.dc,at)?
+            .filter(|side|!self.inner.side_completed.contains(side));
         // A background script survives advancing the other arm of the fork.
         // On leaving its scope retire just its task-owned process (the
         // script-only branches selected by parallel_scripts have no callbacks).
@@ -1943,17 +2278,61 @@ impl Runtime {
             false
         });
         self.inner.task = Some(at);
+        // This retail Chateau process uses nd-script-funcs EBEE8318,
+        // which reads the original subnode +30 word, not the UC2
+        // status-record pointer. Both ordered predicates must see the
+        // same checkpoint closure: north-grounds complete takes the
+        // earlier done branch; only cave-well complete enters post-IGC.
+        // 9D8550 publishes complete (4); 9D87CC publishes running (3).
+        if self.dc.uc3 && !self.dc.uc1 {
+            let tasks = &self.inner.tasks;
+            if let Some((node, _)) = tasks.find_in_node(sid("chateau"), sid("cha-manor-north-ai")) {
+                let owner = &tasks.nodes[node];
+                for name in [sid("cha-cave-well"), sid("cha-manor-north-grounds")] {
+                    if let Some(index) = owner.subnodes.iter().position(|row| row.id == name) {
+                        let selected = (node,index);
+                        let status = if completed.contains(&selected) { 4 }
+                            else if selected == at { 3 } else { 0 };
+                        self.dc.mem.write_u32(owner.subnodes[index].native + 0x30, status)?;
+                    }
+                }
+            }
+        }
+        // These two stock Docks rows are read through nd-script-funcs
+        // EBEE8318 and 1A0506FC by the original first-runners process
+        // (+3BC/+3D4/+3EC of ss-grave-03-docks-ai). The shadow record
+        // below is not their +30 word. Re-entering mid already follows
+        // intro and start in the original task graph: do not replay
+        // the older wave. This does not publish mid's combat completion.
+        if self.dc.uc3 && !self.dc.uc1 {
+            let tasks = &self.inner.tasks;
+            if let Some((node, side)) = tasks.find_in_node(sid("grave"), sid("grave-03-docks-ai"))
+                && tasks.nodes[node].subnodes[side].level.is_empty()
+                && tasks.nodes[node].subnodes[side].state_script == Some(sid("ss-grave-docks-ai"))
+            {
+                for id in [sid("grave-03-docks-intro"), sid("grave-03-docks-start")] {
+                    if let Some(selected) = tasks.find_in_node(sid("grave"), id) {
+                        let subnode = &tasks.nodes[selected.0].subnodes[selected.1];
+                        if self.dc.mem.u32(subnode.native+4)? != id { continue; }
+                        let status = if completed.contains(&selected) { 4 }
+                            else if selected == at { 3 } else { 0 };
+                        self.dc.mem.write_u32(subnode.native+0x30,status)?;
+                    }
+                }
+            }
+        }
         for i in 0..self.inner.tasks.nodes.len() {
             for j in 0..self.inner.tasks.nodes[i].subnodes.len() {
                 let record = self.dc.mem.u32(self.inner.tasks.nodes[i].subnodes[j].address + 0x1c)?;
                 if record != 0 {
                     let done = completed.contains(&(i,j)) || self.inner.side_completed.contains(&(i,j));
-                    self.dc.mem.write_u32(record, if (i,j) == at || parallel.contains(&(i,j)) { 2 } else if done { 3 } else { 0 })?;
+                    self.dc.mem.write_u32(record, if (i,j) == at || parallel.contains(&(i,j)) || amazon_statue==Some((i,j)) || temple_forward==Some((i,j)) { 2 } else if done { 3 } else { 0 })?;
                 }
             }
         }
         self.inner.task_generation = self.inner.task_generation.wrapping_add(1);
         self.inner.task_retry = None;
+        self.inner.uc1_dive_fail = None;
         Ok(())
     }
 
@@ -2008,7 +2387,30 @@ impl Runtime {
     }
 
     pub fn setting(&self, id: u32) -> Option<u32> {
-        self.inner.settings.get(&id).filter(|s| s.until >= self.inner.frame).map(|s| s.value)
+        self.setting_at(id, self.inner.now)
+    }
+
+    /// Player ingress can run before this frame's script tick. Use the
+    /// Stage game time for real-time overrides, not the VM's last sample.
+    pub(crate) fn setting_at(&self, id: u32, now: f64) -> Option<u32> {
+        self.inner.settings.get(&id).filter(|s| s.active(self.inner.frame, now)).map(|s| s.value)
+    }
+
+    /// Original SP forced branch of the stealth movement provider.
+    /// Proximity / automatic stealth uses a different native query.
+    pub(crate) fn uc3_forced_stealth_gait(&self, running: bool, now: f64) -> Option<u32> {
+        use player_natives::{SETTING_FORCE_NO_STEALTH, SETTING_FORCE_STEALTH, UC3_STEALTH_GAIT};
+        if !self.dc.uc3 || self.dc.uc1
+            || self.setting_at(SETTING_FORCE_STEALTH, now) != Some(1)
+            || self.setting_at(SETTING_FORCE_NO_STEALTH, now) == Some(1)
+        {
+            return None;
+        }
+        // 4BA47C (10E2308 +8) is the original stealth provider.
+        // On its admitted SP force branch it dispatches +10 (run) or
+        // +14 (walk): 4B8460 and 4B843C, respectively.
+        Some(self.setting_at(UC3_STEALTH_GAIT[usize::from(running)], now)
+            .unwrap_or_else(|| sid(if running { "run-stealth" } else { "walk-stealth" })))
     }
 
     pub fn missing(&self) -> &BTreeMap<&'static str, u32> {
@@ -2166,13 +2568,30 @@ impl Ctx<'_> {
     // sub_7E6108 commits state 3 before invoking the subnode's +0x3c
     // lambda. A recursive completion must see the task as already ended.
     fn finish_task(&mut self, dc: &mut Dc, at: (usize, usize), complete: bool) -> Result<()> {
-        let sub = &self.inner.tasks.nodes[at.0].subnodes[at.1];
-        let (address, callback) = (sub.address, sub.on_end);
+        let node = &self.inner.tasks.nodes[at.0];
+        let sub = &node.subnodes[at.1];
+        let (address, native, callback) = (sub.address, sub.native, sub.on_end);
         let record = dc.mem.u32(address + 0x1c)?;
         if record == 0 || dc.mem.u32(record)? == 3 { return Ok(()); }
+        // Original Docks controller +6B8 completes exactly the current
+        // Mid task. 9D8550 publishes native status before callbacks;
+        // the shadow record alone cannot wake ss-grave-docks-combat.
+        let docks_mid = complete && self.inner.task==Some(at) && dc.uc3 && !dc.uc1
+            && node.id==sid("grave") && sub.id==sid("grave-03-docks-mid")
+            && dc.mem.u32(native+4)?==sub.id && node.subnodes.iter().any(|source|
+                source.id==sid("grave-03-docks-ai") && source.state_script==Some(sid("ss-grave-docks-ai")));
+        let subnode_id=sub.id;
+        if docks_mid { dc.mem.write_u32(native+0x30,4)?; }
         dc.mem.write_u32(record, 3)?;
         // Native 0x7E6108 releases the SSC process handle at runtime-record
         // +0xc before executing the end callback. Never retire a level actor.
+        if complete && let Some(front)=self.inner.task
+            && (self.inner.tasks.uc1_amazon_statue_side(dc,front)?==Some(at)
+                || self.inner.tasks.uc1_temple_forward_side(dc,front)?==Some(at)
+                || dc.uc1 && self.inner.tasks.uc1_jungle_intro_timer_side(front)==Some(at))
+        {
+            self.inner.side_completed.insert(at);
+        }
         if let Some(index) = self.inner.task_processes.remove(&at) {
             if complete && self.inner.task!=Some(at) {
                 self.inner.side_completed.insert(at);self.inner.side_needs_scan=true;
@@ -2180,19 +2599,36 @@ impl Ctx<'_> {
             if let Some(p) = self.inner.procs.get_mut(index) { p.dead = true; }
         }
         if let Some(lambda) = callback {
-            self.invoke(dc, lambda, &[address, u32::from(complete)])?;
+            self.invoke(dc, lambda, &[native, u32::from(complete)])?;
+        }
+        if docks_mid {
+            // 9D8698–9D86D8 sends TASK-COMPLETE after the callback,
+            // with the actual finished subnode's +4 StringId, not its
+            // object address. This is notification, not a state jump.
+            let event=0x1546_9f61;
+            for process in self.inner.procs.iter_mut().filter(|process|!process.dead) {
+                let Some(state)=process.state else { continue; };
+                if event_handlers(dc,process,state,event)?.iter().any(Option::is_some) {
+                    process.events.push_back((event,EventArgs::Script {
+                        words: vec![subnode_id], tags: vec![3],
+                    },None));
+                }
+            }
         }
         Ok(())
     }
 
     fn group_members(dc: &Dc, name: u32) -> Result<Vec<u32>> {
         let Some(&group) = dc.symbols.get(&name) else { return Ok(Vec::new()) };
-        if dc.mem.type_of(group).ok() != Some(sid("entity-group")) {
+        let kind = dc.mem.type_of(group).ok();
+        if kind != Some(sid("entity-group")) && kind != Some(UC3_ENTITY_GROUP) {
             return Ok(Vec::new());
         }
         let (count, array) = (dc.mem.u32(group)?, dc.mem.u32(group + 4)?);
         ensure!(count <= 4096, "entity-group size");
-        (0..count).map(|i| dc.mem.u32(array + 8 * i + 4)).collect()
+        // UC2 pairs each member with a word; UC3 lists the names alone.
+        let stride = if kind == Some(UC3_ENTITY_GROUP) { 4 } else { 8 };
+        (0..count).map(|i| dc.mem.u32(array + stride * i + stride - 4)).collect()
     }
 
     /// Call a native (by its script value) or a script lambda with `args`;
@@ -2250,7 +2686,7 @@ impl Natives for Ctx<'_> {
         self.inner.error(message);
     }
     fn call(&mut self, dc: &mut Dc, id: u32, a: &[u32; MAX_ARGS], argc: u32) -> Result<(u32, Status)> {
-        let name = NATIVES.get(id as usize).context("native id")?.0;
+        let name = crate::native_names::native_name(id).context("native id")?;
         let n = argc as usize;
         let ok = |v: u32| Ok((v, Status::Continue));
         let b = |v: bool| Ok((u32::from(v), Status::Continue));
@@ -2296,6 +2732,12 @@ impl Natives for Ctx<'_> {
             return Ok(reply);
         }
         if let Some(reply) = self.rail_native(dc, name, a, n)? {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.uc3_native(dc, name, a, n)? {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.uc1_native(dc, name, a, n)? {
             return Ok(reply);
         }
         match name {
@@ -2594,6 +3036,10 @@ impl Natives for Ctx<'_> {
             // of `sub_137B28` (see `World::pad_buttons`).
             "pad-get-info" => {
                 let pad = if n > 0 { a[0] } else { 0 };
+                // UC1 195be8 and UC2 145a24 preserve ports 0–4 and
+                // send out-of-range requests to the primary port (1).
+                let legacy = !dc.uc3;
+                let pad = if legacy && pad > 4 { 1 } else { pad };
                 let at = match self.inner.pads.get(&pad) {
                     Some(at) => *at,
                     None => {
@@ -2605,7 +3051,14 @@ impl Natives for Ctx<'_> {
                 for (k, v) in self.world.pad_buttons(pad).iter().enumerate() {
                     dc.mem.write_u32(at + 4 * k as u32, *v)?;
                 }
-                for (k, v) in self.world.sticks(pad).iter().enumerate() {
+                let mut sticks = self.world.sticks(pad);
+                if legacy {
+                    let [lx, ly, rx, ry] = sticks;
+                    let [lx, ly] = crate::pad::retail_script_stick([lx, ly]);
+                    let [rx, ry] = crate::pad::retail_script_stick([rx, ry]);
+                    sticks = [lx, ly, rx, ry];
+                }
+                for (k, v) in sticks.into_iter().enumerate() {
                     dc.mem.write_u32(at + 12 + 4 * k as u32, v.to_bits())?;
                 }
                 ok(at)
@@ -2987,6 +3440,9 @@ impl Natives for Ctx<'_> {
                 ok(0)
             }
             "player-disable-controls" => {
+                // UC3 50B2A4 only prints its deprecation diagnostic.
+                // Its actual restrictions are owned by the joypad commands.
+                if dc.uc3 { return ok(0); }
                 let preset = if n == 0 { 0 } else { a[0] };
                 if preset <= 5 {
                     self.world.player_control_preset(preset);
@@ -2999,16 +3455,37 @@ impl Natives for Ctx<'_> {
                 ok(subnode.map_or(0, |s| s.address))
             }
             "task-subnode-complete" | "task-subnode-play" => {
+                let uc1_complete = dc.uc1 && name == "task-subnode-complete";
+                if uc1_complete && n != 1 { return ok(0); }
                 let Some(at) = self.inner.tasks.nodes.iter().enumerate().find_map(|(i, nd)| nd.subnodes.iter().position(|s| s.address == a[0]).map(|j| (i, j))) else { return b(false) };
                 if name == "task-subnode-play" {
                     self.inner.task_change = Some(at);
                     return b(true);
                 }
                 self.finish_task(dc, at, true)?;
-                if self.inner.task == Some(at) {
-                    self.inner.task_change = self.inner.tasks.next(at);
+                if let Some(front)=self.inner.task {
+                    if let Some(side)=self.inner.tasks.uc1_amazon_statue_side(dc,front)? {
+                        // The original chapter end has both tasks as
+                        // prerequisites, regardless of which receipt arrives
+                        // first. Never replace the live player with the side.
+                        use crate::task::Activation::Complete;
+                        if (at==front || at==side) && self.inner.tasks.activation(dc,front)?==Complete
+                            && self.inner.tasks.activation(dc,side)?==Complete
+                        { self.inner.task_change=self.inner.tasks.uc1_amazon_join_successor(dc,front)?; }
+                    } else if let Some(side)=self.inner.tasks.uc1_temple_forward_side(dc,front)?
+                        && self.inner.tasks.nodes[front.0].subnodes[front.1].id==sid("dais-room")
+                    {
+                        use crate::task::Activation::Complete;
+                        if (at==front || at==side) && self.inner.tasks.activation(dc,front)?==Complete
+                            && self.inner.tasks.activation(dc,side)?==Complete
+                        { self.inner.task_change=self.inner.tasks.next(front); }
+                    } else if front==at {
+                        self.inner.task_change=self.inner.tasks.next(at);
+                    }
                 }
-                b(true)
+                // UC1 0x18e5d8 completes via 0x51e5a0 or posts
+                // manager completion 0x2061c32f, but always returns zero.
+                b(!uc1_complete)
             }
             "task-node-active?" => b(self.inner.task.is_some_and(|(i, _)| self.inner.tasks.nodes[i].id == a[0])),
             "task-subnode-active?" => {
@@ -3148,7 +3625,7 @@ impl Natives for Ctx<'_> {
                         return ok(count as u32);
                     }
                 }
-                let known = dc.symbols.get(&group).is_some_and(|g| dc.mem.type_of(*g).ok() == Some(sid("entity-group")));
+                let known = dc.symbols.get(&group).is_some_and(|g| matches!(dc.mem.type_of(*g).ok(), Some(t) if t == sid("entity-group") || t == UC3_ENTITY_GROUP));
                 if !known {
                     self.inner.error(format!("group-count: Unknown group {group:#010x}"));
                     return ok(0);
@@ -3171,6 +3648,8 @@ impl Natives for Ctx<'_> {
             // e.g. `e3`); unset on the retail disc.
             "is-japan?" => b(self.world.is_japan()),
             "disc?" => b(n > 0 && self.inner.disc.is_some_and(|d| d == a[0])),
+            // UC3: the multiplayer beta build; never the retail disc.
+            "is-mp-beta?" => b(false),
             // (is-fma): the game state's flag byte +0x1DC5.
             "is-fma" => b(self.inner.fma),
             // (game-task-graph-login graph): `sub_7E4518` logs a task graph
