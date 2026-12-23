@@ -20,9 +20,6 @@ use crate::vm::memory::{BANK_Z, IntRef};
 /// Remembered switches: `(setter, getter, default)`; an `ON`/`OFF` pair
 /// is written as setters `n` (1) and `n + 1` (0).
 const REMEMBERED: &[(u16, u16, i32)] = &[
-    // SET/GET_OWNER_AUTOMODE_MOJIWAIT, _MINWAIT
-    (191, 196, 0),
-    (192, 197, 0),
     // SET/GET_SELCOM_* modes
     (240, 241, 0),
     (242, 243, 0),
@@ -33,8 +30,6 @@ const REMEMBERED: &[(u16, u16, i32)] = &[
     // GET/SET_MOUSEMOVE_USE, _MOUSECURSOR_DISP
     (251, 250, 1),
     (253, 252, 1),
-    // SET/GET_RETURNWAIT
-    (341, 340, 0),
     // SET_RETURNCURSOR_DISP / GET_RETURNCURSOR_DISP
     (367, 360, 1),
     // SET/GET_HINT_AUTOMODE_DISP, _READJUMP_DISP
@@ -43,12 +38,7 @@ const REMEMBERED: &[(u16, u16, i32)] = &[
     // SET/GET_MMX_USE
     (380, 381, 0),
     // system flags (22xx setters, 23xx getters) with no counterpart here
-    (2239, 2339, 255),
     (2280, 2380, 0),
-    (2281, 2381, 0),
-    (2282, 2382, 0),
-    (2283, 2383, 0),
-    (2284, 2384, 100),
 ];
 
 /// `ON`/`OFF` setter pairs remembered under the first opcode.
@@ -129,6 +119,15 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
     }
     let now = machine.sys.now();
     match opcode {
+        2281..=2283 => {
+            let on = machine.int_param(command, 0)? != 0;
+            machine.sys.settings.koe_speed_enabled[usize::from(opcode - 2281)] = on;
+        }
+        2381..=2383 => {
+            machine.store = i32::from(machine.sys.settings.koe_speed_enabled[usize::from(opcode - 2381)]);
+        }
+        2284 => machine.sys.settings.koe_speed_percent = machine.int_param(command, 0)?.clamp(100, 300),
+        2384 => machine.store = machine.sys.settings.koe_speed_percent,
         // SLEEP: give up the rest of the frame.
         1 => machine.yield_frame = true,
         // SetTimer / SetExTimer and CmpTimer / CmpExTimer run in the adapter
@@ -285,17 +284,34 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
         }
         // GET_LINENO
         1121 => machine.store = machine.line,
-        // GET_RETURNWAIT (the second number for it)
-        342 => machine.store = remembered(machine, 341, 0),
-        // H/I/J_FLAG_ALLOC(count) / _FREE: RealLiveMax's extra variable
-        // banks. Their sizes are kept; the bytecode reader has no bank codes
-        // for them, so no script can address them.
-        3600 | 3610 | 3620 => {
-            let count = machine.int_param(command, 0)?;
-            machine.sys.remembered.insert(opcode, count);
+        // Owner wait options are quantized as in the Max player.
+        190..=192 => {
+            let input = machine.int_param(command, 0)?;
+            let value = match opcode {
+                190 => i32::from(input != 0),
+                191 => input.clamp(0, 500) / 10 * 10,
+                _ => input.clamp(0, 10_000) / 100 * 100,
+            };
+            machine.sys.remembered.insert(opcode, value);
         }
-        3601 | 3611 | 3621 => {
-            machine.sys.remembered.remove(&(opcode - 1));
+        195..=197 => {
+            machine.store = remembered(machine, opcode - 5, [0, 70, 300][usize::from(opcode - 195)]);
+        }
+        340 => machine.store = remembered(machine, 341, 0),
+        341 => {
+            let time = machine.int_param(command, 0)?.max(0);
+            machine.sys.remembered.insert(341, time);
+        }
+        342 => machine.store = remembered(machine, 343, 0),
+        // H/I/J_FLAG_ALLOC/_FREE allocate real transient packed banks.
+        3600 | 3601 | 3610 | 3611 | 3620 | 3621 => {
+            let slot = usize::from((opcode - 3600) / 10);
+            let count = if opcode % 10 == 0 {
+                Some(machine.int_param(command, 0)?)
+            } else {
+                None
+            };
+            machine.memory.allocate_dynamic(slot, count)?;
         }
         // GET_SELPOINTMOD / SELPOINT_CHECK
         1220 => machine.store = i32::from(machine.selpoint_auto),
@@ -372,9 +388,9 @@ fn system_default(machine: &Machine, opcode: u16) -> i32 {
         2663 => i32::from(d.confirm_save_load),
         2666 => d.sound_quality,
         // character voices on, full volume, normal speed, the rest off
-        2628 | 2660 | 2664 | 2665 => 1,
+        2628 | 2665 => 1,
         2639 => 255,
-        2643 => 100,
+        2643 => d.koe_speed_percent,
         _ => 0,
     }
 }

@@ -238,8 +238,7 @@ impl<'a> SceneVm<'a> {
         m.close_anime_time = rd.i32()? as i64;
         m.time = rd.i32()? as i64;
         m.msg_block_started = rd.bool()?;
-        m.window_appear = rd.bool()?;
-        m.open = m.window_appear;
+        m.set_open(rd.bool()?);
         m.name_appear = rd.bool()?;
         m.clear_ready = rd.bool()?;
         m.auto_mode_end_moji_cnt = rd.i32()? as i64;
@@ -563,7 +562,7 @@ impl<'a> SceneVm<'a> {
             obj.button.action_no = rd.i32()? as i64;
             obj.button.se_no = rd.i32()? as i64;
             obj.button.button_no = rd.i32()? as i64;
-            obj.button.group_no = rd.i32()? as i64;
+            obj.button.set_group_no(rd.i32()? as i64);
             obj.button.enabled = obj.button.action_no >= 0;
             obj.button.push_keep = rd.i32()? != 0;
             obj.button.state = rd.i32()? as i64;

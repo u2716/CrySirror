@@ -7499,7 +7499,7 @@ impl CommandContext {
                     }
                     if close_after {
                         let old_open = m.open;
-                        m.open = false;
+                        m.set_open(false);
                         sg_mwnd_state_trace_runtime(
                             &trace_scene,
                             &trace_scene_no,
@@ -7587,7 +7587,7 @@ impl CommandContext {
                     }
                     if close_after {
                         let old_open = m.open;
-                        m.open = false;
+                        m.set_open(false);
                         sg_mwnd_state_trace_runtime(
                             &trace_scene,
                             &trace_scene_no,
@@ -7755,6 +7755,11 @@ impl CommandContext {
                         name_filter_config_color: m.name_filter_config_color,
                         name_filter_config_tr: m.name_filter_config_tr,
                         name_waku_no: m.name_waku_no,
+                        name_waku_extend_type: m
+                            .name_waku_no
+                            .and_then(|no| usize::try_from(no).ok())
+                            .and_then(|no| self.tables.waku_templates.get(no))
+                            .map_or(0, |waku| waku.extend_type),
                         face_file: (!m.face_file.is_empty()).then(|| m.face_file.clone()),
                         face_no: m.face_no,
                         rep_pos: m.rep_pos,
@@ -7803,6 +7808,7 @@ impl CommandContext {
                         slide_time: m.slide_time,
                         vertical_writing: m.vertical_writing,
                         name_text: m.name_text.clone(),
+                        name_appear: m.name_appear,
                         name_extend_type: m.name_extend_type,
                         name_window_align: m.name_window_align,
                         name_window_pos: m.name_window_pos,
@@ -12435,24 +12441,9 @@ fn sync_movie_object_recursive(
             obj.movie.just_looped = false;
 
             if let Some(id) = obj.movie.audio_id {
-                if let Some(position_ms) = movie_mgr.audio_playback_position_ms(id) {
-                    obj.movie.timer_ms = position_ms;
-                    if movie_mgr.audio_playback_finished(id) {
-                        obj.movie.audio_id = None;
-                        if !obj.movie.loop_flag {
-                            if let Some(total_ms) = obj.movie.total_ms {
-                                obj.movie.timer_ms = total_ms;
-                            }
-                            obj.movie.playing = false;
-                            obj.movie.just_finished = true;
-                        }
-                    }
-                } else {
-                    // Keep object-movie video alive if only its streaming audio
-                    // decoder failed.  This mirrors GLOBAL.MOV handling above.
-                    obj.movie.audio_id = None;
-                    obj.movie.audio_started_once = true;
-                }
+                let position = movie_mgr.audio_playback_position_ms(id);
+                let ended = position.is_some() && movie_mgr.audio_playback_finished(id);
+                obj.movie.update_audio_clock(position, ended);
             }
 
             // Pause/resume is edge-triggered by the OBJECT commands in
@@ -12604,14 +12595,15 @@ fn sync_movie_object_recursive(
             // entire background audio decode.  When audio becomes available,
             // start it at the current movie time; from then on the audio handle
             // becomes the master clock through audio_playback_position_ms().
-            if obj.movie.playing && obj.movie.audio_id.is_none() {
+            if obj.movie.playing
+                && obj.movie.audio_id.is_none()
+                && !obj.movie.audio_started_once
+            {
                 if let Some(track) = polled.audio.as_ref() {
-                    if let Ok(id) =
-                        movie_mgr.start_audio(audio, track, obj.movie.timer_ms, obj.movie.loop_flag)
-                    {
-                        obj.movie.audio_id = Some(id);
-                        obj.movie.audio_started_once = true;
-                    }
+                    obj.movie.audio_id = movie_mgr
+                        .start_audio(audio, track, obj.movie.timer_ms, obj.movie.loop_flag)
+                        .ok();
+                    obj.movie.audio_started_once = true;
                 } else if polled.audio_ready {
                     // No soundtrack (or audio decode failed): do not retry a
                     // completed probe forever, and never hold video at t=0.
@@ -17608,7 +17600,9 @@ mod msg_back_voice_tests {
         m.initialized_from_gameexe = true;
         m.open = true;
         m.name_text = "Name".to_string();
+        m.name_appear = true;
         m.name_waku_no = Some(3);
+        ctx.tables.waku_templates[3].extend_type = 1;
         m.name_waku_file = "name_frame".to_string();
         m.name_filter_file = "name_filter".to_string();
         m.name_filter_margin = Some((1, 2, 3, 4));
@@ -17620,6 +17614,8 @@ mod msg_back_voice_tests {
         ctx.sync_mwnd_window_ui();
 
         assert!(ctx.ui.mwnd.name.waku_active);
+        assert!(ctx.ui.mwnd.name.appear);
+        assert_eq!(ctx.ui.mwnd.name.waku_extend_type, 1);
         assert_eq!(ctx.ui.mwnd.name.waku.bg_file.as_deref(), Some("name_frame"));
         assert_eq!(
             ctx.ui.mwnd.name.waku.filter_file.as_deref(),

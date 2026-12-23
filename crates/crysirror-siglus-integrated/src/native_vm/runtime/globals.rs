@@ -3543,8 +3543,8 @@ pub struct ObjectButtonState {
     /// `obp.pat_no + button.cut_no`, and button action templates add their
     /// `rep_pat_no` on top of that submitted cut.
     pub cut_no: i64,
-    /// Optional override derived from SET_BUTTON_GROUP(element).
-    pub group_idx_override: Option<usize>,
+    /// The original group reference, including its relative or absolute path.
+    pub group_element: Vec<i32>,
     pub action_no: i64,
     pub se_no: i64,
     pub sys_type: i64,
@@ -3574,7 +3574,7 @@ impl Default for ObjectButtonState {
             button_no: 0,
             group_no: -1,
             cut_no: 0,
-            group_idx_override: None,
+            group_element: Vec::new(),
             action_no: -1,
             se_no: -1,
             sys_type: 0,
@@ -3599,12 +3599,27 @@ impl ObjectButtonState {
         *self = Self::default();
     }
 
+    pub fn set_group_no(&mut self, group_no: i64) {
+        self.group_no = group_no;
+        self.group_element.clear();
+    }
+
+    pub fn set_group_element(&mut self, element: Vec<i32>) {
+        use crate::native_vm::runtime::forms::codes::{ELM_ARRAY, STAGE_ELM_OBJBTNGROUP};
+
+        let group_no = match element.as_slice() {
+            [.., group, ELM_ARRAY, index] if group & 0xffff == STAGE_ELM_OBJBTNGROUP => {
+                i64::from(*index)
+            }
+            _ => -1,
+        };
+        self.group_no = group_no;
+        self.group_element = element;
+    }
+
     pub fn group_idx(&self) -> Option<usize> {
         if !self.enabled {
             return None;
-        }
-        if let Some(i) = self.group_idx_override {
-            return Some(i);
         }
         if self.group_no < 0 {
             return None;
@@ -3742,6 +3757,30 @@ impl ObjectWeatherWorkState {
     }
 }
 
+#[cfg(test)]
+mod movie_clock_tests {
+    use super::ObjectMovieState;
+
+    #[test]
+    fn object_movie_audio_eof_returns_control_to_video_timer() {
+        let mut movie = ObjectMovieState::default();
+        movie.start(Some(120), false, false, true, false);
+        movie.audio_id = Some(1);
+        movie.audio_started_once = true;
+        movie.update_audio_clock(Some(20), true);
+        assert!(movie.playing);
+        assert!(movie.audio_started_once);
+        assert!(movie.audio_id.is_none());
+        movie.tick(50, 50);
+        assert_eq!(movie.timer_ms, 70);
+        assert!(movie.playing);
+        movie.tick(50, 50);
+        assert_eq!(movie.timer_ms, 120);
+        assert!(!movie.playing);
+        assert!(movie.just_finished);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ObjectMovieState {
     pub loop_flag: bool,
@@ -3860,6 +3899,18 @@ impl ObjectMovieState {
                 self.playing = false;
                 self.just_finished = true;
             }
+        }
+    }
+
+    pub fn update_audio_clock(&mut self, position_ms: Option<u64>, finished: bool) {
+        if let Some(position_ms) = position_ms {
+            self.timer_ms = position_ms;
+        }
+        // Independent audio EOF does not stop the movie. Switch back to the
+        // media timer and let the combined track duration determine completion.
+        if finished || position_ms.is_none() {
+            self.audio_id = None;
+            self.audio_started_once = !finished || !self.loop_flag || position_ms.is_none();
         }
     }
 
@@ -6355,6 +6406,13 @@ pub struct MwndState {
     pub aux_str_props: HashMap<i32, String>,
 }
 
+impl MwndState {
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+        self.window_appear = open;
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct StageFormState {
     /// Backend object-slot namespace for this stage form. The original engine
@@ -7345,7 +7403,7 @@ impl StageFormState {
         if let Some(list) = self.mwnd_lists.get_mut(&stage_idx) {
             for (idx, m) in list.iter_mut().enumerate() {
                 let old_open = m.open;
-                m.open = false;
+                m.set_open(false);
                 if env_is_set!("SG_DEBUG") {
                     eprintln!(
                         "[SG_DEBUG][MWND_STATE_TRACE] scene=<runtime> scene_no=- line=- reason=STAGE_CLOSE_ALL_MWND stage={} mwnd={} old_open={} new_open={} buttons={} faces={} objects={} waku={} filter={} pos={:?} size={:?} open_anim=({}, {}) close_anim=({}, {}) selection={} msg_len={} name_len={}",

@@ -147,6 +147,3 @@ At least one release uses the listed engine. **Unverified** means this page has 
 - [Implementation](../../../crates/crysirror-bgi-integrated/src)
 - [Installed-game detector](../../../crates/crysirror-launch/src/detect/bgi.rs)
 
-## Validation
-
-- [Bgi siglus sync (2026-12-12)](../../validation/bgi-siglus-sync-2026-12-12.md)

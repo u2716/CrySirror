@@ -378,7 +378,7 @@ impl RealLiveVm {
                 Kind::Voice => {
                     let (id, _) = m.sys.sound.last_koe;
                     if id >= 0 {
-                        self.play_koe(m, h, id, false)?;
+                        self.play_koe(m, h, id, None, false)?;
                     }
                 }
                 Kind::Skip => m.skip_mode = !m.skip_mode,
@@ -550,6 +550,7 @@ mod tests {
         vm.wait = Some(Wait::Pause {
             kind: 15,
             window: 0,
+            return_at: None,
         });
         vm.toolbar.open.insert(0);
         (t, r, vm, m)
@@ -643,7 +644,8 @@ mod tests {
             vm.wait,
             Some(Wait::Pause {
                 kind: 15,
-                window: 0
+                window: 0,
+                ..
             })
         ));
         assert!(vm.toolbar.return_wait.is_none());

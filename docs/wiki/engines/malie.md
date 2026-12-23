@@ -2,11 +2,18 @@
 
 [Engine Wiki](../README.md) · Adapter ID: `malie`
 
+## Translation patches
+
+Place unencrypted LIBP files ending in `-loc.pack` next to `data1.dat`.
+The suffix is case-insensitive. CrySirror mounts the original archives first,
+then patches in ascending filename order. The last matching file wins.
+An unreadable or empty patch stops loading and reports its filename.
+
 ## Game status
 
 | Game or project | Status and evidence | What the test reached |
 | --- | --- | --- |
-| [Silverio Ragnarok](https://vndb.org/v26785) | [Story](../../validation/malie-ragnarok.md) | New Game reached label `r_1a_a2`. Some effects and extra screens remain unverified. |
+| [Silverio Ragnarok](https://vndb.org/v26785) | Story | New Game reached label `r_1a_a2`. Some effects and extra screens remain unverified. |
 
 <!-- vndb:begin -->
 
@@ -86,6 +93,3 @@ At least one release uses the listed engine. **Unverified** means this page has 
 - [Implementation](../../../crates/crysirror-malie/src)
 - [Installed-game detector](../../../crates/crysirror-launch/src/detect/malie.rs)
 
-## Validation
-
-- [malie ragnarok](../../validation/malie-ragnarok.md)

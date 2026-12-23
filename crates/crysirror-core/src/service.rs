@@ -460,6 +460,9 @@ pub struct AudioAsset {
 pub enum AudioResourceTransform {
     /// Pinned mono PCM16 splice profile; 100..400 percent, 100 exact identity.
     SiglusJitan { percent: u16 },
+    /// Max 20111129 voice PCM16 splice, preserving the decoded sample rate
+    /// and layout; short and stereo clips are not compressed.
+    RealLiveMaxVoice { percent: u16, control_gain: u8 },
     /// Ordered integer stereo filter chain applied to the decoded PCM16
     /// (at most 16 stages); see [`PcmFilter`].
     PcmFilters(alloc::sync::Arc<[PcmFilter]>),
@@ -502,6 +505,7 @@ impl AudioResourceTransform {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::SiglusJitan { percent } if (100..=400).contains(percent) => Ok(()),
+            Self::RealLiveMaxVoice { percent, .. } if (100..=300).contains(percent) => Ok(()),
             Self::PcmFilters(chain) if !chain.is_empty() && chain.len() <= 16 => {
                 chain.iter().try_for_each(PcmFilter::validate)
             }
@@ -2333,6 +2337,16 @@ pub trait HostServices: FileSystem {
     /// window dimensions. Hosts publish the accepted size at their tick boundary.
     fn request_canvas_size(&mut self, _client: ClientId, _size: [u32; 2]) -> Result<()> {
         Err(crate::Error::Unsupported("logical canvas resizing"))
+    }
+    /// Resize a sole native client's logical canvas and physical game window
+    /// to the actual monitor's pixels. Virtual/headless dimensions do not
+    /// meet this contract; only the active desktop owner may grant it.
+    fn request_monitor_sized_canvas(&mut self, _client: ClientId) -> Result<[u32; 2]> {
+        Err(crate::Error::Unsupported("native monitor-sized game window"))
+    }
+    /// Request game-local window stacking without changing system settings.
+    fn request_game_window_topmost(&mut self, _client: ClientId, _topmost: bool) -> Result<()> {
+        Err(crate::Error::Unsupported("native game window stacking"))
     }
     /// Publish decoded straight RGBA pixels for a presenting host's window icon.
     /// Virtual hosts accept the same bounded logical request.
