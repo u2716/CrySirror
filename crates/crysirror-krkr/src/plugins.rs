@@ -51,15 +51,30 @@ const FACADES: &[Facade] = &[
     facade!("kagparser.dll", "native KAG scenario VM", |rt, _| { crate::kag::install(rt); Ok(()) }),
     facade!("layerexraster.dll", "shared ImageEffect sine row copy (full clip/source-resource profile)", |rt, _| { crate::image_api::install_raster(rt); Ok(()) }),
     facade!("json.dll", "shared structured_text (bounded Japanese JSON profile)", |rt, _| { crate::json_plugin::install(rt); Ok(()) }),
-    facade!("layerexdraw.dll", "shared VectorPath solid-brush path profile", |rt, _| { crate::draw_plugin::install(rt); Ok(()) }),
+    facade!("layerexdraw.dll", "GDI+ paths, pens, brushes, text and images over the shared vector scene", |rt, _| { crate::draw_plugin::install(rt); Ok(()) }),
+    facade!("layerexvector.dll", "ThorVG-style GdiPlus classes over the shared vector scene", |rt, _| { crate::draw_plugin::install_vector(rt); Ok(()) }),
+    facade!("layerexgdiplus.dll", "Layer.Pen/Brush/Font immediate draws over the shared vector scene", |rt, _| { crate::draw_plugin::install_gdiplus(rt); Ok(()) }),
+    facade!("layerexperspective.dll", "Layer.perspectiveCopy over the shared PerspectiveCopy image pair", |rt, _| { crate::layer_ex::install_perspective(rt); Ok(()) }),
+    facade!("layerexagg.dll", "AGGPrimitive SVG (AGG 2.3 subset) over the shared vector scene", |rt, _| { crate::draw_plugin::install_agg(rt); Ok(()) }),
+    // layerExCairo attaches its native instance to Layer and registers no
+    // TJS members (NCB_ATTACH_CLASS_WITH_HOOK with an empty body).
+    facade!("layerexcairo.dll", "no script members"),
     // krmovie.dll is VideoOverlay's decoder module and exports no TJS
     // members; the core VideoOverlay class maps onto engine video.
     facade!("krmovie.dll", "VideoOverlay decoder module (engine video service)"),
+    // Format-only plug-in. WebP loading already uses the shared image decoder.
+    facade!("krglhwebp.dll", "shared WebP image decoding"),
     facade!("alphamovie.dll", "AlphaMovie (AJPM) through the shared media service", |rt, _| { crate::alpha_movie::install(rt); Ok(()) }),
     facade!("layereximage.dll", "shared ImageEffect CxImage colour/noise/blur profile", |rt, _| { crate::image_api::install_ex_image(rt); Ok(()) }),
     facade!("layerexbtoa.dll", "clipAlphaRect via shared AlphaClipRect and Canvas preparation"),
-    facade!("layerexmovie.dll", "plain RGB layer movies through shared Media metadata/frame/loop services", |rt, _| { crate::layer_movie::install(rt); Ok(()) }),
+    facade!("layerexmovie.dll", "RGB and side-by-side alpha layer movies through shared Media metadata/frame/loop services", |rt, _| { crate::layer_movie::install(rt); Ok(()) }),
+    // krdstheora registers .ogg/.ogv as a DirectShow codec of VideoOverlay
+    // and exports no TJS members; Ogg Theora decodes in crysirror-video.
+    facade!("krdstheora.dll", "VideoOverlay Ogg Theora codec (crysirror-video theora)"),
+    facade!("layerexavi.dll", "uncompressed AVI recording through crysirror-video avi_writer and the savedata overlay", |rt, _| { crate::record_plugins::install_layer_ex_avi(rt); Ok(()) }),
+    facade!("videoencoder.dll", "videoEncoder class; WMV encoding is declined", |rt, _| { crate::record_plugins::install_video_encoder(rt); Ok(()) }),
     facade!("kagparserex.dll", "native KAG scenario VM, KAGParserEx taglist profile", |rt, _| { crate::kag::install_ex(rt); Ok(()) }),
+    facade!("kagparserexb.dll", "native KAG scenario VM, Exb multiline and parameter macro profile", |rt, _| { crate::kag::install_exb(rt); Ok(()) }),
     facade!("extkagparser.dll", "native ExtKAGParser VM while/local dictionary/multiline/parameter macro profile", |rt, _| { crate::kag::install_ext(rt); Ok(()) }),
     facade!("kropus.dll", "shared worker decoder registry, immutable audio resources, exact seek and common channel mixer", crate::audio_plugin::link),
     facade!("wuvorbis.dll", "shared worker decoder registry, immutable audio resources, exact seek and common channel mixer", crate::audio_plugin::link),
@@ -85,8 +100,11 @@ const FACADES: &[Facade] = &[
     facade!("win32dialog.dll", "WIN32Dialog template/state profile", |rt, _| { crate::plugin_ports::win32_dialog::install(rt); Ok(()) }),
     // Transition providers: no TJS members; beginTransition validates
     // the requested method and rejects unimplemented ones.
-    facade!("extrans.dll", "shared transition providers"),
-    facade!("extnagano.dll", "shared transition providers"),
+    // Transition providers: wave/mosaic/turn/rotate*/ripple (extrans) and
+    // scanline/rgbfade/spin/zoomfade (extNagano) are shared scanline
+    // programs selected by Layer.beginTransition once the plug-in is linked.
+    facade!("extrans.dll", "shared scanline transition programs"),
+    facade!("extnagano.dll", "shared scanline transition programs and zoomfade"),
     // Resource-only: GetOptionDesc descriptors. The chosen values reach the
     // game as `-name=value` options from `<exe>.cf` / `<datapath>/<exe>.cfu`.
     facade!("kagexopt.dll", "option descriptors; values through the .cf/.cfu argument stock"),
@@ -101,6 +119,7 @@ const FACADES: &[Facade] = &[
     facade!("drawdeviced2d.dll", "DrawDeviceD2D as the shared retained-layer presentation device", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceD2D"); Ok(()) }),
     facade!("drawdeviced2dm.dll", "DrawDeviceD2D as the shared retained-layer presentation device", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceD2D"); Ok(()) }),
     facade!("drawdeviced2dv2.dll", "DrawDeviceD2D as the shared retained-layer presentation device", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceD2D"); Ok(()) }),
+    facade!("drawdeviceforsteam.dll", "DrawDeviceForSteam as the shared retained-layer presentation device", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DrawDeviceForSteam"); Ok(()) }),
     facade!("steamdrawdevice.dll", "DualDrawDevice_2/_Z as the shared retained-layer presentation device", |rt, _| { crate::offline_plugins::install_draw_device(rt, "DualDrawDevice_2"); crate::offline_plugins::install_draw_device(rt, "DualDrawDevice_Z"); Ok(()) }),
     facade!("win32ole.dll", "WIN32OLE/ActiveX script plumbing; no OLE automation transport exists (objects fail like an unregistered ProgID)", |rt, _| { crate::offline_plugins::install_win32ole(rt); Ok(()) }),
     facade!("wfbasiceffect.dll", "WaveSoundBuffer.DelayEffect/StkFreeVerb/GraphicEqualizer as shared crysirror_audio::wave_filters stages", |rt, _| crate::wf_plugins::install_basic(rt)),
@@ -112,8 +131,23 @@ const FACADES: &[Facade] = &[
     facade!("wvdecoder.dll", "WaveSoundData.F32/S16 sample buffers through the shared audio resource and source-sample services", |rt, _| { crate::wv_decoder::install(rt); Ok(()) }),
     facade!("packinone.dll", "bundled layer/system/storage members, fstat directory queries and the SliceLayer class", |rt, _| {
         crate::storage_plugins::install_fstat(rt);
+        crate::system_ex::install_plugin(rt);
         crate::system_ex::install_slice_layer(rt)
     }),
+    facade!("binarystream.dll", "BinaryStream over the storage service: whole-file atomic commits, shared zlib/Adler-32/MD5", |rt, _| { crate::binary_stream::install(rt); Ok(()) }),
+    facade!("memfile.dll", "mem://./ client-owned in-memory storage tree through portable storage media", |rt, _| crate::memfile_plugin::install(rt)),
+    facade!("minizip.dll", "Zip/Unzip and read-only zip:// media over the shared crysirror_resource::zip reader/writer", |rt, _| crate::minizip_plugin::install(rt)),
+    facade!("layerexareaaverage.dll", "Layer.stretchCopyAA over the shared StretchCopyAa image pair", |rt, _| { crate::layer_ex::install_area_average(rt); Ok(()) }),
+    facade!("layerexlongexposure.dll", "Layer exposure accumulation over the shared crysirror_image::exposure sums", |rt, _| { crate::layer_ex::install_long_exposure(rt); Ok(()) }),
+    facade!("expat.dll", "XMLParser over the shared expat-shaped crysirror_resource::xml_sax events", |rt, _| { crate::expat_plugin::install(rt); Ok(()) }),
+    facade!("fpslimit.dll", "System.fpslimit gating the start of each event-loop pass", |rt, _| { crate::host_plugins::install_fps_limit(rt); Ok(()) }),
+    facade!("stdio.dll", "System stdout/stderr into the engine log; no console input", |rt, _| { crate::host_plugins::install_stdio(rt); Ok(()) }),
+    facade!("console.dll", "No parent console: logs the native attach failure", |rt, _| { crate::host_plugins::install_console(rt); Ok(()) }),
+    facade!("shellexecute.dll", "Window/System program launches declined with native failure values", |rt, _| { crate::host_plugins::install_shell_execute(rt); Ok(()) }),
+    facade!("process.dll", "Process launches declined with native failure values", |rt, _| { crate::host_plugins::install_process(rt); Ok(()) }),
+    facade!("layerexsave.dll", "Layer analyses, PNG/TLG5 writers and asynchronous Window saves over shared layer_save code", |rt, _| { crate::layer_ex_save::install(rt); Ok(()) }),
+    facade!("sigcheck.dll", "Window signature checks on engine workers over the shared RSA-PSS/SHA-256 verifier", |rt, _| { crate::sigcheck_plugin::install(rt); Ok(()) }),
+    facade!("systemex.dll", "System environment/URL/registry/known-folder members over per-client overlays and the save capability root", |rt, _| { crate::system_ex::install_plugin(rt); Ok(()) }),
     facade!("psd.dll", "PSD class and psd:// layer media over the shared crysirror_image::psd decoder", |rt, _| crate::psd_plugin::install(rt)),
     facade!("httprequest.dll", "HttpRequest over the engine's owner-authorized HTTP service", |rt, _| { crate::http_plugin::install(rt); Ok(()) }),
     facade!("kaichotrans.dll", "shared GPU subtree byte-domain blur and grayscale/blur/negative rule dim transitions"),

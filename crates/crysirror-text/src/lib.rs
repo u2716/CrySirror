@@ -9,6 +9,7 @@ use crysirror_core::{
     state::TextRun,
 };
 use std::{collections::BTreeMap, sync::Arc};
+use outline_font::{font_arc, FontBacking};
 
 /// A platform font's coverage gap must not stop the game: missing text glyphs
 /// render as the face's missing-glyph box (U+FFFD or .notdef, else a space
@@ -85,33 +86,7 @@ pub mod arabic;
 pub mod bidi_visual;
 pub mod thai_c90;
 pub mod webfont;
-
-/// One process-wide copy of each distinct font file (by content). Outline
-/// faces borrow it as `'static` data and shaping sources share the same
-/// `Arc`, so a file is resident once however many aliases, faces or text
-/// systems use it. `ab_glyph::FontVec` owned a private copy per face and
-/// callers kept their own bytes as well: a 7.8 MB Japanese TTC cost ~30 MB
-/// on PS Vita's 300 MiB heap, and a KiriKiri title's eight 3.8 MB fonts
-/// cost 61 MB. Font files are immutable; the number of entries is bounded
-/// by the distinct font files a process loads.
-fn intern(key: [u8; 32], make: impl FnOnce() -> Arc<[u8]>) -> &'static Arc<[u8]> {
-    use std::sync::{Mutex, OnceLock};
-    static FONTS: OnceLock<Mutex<std::collections::HashMap<[u8; 32], &'static Arc<[u8]>>>> = OnceLock::new();
-    let mut fonts = FONTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    fonts.entry(key).or_insert_with(|| Box::leak(Box::new(make())))
-}
-/// The shared copy of `bytes`, copying them only when the file is new.
-pub(crate) fn intern_font(bytes: &[u8]) -> &'static Arc<[u8]> {
-    intern(*blake3::hash(bytes).as_bytes(), || Arc::from(bytes))
-}
-/// The shared copy of `bytes`, adopting the caller's buffer when new.
-pub(crate) fn intern_font_arc(bytes: Arc<[u8]>) -> &'static Arc<[u8]> {
-    let key = *blake3::hash(&bytes).as_bytes();
-    intern(key, || bytes)
-}
-pub(crate) fn font_arc(bytes: &'static [u8], face_index: u32) -> Result<FontArc, ab_glyph::InvalidFont> {
-    Ok(FontArc::new(ab_glyph::FontRef::try_from_slice_and_index(bytes, face_index)?))
-}
+mod outline_font;
 
 #[derive(Clone, Default)]
 pub struct TextSystem {
@@ -119,7 +94,7 @@ pub struct TextSystem {
     font_families: Arc<BTreeMap<String, Vec<String>>>,
     font_styles: Arc<BTreeMap<String,Option<crysirror_core::service::FontFaceStyle>>>,
     // Font bytes remain CPU resources, never project/save data or atlas output.
-    font_sources: Arc<BTreeMap<String, (Arc<[u8]>, u32)>>,
+    font_sources: Arc<BTreeMap<String, (Arc<FontBacking>, u32)>>,
     dynamic: dynamic::Catalog,
     scope: Option<crysirror_core::state::ClientId>,
 }
@@ -181,25 +156,17 @@ impl TextSystem {
         size: u16,
         text: &str,
     ) -> Result<Vec<crysirror_core::service::SimpleTextPlacement>> {
-        self.measure_simple(font, size as f32, text)?;
-        if let Some(face)=self.precomputed_face(font)? {
-            let clean = strip_non_layout_controls(text);
-            return face.position_simple(&clean);
+        ensure!((1..=512).contains(&size), "text metric size");
+        ensure!(
+            text.len() <= 1024 * 1024 && !text.contains(['\n', '\r']),
+            "single-line text metric limit"
+        );
+        let text = strip_non_layout_controls(text);
+        if let Some(face) = self.precomputed_face(font)? {
+            face.check_size(f32::from(size))?;
+            return face.position_simple(&text);
         }
-        let run = TextRun {
-            text: text.into(),
-            font: font.into(),
-            size_px: size,
-            bounds: crysirror_core::state::Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: size as u32 * 2,
-            },
-            color: crysirror_core::state::Color([255; 4]),
-            layout_profile: UNWRAPPED_TEXT_LAYOUT.into(),
-        };
-        let glyphs = self.positioned(&run)?;
+        let glyphs = self.position_glyphs(font, size, &text, false, [1, u32::from(size) * 2])?;
         Ok(text
             .chars()
             .filter(|c| !c.is_control())
@@ -268,11 +235,10 @@ impl TextSystem {
         let face=rustybuzz::Face::from_slice(&bytes, face_index).context("invalid shaping face/index")?;
         let families=dynamic::family_names(&face)?;
         let style=dynamic::face_style(&face);
-        let shared = intern_font(&bytes);
-        drop(bytes);
-        let font = font_arc(shared, face_index).map_err(|e| anyhow::anyhow!("font {alias}: {e}"))?;
+        let shared = FontBacking::new(bytes.into());
+        let font = font_arc(shared.clone(), face_index).map_err(|e| anyhow::anyhow!("font {alias}: {e}"))?;
         Arc::make_mut(&mut self.font_sources)
-            .insert(alias.into(), (shared.clone(), face_index));
+            .insert(alias.into(), (shared, face_index));
         Arc::make_mut(&mut self.fonts).insert(alias.into(), (font, digest));
         Arc::make_mut(&mut self.font_families).insert(alias.into(),families);
         Arc::make_mut(&mut self.font_styles).insert(alias.into(),style);
@@ -359,6 +325,65 @@ impl TextSystem {
             })
             .collect())
     }
+    /// Shaped glyph outlines of one run (no variations), for vector drawing
+    /// of text as paths. Contours are closed; units are pixels at `size`.
+    pub fn outline_text(
+        &self,
+        request: &crysirror_core::service::ShapeRequest,
+    ) -> Result<crysirror_core::service::OutlineText> {
+        use ab_glyph::{Font, OutlineCurve};
+        use crysirror_core::vector_scene::PathCommand as C;
+        ensure!(request.variations.is_empty(), "outline text with font variations");
+        ensure!(self.precomputed_face(&request.font)?.is_none(), "bitmap font has no outlines");
+        let glyphs = self.shape(request)?;
+        let font = self.font(&request.font)?;
+        let upem = font.units_per_em().context("font units per em")?;
+        let k = request.size / upem;
+        let mut out = crysirror_core::service::OutlineText {
+            ascent: font.ascent_unscaled() * k,
+            descent: -font.descent_unscaled() * k,
+            line_gap: font.line_gap_unscaled() * k,
+            ..Default::default()
+        };
+        let (mut pen_x, mut pen_y) = (0f32, 0f32);
+        for g in glyphs {
+            let (ox, oy) = (pen_x + g.x_offset, pen_y - g.y_offset);
+            if let Some(outline) = font.outline(ab_glyph::GlyphId(g.glyph_id as u16)) {
+                let map = |p: ab_glyph::Point| [ox + p.x * k, oy - p.y * k];
+                let mut last: Option<[f32; 2]> = None;
+                for curve in &outline.curves {
+                    let (start, cmd) = match *curve {
+                        OutlineCurve::Line(a, b) => (map(a), C::Line { to: map(b) }),
+                        OutlineCurve::Quad(a, c, b) => (map(a), C::Quad { control: map(c), to: map(b) }),
+                        OutlineCurve::Cubic(a, c1, c2, b) => (
+                            map(a),
+                            C::Cubic { control1: map(c1), control2: map(c2), to: map(b) },
+                        ),
+                    };
+                    let joined = last.is_some_and(|l| (l[0] - start[0]).abs() < 1e-4 && (l[1] - start[1]).abs() < 1e-4);
+                    if !joined {
+                        if last.is_some() {
+                            out.commands.push(C::Close);
+                        }
+                        out.commands.push(C::Move { to: start });
+                    }
+                    last = Some(match &cmd {
+                        C::Line { to } | C::Quad { to, .. } | C::Cubic { to, .. } => *to,
+                        _ => start,
+                    });
+                    out.commands.push(cmd);
+                }
+                if last.is_some() {
+                    out.commands.push(C::Close);
+                }
+                ensure!(out.commands.len() <= 262_144, "outline text command budget");
+            }
+            pen_x += g.x_advance;
+            pen_y -= g.y_advance;
+        }
+        out.advance = pen_x;
+        Ok(out)
+    }
     /// `fvar` axes and named instances, with names from the `name` table.
     pub fn variations(&self, alias: &str) -> Result<crysirror_core::service::FontVariations> {
         use rustybuzz::ttf_parser::{self, Tag};
@@ -424,7 +449,7 @@ impl TextSystem {
         if self.fonts.contains_key(alias){ return Ok(None); }
         Ok(self.dynamic_face(alias)?.precomputed.clone())
     }
-    fn font_source(&self, alias: &str) -> Result<(Arc<[u8]>,u32)> {
+    fn font_source(&self, alias: &str) -> Result<(Arc<FontBacking>,u32)> {
         if let Some(source) = self.font_sources.get(alias) { return Ok(source.clone()); }
         let face = self.dynamic_face(alias)?;
         Ok((face.bytes.clone(), face.face_index))
@@ -458,15 +483,31 @@ impl TextSystem {
         self.key(text)?;
         Self::validate_surface(text.size_px, [text.bounds.width, text.bounds.height])?;
         ensure!(text.text.len() <= 1024 * 1024, "text exceeds 1 MiB");
-        let font = self.font(&text.font)?;
-        let size = f32::from(text.size_px);
+        self.position_glyphs(
+            &text.font,
+            text.size_px,
+            &text.text,
+            text.layout_profile == SIMPLE_TEXT_LAYOUT,
+            [text.bounds.width, text.bounds.height],
+        )
+    }
+    fn position_glyphs(
+        &self,
+        alias: &str,
+        size: u16,
+        text: &str,
+        wrap: bool,
+        bounds: [u32; 2],
+    ) -> Result<Vec<Glyph>> {
+        let font = self.font(alias)?;
+        let size = f32::from(size);
         let scaled = font.as_scaled(size);
         let line_height = (scaled.ascent() - scaled.descent() + scaled.line_gap()).max(1.);
         let mut x = 0.;
         let mut baseline = scaled.ascent();
         let mut previous = None;
         let mut glyphs = Vec::new();
-        for ch in text.text.chars() {
+        for ch in text.chars() {
             if ch == '\r' {
                 continue;
             }
@@ -485,18 +526,15 @@ impl TextSystem {
                 continue;
             }
             let id = font.glyph_id(ch);
-            let id = if id.0 == 0 && !ch.is_whitespace() {
-                report_missing_glyph(&text.font, ch);
+            let id = if id.0 == 0 && !ch.is_control() && !ch.is_whitespace() {
+                report_missing_glyph(alias, ch);
                 replacement_glyph(&font)
             } else {
                 id
             };
             let kern = previous.map(|p| scaled.kern(p, id)).unwrap_or(0.);
             let advance = scaled.h_advance(id);
-            if text.layout_profile == SIMPLE_TEXT_LAYOUT
-                && x > 0.
-                && x + kern + advance > text.bounds.width as f32
-            {
+            if wrap && x > 0. && x + kern + advance > bounds[0] as f32 {
                 x = 0.;
                 baseline += line_height;
                 previous = None;
@@ -504,7 +542,7 @@ impl TextSystem {
             if previous.is_some() {
                 x += kern;
             }
-            if baseline - scaled.ascent() >= text.bounds.height as f32 {
+            if baseline - scaled.ascent() >= bounds[1] as f32 {
                 break;
             }
             glyphs.push(Glyph {
@@ -878,6 +916,19 @@ mod tests {
         ] {
             assert_eq!(pixels.len(), 128 * 96 * 4);
             assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        }
+        let unwrapped = TextRun {
+            text: "AV\tTo".into(),
+            layout_profile: UNWRAPPED_TEXT_LAYOUT.into(),
+            ..text
+        };
+        let positions = system
+            .position_simple("fixture", 24, &unwrapped.text)
+            .unwrap();
+        let reference = system.positioned(&unwrapped).unwrap();
+        assert_eq!(positions.len(), reference.len());
+        for (actual, expected) in positions.iter().zip(reference) {
+            assert_eq!(actual.baseline, [expected.position.x, expected.position.y]);
         }
         let mut invalid = glyphs;
         invalid[0].glyph_id = u32::MAX;

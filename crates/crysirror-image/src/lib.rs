@@ -13,6 +13,7 @@ pub mod lens;
 pub mod radial_phase;
 pub mod rotational_blur;
 pub mod scanline_wave;
+pub mod scanline_transition;
 pub mod row_shift;
 pub mod streak_field;
 pub mod tile_compose;
@@ -41,6 +42,9 @@ pub mod wipe_mask;
 pub use png::{encode_png_uncompressed, png_uncompressed_len};
 pub mod alpha_clip;
 pub mod layer_ex;
+pub mod area_average;
+pub mod exposure;
+pub mod layer_save;
 pub mod resample_byte256;
 pub mod resample_byte255;
 /// Longest decoded image edge. Original sprite sheets exceed 8192 (Little
@@ -470,6 +474,7 @@ pub mod reallive_wipe;
 pub mod cbg;
 
 pub mod vector_geometry;
+pub mod agg_svg;
 
 /// Engine image backing types. Native adapters share the established image
 /// library rather than retaining a private implementation of pixel storage.
@@ -589,6 +594,8 @@ pub mod fragment_grid;
 pub mod floating_polygon_fragments;
 pub mod overlap_resample;
 pub mod keyed_over;
+pub mod packed_lanes;
+pub mod byte_mask_patterns;
 
 /// Lossless WebP of an RGBA surface (the bundled encoder has no lossy mode).
 pub fn encode_webp_lossless(surface: &ImageSurface) -> Result<Vec<u8>> {

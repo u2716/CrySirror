@@ -89,8 +89,8 @@ pub fn install_fstat(rt: &mut Rt) {
         if !name.ends_with('/') {
             return Err(error("Missing slash at end of directory name."));
         }
-        let entries = if crate::varfile_plugin::is_uri(&name) {
-            crate::varfile_plugin::list(rt, &name)?
+        let entries = if let Some(entries) = crate::media::list(rt, &name) {
+            entries?
         } else {
             rt.host()
                 .storage()?
@@ -184,6 +184,10 @@ pub fn install_fstat(rt: &mut Rt) {
             }),
         ],
     );
+    rt.register_object_native(storages, "clearStorageCaches", |rt: &mut Rt, _, _| {
+        rt.host_mut().storage_mut()?.clear_archive_names();
+        Ok(Variant::Void)
+    });
     for method in [
         "getTime",
         "setTime",
@@ -199,13 +203,11 @@ pub fn install_fstat(rt: &mut Rt) {
         "resetFileAttributes",
         "getFileAttributes",
         "selectDirectory",
-        "copyFile",
         "copyFileNoNormalize",
         "getDisplayName",
         "getMD5HashString",
         "searchPath",
         "getTemporaryName",
-        "clearStorageCaches",
     ] {
         rt.register_object_native(storages, method, move |_: &mut Rt, _, _: Vec<Variant>| {
             Err(unsupported(

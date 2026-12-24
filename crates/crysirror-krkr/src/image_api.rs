@@ -283,6 +283,34 @@ pub(crate) fn save_layer_image(rt:&mut Rt,t:Option<ObjectHandle>,args:Vec<Varian
     rt.request_suspend();Ok(Variant::Void)
 }
 
+/// Legacy bookmarks append the saved variables after a BMP. PackinOne
+/// bookmarks use their own JPEG or PNG boundary. TLG files written into
+/// savedata (layerExSave) carry nothing after the image.
+pub(crate) fn load_save_thumbnail(
+    rt: &mut Rt,
+    layer: ObjectHandle,
+    name: &str,
+    mut bytes: Vec<u8>,
+) -> Result<Variant> {
+    if crysirror_image::tlg_size(&bytes).is_some() {
+        return crate::psbfile_plugin::load_encoded_image(rt, layer, name, bytes);
+    }
+    let end = if bytes.starts_with(b"BM") {
+        let field = |at: usize| {
+            let value = bytes.get(at..at + 4)?.try_into().ok()?;
+            usize::try_from(u32::from_le_bytes(value)).ok()
+        };
+        field(2).zip(field(10)).and_then(|(size, pixels)| {
+            (pixels >= 14 && pixels < size && size <= bytes.len()).then_some(size)
+        })
+    } else {
+        crate::plugin_ports::packinone::image_end(&bytes)
+    };
+    let end = end.ok_or_else(|| TjsError::runtime(format!("no valid BMP, JPEG or PNG thumbnail in `{name}`")))?;
+    bytes.truncate(end);
+    crate::psbfile_plugin::load_encoded_image(rt, layer, name, bytes)
+}
+
 pub(crate) fn capture_bookmark_thumbnail(rt: &mut Rt, layer: ObjectHandle, jpeg: bool, quality: u8) -> Result<Variant> {
     before_bitmap_call(rt)?;
     if !rt.host().can_suspend {
@@ -396,7 +424,12 @@ pub fn clip_alpha(rt:&mut Rt,t:Option<ObjectHandle>,args:Vec<Variant>)->Result<V
     let clear=match args.get(7){None|Some(Variant::Void)=>None,Some(v)=>{let n=v.to_integer()? as i32;(0..=255).contains(&n).then_some(n as u8)}};
     let spec=crysirror_image::alpha_clip::AlphaClipRect{destination,source:source_rect,clip,clear,multiply_rgb:d.kind==12,self_source:target==source,clear_empty_alpha_only:true};
     let effects=serde_json::to_vec(&[crysirror_image::effects::ImageEffect::AlphaClipRect{spec}]).map_err(|e|TjsError::runtime(e.to_string()))?;
-    rt.host_mut().image_pair=Some(PairPreparation{target:target.0,source:source.0,inputs:[d.image_source,s.image_source],captures:[None,None],effects:effects.into()});
+    let host = rt.host_mut();
+    host.image_pair=Some(PairPreparation{target:target.0,source:source.0,inputs:[d.image_source,s.image_source],captures:[None,None],effects:effects.into()});
+    // onPaint often draws the unmasked source into the destination first.
+    // The Canvas worker needs to see those writes, but the presenter must
+    // keep the previous finished picture until this redraw returns.
+    host.bitmap_redraw_pending = true;
     rt.request_suspend();Ok(Variant::Void)
 }
 
@@ -409,6 +442,18 @@ pub(crate) fn begin_pair(rt:&mut Rt,target:ObjectHandle,source:ObjectHandle,effe
     if !d.has_image||!s.has_image{return Err(TjsError::runtime(format!("{what} requires drawable images")));}
     let effects=serde_json::to_vec(&[effect]).map_err(|e|TjsError::runtime(e.to_string()))?;
     rt.host_mut().image_pair=Some(PairPreparation{target:target.0,source:source.0,inputs:[d.image_source,s.image_source],captures:[None,None],effects:effects.into()});
+    rt.request_suspend();Ok(Variant::Void)
+}
+/// Queue a two-input effect whose second input is a known image (a decoded
+/// storage asset) rather than a layer, and suspend until it commits.
+pub(crate) fn begin_with_input(rt:&mut Rt,target:ObjectHandle,source:ImageInput,effect:crysirror_image::effects::ImageEffect,what:&str)->Result<Variant>{
+    if !rt.host().can_suspend{return Err(unsupported(what,"a resumable native boundary"));}
+    if rt.host().image_job.is_some()||rt.host().image_pair.is_some(){return Err(TjsError::runtime("native image operation already pending"));}
+    let d=rt.host().layer(target)?.clone();
+    if !d.has_image{return Err(TjsError::runtime(format!("{what} requires a drawable image")));}
+    let effects=serde_json::to_vec(&[effect]).map_err(|e|TjsError::runtime(e.to_string()))?;
+    // usize::MAX never names a layer; the explicit second input is used as is.
+    rt.host_mut().image_pair=Some(PairPreparation{target:target.0,source:usize::MAX,inputs:[d.image_source,Some(source)],captures:[None,None],effects:effects.into()});
     rt.request_suspend();Ok(Variant::Void)
 }
 
@@ -533,8 +578,6 @@ pub(crate) fn queue_chain(
 }
 
 /// layerExImage (wamsoft 3aff625): six Layer methods onto shared ImageEffects.
-/// The adapter has no partial clip model, so effects cover the whole image as
-/// the native does with a full clip rectangle.
 pub fn install_ex_image(rt: &mut Rt) {
     let Some(class) = rt.global_member("Layer").object_handle() else {
         return;
@@ -559,7 +602,16 @@ pub fn install_ex_image(rt: &mut Rt) {
                 let hue = need_int(&a, 0, "Layer.modulate")? as i32;
                 let saturation = need_int(&a, 1, "Layer.modulate")? as i32;
                 let luminance = need_int(&a, 2, "Layer.modulate")? as i32;
-                begin(rt, t, json!({"kind":"hsl_modulate","hue":hue,"saturation":saturation,"luminance":luminance}))
+                let h = this_of(rt, t, "Layer.modulate")?;
+                let layer = rt.host().layer(h)?;
+                // layerExImage::reset offsets the buffer by the drawing clip.
+                // Expression redraws can reuse the already modulated body.
+                let size = [0, 0, layer.image_width, layer.image_height];
+                let Some(rect) = clip_rect(layer, size) else {
+                    return Ok(Variant::Void);
+                };
+                let rect = (rect != size).then_some(rect.map(|part| part as u32));
+                begin(rt, Some(h), json!({"kind":"hsl_modulate","hue":hue,"saturation":saturation,"luminance":luminance,"rect":rect}))
             }),
             ("noise", |rt, t, a| {
                 // Native: per channel (rand/RAND_MAX - 0.5) * level.

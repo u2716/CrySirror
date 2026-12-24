@@ -103,8 +103,7 @@ impl Runtime {
             NamedKey { type_name: type_name.into(), name: name.into(), arity, is_static },
             Arc::new(callback),
         );
-        self.prepared.clear();
-        self.prepared_calls.clear();
+        self.reset_prepared();
     }
 
     /// Whether a name/arity binding exists (coverage diagnostics).
@@ -116,6 +115,14 @@ impl Runtime {
     pub fn has_any_binding(&self, type_name: &str, name: &str, arity: usize, is_static: bool) -> bool {
         self.has_named_binding(type_name, name, arity, is_static)
             || self.bindings.keys().any(|k| k.type_name == type_name && k.name == name && k.parameter_types.len() == arity && k.is_static == is_static)
+    }
+
+    /// The callback behind a name/arity binding, to serve another
+    /// declaration of the same operation.
+    pub fn named_callback(&self, type_name: &str, name: &str, arity: usize, is_static: bool) -> Option<HostCallback> {
+        self.named_bindings
+            .get(&NamedKey { type_name: type_name.into(), name: name.into(), arity, is_static })
+            .cloned()
     }
 
     pub(crate) fn host_binding(&self, key: &MethodKey) -> Option<HostCallback> {
