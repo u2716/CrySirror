@@ -1006,7 +1006,7 @@ fn installed_runtime_navmesh_build_paths_around_an_obstacle() -> Result<()> {
     let nav = e.managed_type(&vm, "UnityEngine.AI.NavMesh")?;
     let add = vm.find_method(nav.assembly, "UnityEngine.AI.NavMesh", "AddNavMeshData", 1)?;
     let instance = vm.invoke(add.clone(), &[Value::Object(data)])?.context("NavMeshDataInstance")?;
-    verify_agent_owner(e, &mut vm, &instance, &plane)?;
+    verify_agent_owner(e, &mut vm, &instance, &plane, Value::Object(data))?;
     let p = test_hooks::project(e, Vec3::new(3., 0.2, 3.), 0.5, None, u32::MAX)?.context("floor sample")?;
     ensure!(p.y.abs() < 0.2, "{p}");
     let top = test_hooks::project(e, Vec3::new(0., 2.0, 0.), 0.3, None, u32::MAX)?;
@@ -1865,4 +1865,45 @@ fn installed_bundle_descriptor_pressure() -> Result<()> {
         paths.len()
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "UNITY_MONO_DATA, UNITY_QA_STATE and UNITY_CANVAS_MATERIAL=file:path_id select a masked canvas material"]
+fn installed_canvas_discard_binds_masks_and_tracks_live_properties() -> Result<()> {
+    use crate::native::{assets::Source, bind::material, loader, render::canvas_pass};
+    use crysirror_scene::projected_mesh::Part;
+    let selector = std::env::var("UNITY_CANVAS_MATERIAL")?;
+    let (name, path) = selector.rsplit_once(':').context("file:path_id")?;
+    let (live, _) = boot("canvas-discard")?;
+    let e = &live.session.as_ref().context("Mono session")?.engine;
+    let mut vm = live.domain.lock()?;
+    let file = e.files()?.player_file(name)?;
+    let src = Source { file, path_id: path.parse()? };
+    let id = loader::load(e, &mut vm, src)?.context("serialized material")?;
+    let m = material::material(e, &mut vm, id)?;
+    let main = m.textures.get("_MainTex").and_then(|t| t.texture);
+    let mut part = Part {
+        program: None, depth_test: false, depth_write: false, vertices: vec![],
+        indices: vec![], texture: None, blend: None, add: [0.; 3], linear: true,
+    };
+    let masks = canvas_pass::prepare(e, &m, main, &mut part).context("unsupported canvas pass")?;
+    let original = part.program.take().context("missing fragment program")?;
+    assert!(!masks.is_empty());
+    assert_eq!(original.images.len(), masks.len() + 1);
+    assert!(original.glsl.contains("discard;"));
+    assert!(masks.iter().all(|id| m.textures.values().any(|t| t.texture == Some(*id))));
+    for (name, &value) in &m.floats {
+        let mut changed = (*m).clone();
+        changed.floats.insert(name.clone(), if value == 0. { 1. } else { 0. });
+        if canvas_pass::prepare(e, &changed, main, &mut part).is_none() {
+            continue;
+        }
+        let updated = part.program.take().context("missing updated program")?;
+        if original.params != updated.params {
+            assert_eq!(original.glsl, updated.glsl);
+            assert_eq!(original.images, updated.images);
+            return Ok(());
+        }
+    }
+    anyhow::bail!("no serialized float affected the live discard predicate")
 }

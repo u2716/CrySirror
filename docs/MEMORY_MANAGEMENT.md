@@ -1,9 +1,6 @@
 # Memory and resource ownership
 
-This is the maintenance contract for changed allocation paths, not a claim that
-a global allocator/budget manager or complete device telemetry is implemented.
-Use the [memory skill](../.agents/skills/crysirror-memory-management/SKILL.md),
-[async contracts](ASYNC_SERVICES.md) and the relevant subsystem source.
+See [async contracts](ASYNC_SERVICES.md) for task ownership and completion.
 
 ## Account for physical backing and overlapping work
 
@@ -20,12 +17,12 @@ Budget distinct physical allocations, including old/new overlap during upload,
 scene changes and restore. One texture with several views has one shared
 backing allocation but may have separate descriptor costs. A CPU-decoded image,
 GPU texture and upload staging are separate allocations even if they represent
-the same pixels. On a unified-memory platform, CPU/GPU labels do not imply two
-allocations or one shared budget; per-platform texture budgets are explicit
-(the renderer admits 256 MiB per presented frame by default, and the embedded
-mobile host raises it to 2048 MiB because a retail scene legitimately held
-325 textures / 268 MB and the first game frame 540 textures / 534 MB and the opening frame sequence 588 textures / 803 MB; console hosts keep the default). The resident CPU lease catalog that keeps uploaded pixels borrowable is budgeted the same way (512 MiB default, raised by the same embedded host).
-independent physical pools.
+the same pixels. On unified memory, count shared backing once.
+
+The [renderer](../crates/crysirror-wgpu/src/lib.rs) defaults to 256 MiB of
+textures per frame. The [CPU pixel catalog](../crates/crysirror-runtime/src/published_images.rs)
+defaults to 512 MiB. The [embedded host](../crates/crysirror-desktop/src/app/embedded.rs)
+sets these limits to 6 GiB and 2 GiB respectively.
 
 Keep requested payload size separate from committed/aligned size. Include
 stride/tile padding, block compression, levels/layers/faces, multisampling,
@@ -88,6 +85,22 @@ active map and use the existing texture budget. Combined renderer and
 compositor admission drops optional entries before rejecting work at that
 budget. Explicit readback and active presentation retain their own leases.
 
+Snapshot definitions use a separate thread-local CPU cache with weak page
+keys. Its estimated byte limit is the size of 128 hash states. Each entry is
+charged 256 bytes for the digest and bookkeeping. Pages with text also
+retain a hash state and font names, charged separately so a font change can
+still affect the result. A compositor encoder can hold at most 16 compatible
+tiles of up to 16,384 pixels each. They must share a client, size and source
+image, or use solid fills. Independent draws and errors flush earlier tiles
+in order. Existing texture and working set limits apply to every tile.
+
+A TJS2 runtime can share initial array member tables for lengths 0 through
+31. Each array owns its elements, class state and member revisions. A write
+or reordering lookup detaches the buckets. Extensions invalidate the templates.
+Garbage collection always follows the elements and follows detached members
+normally. The adapter keeps the collection threshold unchanged if a script
+call prevents a sweep.
+
 ## Diagnostics and allocation failure
 
 Record what the source can actually expose: allocation purpose/format, requested
@@ -130,6 +143,12 @@ the same decode. The RGBA surface uses the existing prepared cache budget, and
 the worker uses the shared image scratch budget. A mount refresh invalidates
 the ticket and its metadata together.
 
+The WebP allocation hint reads the first chunk header. A single lossless
+VP8L chunk can decode into the final RGBA surface within the standard
+8,192-pixel edge and 64 MiB byte limits. The worker checks the decoded size
+before publication. Other containers and unsupported reads use the existing
+decoder.
+
 Image workers can reuse prepared TLG and WebP pixels after verifying the encoded bytes
 through the job's scoped reader. The lookup is nonblocking and checks the
 client, resolved path, dimensions and fingerprint. The destination copy stays
@@ -163,6 +182,8 @@ subtree captures present from the compositing history textures.
 - [Switch characteristics](../platform/switch/PLATFORM.md): shared process
   backing, deko3d blocks/layouts, descriptors, cache visibility and fences.
 - [Native packaging](NATIVE_PACKAGING.md): session/view and device lifetime.
+- [Console engine modules](adr/0107-console-engine-modules.md) covers executable
+  segments, loading peaks and safe retirement when switching engines.
 
 Compare the same profile/build/environment at boot, after load/scene change,
 after retirement and after repeated replacement/close when relevant. Record

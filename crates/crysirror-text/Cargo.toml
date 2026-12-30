@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+dictionary-segmentation = ["dep:icu_segmenter"]
+
 [dependencies]
+icu_segmenter = { version = "=2.0.1", default-features = false, features = ["compiled_data"], optional = true }
 crysirror-core.workspace = true
 crysirror-image.workspace = true
 anyhow.workspace = true

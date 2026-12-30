@@ -14,6 +14,7 @@ use std::collections::HashMap;
 pub(super) struct Receiver {
     pub color: i32,
     pub direction: Option<i32>,
+    pub shadowmask: Option<i32>,
     pub st: [f32; 4],
 }
 
@@ -33,23 +34,30 @@ impl Receiver {
 #[derive(Default)]
 pub(super) struct List {
     entries: Option<(Fields, Option<usize>)>,
-    resolved: HashMap<usize, Option<(i32, Option<i32>)>>,
+    pub(super) warnings: Vec<String>,
+    resolved: HashMap<usize, Option<(i32, Option<i32>, Option<i32>)>>,
+}
+
+pub(super) fn slot(e: &Engine, vm: &Runtime, fields: &Fields) -> Option<(usize, [f32; 4])> {
+    let index = fields.int("m_LightmapIndex").filter(|i| (0..0xfffe).contains(i))?;
+    Some((index as usize, crate::native::bind::renderer::baked_atlas_st(e, vm, fields)))
 }
 
 impl List {
+    #[cfg(test)]
     pub fn receiver(
         &mut self,
         e: &Engine,
         vm: &mut Runtime,
         fields: &Fields,
     ) -> Result<Option<Receiver>> {
-        let Some(index) = fields
-            .int("m_LightmapIndex")
-            .filter(|i| (0..0xfffe).contains(i))
-        else {
-            return Ok(None);
-        };
-        let index = index as usize;
+        self.resolve(e, vm, slot(e, vm, fields))
+    }
+
+    pub fn resolve(
+        &mut self, e: &Engine, vm: &mut Runtime, slot: Option<(usize, [f32; 4])>,
+    ) -> Result<Option<Receiver>> {
+        let Some((index, st)) = slot else { return Ok(None) };
         if self.entries.is_none() {
             self.entries = Some(auto::static_fields(e, "UnityEngine.LightmapSettings")?);
         }
@@ -61,6 +69,7 @@ impl List {
         let ids = match self.resolved.get(&index) {
             Some(pair) => *pair,
             None => {
+                let direction_key = crate::native::bind::extras::lightmaps::direction_key(e, vm, entries, entry)?;
                 let mut texture = |key: &str| -> Result<Option<i32>> {
                     let Some(Value::PPtr(p)) = entry.get(key) else {
                         return Ok(None);
@@ -78,16 +87,26 @@ impl List {
                 };
                 let pair = match texture("m_Lightmap")? {
                     None => None,
-                    Some(color) => Some((color, texture("m_DirLightmap")?)),
+                    Some(color) => {
+                        let direction = direction_key.map(&mut texture).transpose()?.flatten();
+                        let mask = match texture("m_ShadowMask") {
+                            Ok(v) => v,
+                            Err(err) => {
+                                self.warnings.push(format!("Lightmap {index} shadow mask: {err:#}"));
+                                None
+                            }
+                        };
+                        Some((color, direction, mask))
+                    }
                 };
                 self.resolved.insert(index, pair);
                 pair
             }
         };
-        let st = crate::native::bind::renderer::baked_atlas_st(e, vm, fields);
-        Ok(ids.map(|(color, direction)| Receiver {
+        Ok(ids.map(|(color, direction, shadowmask)| Receiver {
             color,
             direction,
+            shadowmask,
             st,
         }))
     }

@@ -5,7 +5,26 @@ use glam::Vec2;
 #[derive(Default)]
 pub(crate) struct Commands {
     pub(crate) sky: BTreeSet<i32>,
+    pub(crate) overlays: Vec<crate::native::render::OverlaySnapshot>,
     pub(crate) order: BTreeMap<i32, Vec<i32>>,
+    /// Light modes each renderer of a camera was drawn with.
+    pub(crate) modes: BTreeMap<i32, std::collections::HashMap<i32, Vec<std::sync::Arc<Vec<String>>>>>,
+    /// Light indices of a camera's renderers, through the cull's index map.
+    pub(crate) lights: BTreeMap<i32, std::collections::HashMap<i32, std::sync::Arc<[i32]>>>,
+    /// Post effects of each camera that renders with them.
+    pub(crate) post: BTreeMap<i32, static_world::volumes::universal::Post>,
+}
+impl Commands {
+    /// The modes of one renderer, in draw order without repeats.
+    pub(crate) fn modes_of(&self, camera: i32, renderer: i32) -> Vec<String> {
+        let mut out = Vec::<String>::new();
+        for mode in self.modes.get(&camera).and_then(|m| m.get(&renderer)).into_iter().flatten().flat_map(|m| m.iter()) {
+            if !targets::auxiliary(mode) && !out.contains(mode) {
+                out.push(mode.clone());
+            }
+        }
+        out
+    }
 }
 pub(super) struct Pass {
     pub(super) previous: Option<i32>,
@@ -13,7 +32,7 @@ pub(super) struct Pass {
     resolves: Vec<(i32, i32)>,
     read_only: bool,
 }
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq)]
 pub(super) struct State {
     cull: Winding,
     depth: i32,
@@ -81,13 +100,11 @@ pub(super) fn draw_mesh(
         let Some(mid) = renderer::renderer_mesh(e, vm, id)? else {
             continue;
         };
-        let mesh = mesh::mesh(e, mid)?;
+        let mesh = mesh::draw_mesh(e, mid)?;
         let mvp = vp * transform(e, id)?;
         let mats = renderer::shared_materials(e, vm, id)?;
         for (n, sub) in mesh.submeshes.iter().enumerate() {
-            if sub.topology != 0 {
-                return Err(host("SRP target requires triangle topology"));
-            }
+            let triangles = graphics::offscreen::faces(&mesh, n)?;
             let mat = if override_id != 0 {
                 Some(override_id)
             } else {
@@ -120,7 +137,7 @@ pub(super) fn draw_mesh(
                 })
             };
             let rgba = std::sync::Arc::make_mut(&mut dst.rgba);
-            for t in sub.indices.chunks_exact(3) {
+            for t in triangles {
                 clip_triangle::rasterize(
                     [vertex(t[0])?, vertex(t[1])?, vertex(t[2])?],
                     w,
@@ -359,12 +376,15 @@ fn end(e: &Engine, _: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
 }
 /// How a draw's render-type state map is keyed: 2018 property ids of the
 /// material RenderType tag, 2019 `ShaderTagId` ids of the same tag.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum RenderTypeKey {
     Property,
     Tag,
+    /// 2020.2: an upper-case sub-shader (or, if set, pass) tag name.
+    Named(String, bool),
 }
 /// One DrawRenderers request over a live cull.
+#[derive(Clone)]
 pub(super) struct DrawRequest {
     pub(super) handle: isize,
     pub(super) flags: i32,
@@ -375,6 +395,15 @@ pub(super) struct DrawRequest {
     pub(super) override_id: i32,
     pub(super) states: BTreeMap<i32, State>,
     pub(super) keyed: RenderTypeKey,
+    /// Light modes drawn, in order; empty where the caller cannot tell.
+    pub(super) modes: Vec<String>,
+}
+impl DrawRequest {
+    pub(super) fn selects(&self, o: &Item) -> bool {
+        self.layers & 1i32.wrapping_shl(o.layer as u32) != 0
+            && self.render_mask & o.render_mask != 0
+            && (self.queues.0..=self.queues.1).contains(&o.queue)
+    }
 }
 fn draws(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     validate(e, member(vm, &a[0], "m_Ptr")?.as_native_int()?)?;
@@ -408,44 +437,38 @@ fn draws(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     execute_draw(e, vm, DrawRequest {
         handle, flags, origin, queues: (lo, hi), layers, render_mask, override_id, states,
         keyed: RenderTypeKey::Property,
+        modes: Vec::new(),
     })?;
     Ok(None)
 }
 pub(super) fn execute_draw(e: &Engine, vm: &mut Runtime, r: DrawRequest) -> R<()> {
-    let DrawRequest { handle, flags, origin, queues: (lo, hi), layers, render_mask: rendermask, override_id, states, keyed } = r;
+    draw_prepared(e,vm,r,None)
+}
+fn draw_prepared(e:&Engine,vm:&mut Runtime,r:DrawRequest,job:Option<prepare::Preparation>)->R<()> {
     let g = e.gfx()?;
+    let output = g.srp.output;
+    let auxiliary = !r.modes.is_empty() && r.modes.iter().all(|m| targets::auxiliary(m));
+    if output == targets::Output::Internal || (output != targets::Output::Unset && auxiliary) {
+        return Ok(());
+    }
     let p = &g.srp;
-    let c = p.get(handle)?;
-    let mut selected = c
-        .objects
-        .iter()
-        .filter(|o| {
-            layers & 1i32.wrapping_shl(o.layer as u32) != 0
-                && rendermask & o.render_mask != 0
-                && (lo..=hi).contains(&o.queue)
-        })
-        .collect::<Vec<_>>();
-    selected.sort_by(|a, b| {
-        let q = if flags & 2 != 0 {
-            a.queue.cmp(&b.queue)
-        } else {
-            std::cmp::Ordering::Equal
-        };
-        let d = |o: &Item| o.center.distance_squared(origin);
-        q.then_with(|| {
-            if flags & 4 != 0 {
-                d(b).total_cmp(&d(a))
-            } else if flags & 8 != 0 {
-                d(a).total_cmp(&d(b))
-            } else {
-                a.id.cmp(&b.id)
-            }
-        })
-    });
-    let ids = selected.iter().map(|o| o.id).collect::<Vec<_>>();
-    let (cam, vp, target) = (c.camera, c.vp, g.active_render_texture);
+    let c = p.get(r.handle)?;
+    let filter = prepare::Filter::Draw(r);
+    let selected = match job {
+        Some(job) => job.submitted(&c.objects, &filter)?,
+        None => filter.select(&c.objects).into(),
+    };
+    let prepare::Filter::Draw(r) = filter else { unreachable!() };
+    let ids = selected.iter().map(|&i| c.objects[i].id).collect::<Vec<_>>();
+    let target = match output {
+        targets::Output::Unset => g.active_render_texture,
+        targets::Output::Texture(id) => Some(id),
+        _ => None,
+    };
+    let (cam, vp) = (c.camera, c.vp);
     let read_only = p.pass.as_ref().is_some_and(|p| p.read_only);
     drop(g);
+    let DrawRequest { handle, override_id, states, keyed, modes: r_modes, .. } = r;
     if let Some(target) = target {
         let mut draws = vec![];
         for id in ids {
@@ -456,11 +479,14 @@ pub(super) fn execute_draw(e: &Engine, vm: &mut Runtime, r: DrawRequest) -> R<()
                     .flatten()
                     .next()
             {
-                let (f, _) = props::component_fields(e, mat)?;
-                if let Some(tag) = f.string("RenderType") {
+                let tag = match &keyed {
+                    RenderTypeKey::Named(name, pass) => material::shader_tag(e, vm, mat, name, *pass)?,
+                    _ => material::shader_tag(e, vm, mat, "RENDERTYPE", false)?,
+                };
+                if let Some(tag) = tag {
                     let key = match keyed {
-                        RenderTypeKey::Property => e.gfx()?.property_id(tag),
-                        RenderTypeKey::Tag => material::tag_id(tag)?,
+                        RenderTypeKey::Property => e.gfx()?.property_id(&tag),
+                        _ => material::tag_id(&tag)?,
                     };
                     if let Some(&v) = states.get(&key) {
                         s = v
@@ -474,12 +500,33 @@ pub(super) fn execute_draw(e: &Engine, vm: &mut Runtime, r: DrawRequest) -> R<()
         }
         draw_mesh(e, vm, target, vp, &draws, override_id, false)?;
     } else {
-        if override_id != 0 || !states.is_empty() {
-            return Err(host(
-                "SRP backbuffer state override requires a render target",
-            ));
+        if override_id != 0 {
+            e.warn("A pipeline draws scene objects again with an override material, which is not shown");
+            return Ok(());
         }
-        e.gfx()?.srp.draws.order.entry(cam).or_default().extend(ids);
+        if states.values().any(|s| *s != State::default()) {
+            e.warn("A pipeline overrides the depth or cull state of scene objects, which keep their shader's state");
+        }
+        let mut g = e.gfx()?;
+        if !r_modes.is_empty() {
+            let modes = std::sync::Arc::new(r_modes);
+            let drawn = g.srp.draws.modes.entry(cam).or_default();
+            for id in &ids {
+                drawn.entry(*id).or_default().push(modes.clone());
+            }
+        }
+        let p = &mut g.srp;
+        if let Some(cull) = p.culls.get(&handle) {
+            let drawn: std::collections::HashSet<i32> = ids.iter().copied().collect();
+            let lights = p.draws.lights.entry(cam).or_default();
+            for o in cull.objects.iter().filter(|o| drawn.contains(&o.id)) {
+                let own: Vec<i32> = o.lights.iter().filter_map(|&i| cull.map.get(i).copied()).filter(|n| *n >= 0).collect();
+                if !own.is_empty() {
+                    lights.insert(o.id, own.into());
+                }
+            }
+        }
+        p.draws.order.entry(cam).or_default().extend(ids);
     }
     Ok(())
 }
@@ -493,13 +540,34 @@ pub(super) fn call(e: &Engine, vm: &mut Runtime, a: &[Value], name: &str) -> R<O
             commandbuffer::execute(e, vm, &a[1])?;
         }
         "Submit_Internal" => {
+            let commands = {
+                let mut g = e.gfx()?;
+                if g.srp.pass.is_some() {
+                    return Err(host("render pass open at Submit"));
+                }
+                std::mem::take(&mut g.srp.draws)
+            };
+            let cameras: BTreeSet<i32> = commands.sky.iter().chain(commands.order.keys()).copied().collect();
+            let mut post = Vec::new();
+            for camera in cameras {
+                if let Some(p) = static_world::volumes::universal::capture(e, vm, camera).map_err(anyhow_err)? {
+                    post.push((camera, p));
+                }
+            }
             let mut g = e.gfx()?;
             let p = &mut g.srp;
-            if p.pass.is_some() {
-                return Err(host("render pass open at Submit"));
-            }
-            let commands = std::mem::take(&mut p.draws);
+            p.submitted.post.extend(post);
             p.submitted.sky.extend(commands.sky);
+            p.submitted.overlays.extend(commands.overlays);
+            for (cam, drawn) in commands.modes {
+                let all = p.submitted.modes.entry(cam).or_default();
+                for (id, modes) in drawn {
+                    all.entry(id).or_default().extend(modes);
+                }
+            }
+            for (cam, lights) in commands.lights {
+                p.submitted.lights.entry(cam).or_default().extend(lights);
+            }
             for (cam, items) in commands.order {
                 p.submitted.order.entry(cam).or_default().extend(items);
             }
@@ -519,29 +587,34 @@ pub(super) fn call(e: &Engine, vm: &mut Runtime, a: &[Value], name: &str) -> R<O
 /// Draw the shadow casters of light `ix` with the matrices last selected
 /// for it into the bound shadow map.
 pub(super) fn draw_shadows(e: &Engine, vm: &mut Runtime, key: isize, ix: usize) -> R<()> {
+    shadow_list(e,vm,key,ix,None)
+}
+fn shadow_list(e:&Engine,vm:&mut Runtime,key:isize,ix:usize,job:Option<prepare::Preparation>)->R<()> {
+    if e.gfx()?.srp.output != targets::Output::Unset {
+        return Ok(());
+    }
     {
             let g = e.gfx()?;
             let c = g.srp.get(key)?;
-            let (_, _, vp, sphere) = g
+            let (_, _, split) = g
                 .srp
                 .shadow
-                .filter(|(k, i, _, _)| *k == key && *i == ix)
+                .filter(|(k, i, _)| *k == key && *i == ix)
                 .ok_or_else(|| host("SRP shadow matrices not selected"))?;
             let target = g
                 .active_render_texture
                 .ok_or_else(|| host("no shadow map bound"))?;
-            let ids = c
-                .objects
-                .iter()
-                .filter(|o| {
-                    o.casts
-                        && o.lights.contains(&ix)
-                        && o.center.distance(sphere.truncate()) <= sphere.w + o.extents.length()
-                })
+            let filter = prepare::Filter::Shadow(ix);
+            let selected = match job {
+                Some(work) => work.submitted(&c.objects,&filter)?,
+                None => filter.select(&c.objects).into(),
+            };
+            let ids = selected.iter().map(|&i| &c.objects[i])
+                .filter(|o| split.accepts(o))
                 .map(|o| (o.id, State::default()))
                 .collect::<Vec<_>>();
             drop(g);
-            draw_mesh(e, vm, target, vp, &ids, 0, true)?;
+            draw_mesh(e, vm, target, split.vp, &ids, 0, true)?;
     }
     Ok(())
 }
@@ -593,28 +666,30 @@ pub(super) fn camera_operation(e: &Engine, vm: &mut Runtime, name: &str, cam: i3
     }
     Ok(())
 }
+fn camera_count(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    validate(e, member(vm, &a[0], "m_Ptr")?.as_native_int()?)?;
+    Ok(Some(Value::I32(e.gfx()?.srp.cameras_2019.len() as i32)))
+}
+fn camera_at(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    validate(e, member(vm, &a[0], "m_Ptr")?.as_native_int()?)?;
+    let index = a[1].as_i32()?;
+    let id = e.gfx()?.srp.cameras_2019.get(index as usize).copied();
+    if let Some(id) = id {
+        Ok(Some(e.world()?.wrapper(id)?))
+    } else {
+        // Retail 0x72f14d formats and reports the index, then returns
+        // a null object (distinct from using an expired context).
+        e.warn(format!("Index {index} is out of bounds"));
+        Ok(Some(Value::Null))
+    }
+}
 /// 2019 manager pulls the host camera snapshot through its context
 /// object. Exact retail KKS wrappers 0x96a380/0x96a3b0 dereference m_Ptr,
 /// then index/count its active render-loop camera array.
 pub(super) fn install_2019_frontend(vm: &mut Runtime, e: &Shared) {
     const CTX_2019: &str = "UnityEngine.Rendering.ScriptableRenderContext";
-    on(vm, e, CTX_2019, &["GetNumberOfCameras_Internal_Injected"], 1, true, |e, vm, a| {
-        validate(e, member(vm, &a[0], "m_Ptr")?.as_native_int()?)?;
-        Ok(Some(Value::I32(e.gfx()?.srp.cameras_2019.len() as i32)))
-    });
-    on(vm, e, CTX_2019, &["GetCamera_Internal_Injected"], 2, true, |e, vm, a| {
-        validate(e, member(vm, &a[0], "m_Ptr")?.as_native_int()?)?;
-        let index = a[1].as_i32()?;
-        let id = e.gfx()?.srp.cameras_2019.get(index as usize).copied();
-        if let Some(id) = id {
-            Ok(Some(e.world()?.wrapper(id)?))
-        } else {
-            // Retail 0x72f14d formats and reports the index, then returns
-            // a null object (distinct from using an expired context).
-            e.warn(format!("Index {index} is out of bounds"));
-            Ok(Some(Value::Null))
-        }
-    });
+    on(vm, e, CTX_2019, &["GetNumberOfCameras_Internal_Injected"], 1, true, camera_count);
+    on(vm, e, CTX_2019, &["GetCamera_Internal_Injected"], 2, true, camera_at);
     // Retail RVA 0x96a150 validates the camera object and its cached
     // native pointer, then calls a bare return at 0x0868e0. Editor
     // gizmos are not drawn by this installed player. Neither the
@@ -632,7 +707,8 @@ pub(super) fn install_2019_frontend(vm: &mut Runtime, e: &Shared) {
         |e, vm, a| buffer_2019(e, vm, a, false));
     on(vm, e, CTX_2019, &["ExecuteCommandBufferAsync_Internal_Injected"], 3, true,
         |e, vm, a| buffer_2019(e, vm, a, true));
-    on(vm, e, CTX_2019, &["SetupCameraProperties_Internal_Injected"], 4, true,
+    let setup_args = if e.unity_version.starts_with("2019.1.") { 3 } else { 4 };
+    on(vm, e, CTX_2019, &["SetupCameraProperties_Internal_Injected"], setup_args, true,
         |e, vm, a| {
             valid_2019(e, vm, &a[0])?;
             let cam = camera_id(e, &a[1])?;
@@ -657,7 +733,10 @@ pub(super) enum Queued2019 {
     Buffer(Vec<commandbuffer::Command>),
     Camera(i32),
     Skybox(i32),
+    UiOverlay(crate::native::render::OverlaySnapshot),
     Draw(DrawRequest),
+    ListDraw(DrawRequest, prepare::Preparation),
+    ListShadows(isize, usize, prepare::Preparation),
     Shadows(isize, usize),
     BeginPass([i32; 3], Vec<Attachment>, Option<usize>),
     SubPass(Vec<i32>, Vec<i32>, bool),
@@ -700,43 +779,64 @@ fn submit_2019(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
         std::mem::take(&mut g.srp.pending_2019)
     };
     for command in commands {
-        match command {
-            Queued2019::Buffer(snapshot) => commandbuffer::execute_snapshot(e, vm, snapshot)?,
-            Queued2019::Camera(cam) => {
-                let v = camera::view(e, cam)?;
-                let mut g = e.gfx()?;
-                g.gl.model_view = v.world_to_camera;
-                g.gl.projection = v.projection;
-                g.gl.viewport = v.pixel;
-                g.srp.camera = Some(cam);
+        replay(e, vm, command)?;
+    }
+    let result = call(e, vm, a, "Submit_Internal");
+    rendertexture::finish_submission(e, vm)?;
+    result
+}
+
+pub(super) fn replay(e: &Engine, vm: &mut Runtime, command: Queued2019) -> R<()> {
+    match command {
+        Queued2019::Buffer(snapshot) => commandbuffer::execute_snapshot(e, vm, snapshot)?,
+        Queued2019::Camera(cam) => {
+            let v = camera::view(e, cam)?;
+            let mut g = e.gfx()?;
+            g.gl.model_view = v.world_to_camera;
+            g.gl.projection = v.projection;
+            g.gl.viewport = v.pixel;
+            g.srp.camera = Some(cam);
+            if g.srp.output != targets::Output::Unset {
+                g.srp.output = targets::Output::Scene;
             }
-            Queued2019::Skybox(cam) => {
-                if e.world()?.objects.contains_key(&cam) {
-                    e.gfx()?.srp.draws.sky.insert(cam);
-                }
+        }
+        Queued2019::Skybox(cam) => {
+            if e.world()?.objects.contains_key(&cam) {
+                e.gfx()?.srp.draws.sky.insert(cam);
             }
-            Queued2019::Draw(request) => execute_draw(e, vm, request)?,
-            Queued2019::Shadows(key, light) => draw_shadows(e, vm, key, light)?,
-            Queued2019::BeginPass(size, attachments, depth) => begin_indexed(e, size, attachments, depth)?,
-            Queued2019::SubPass(colors, inputs, read_only) => subpass_indexed(e, &colors, &inputs, read_only)?,
-            // 72BC70: closing a subpass keeps the pass and its targets.
-            Queued2019::EndSubPass => {
-                if e.gfx()?.srp.pass.is_none() {
-                    return Err(host("EndSubPass without render pass"));
-                }
+        }
+        Queued2019::UiOverlay(groups) => {
+            let mut g = e.gfx()?;
+            if matches!(g.srp.output, targets::Output::Texture(_) | targets::Output::Internal)
+                || (g.srp.output == targets::Output::Unset && g.active_render_texture.is_some())
+            {
+                return Err(host("SRP UI overlay requires a screen output"));
             }
-            Queued2019::EndPass => end_pass(e)?,
-            Queued2019::Stereo(name, cam) => camera_operation(e, vm, name, cam, false)?,
-            Queued2019::RenderObject => {
-                for id in crate::native::lifecycle::receivers(e, vm, "OnRenderObject")? {
-                    if crate::native::lifecycle::receives(e, id)? {
-                        crate::native::lifecycle::send(e, vm, id, "OnRenderObject")?;
-                    }
+            g.srp.draws.overlays.push(groups);
+        }
+        Queued2019::Draw(request) => execute_draw(e, vm, request)?,
+        Queued2019::ListDraw(request, job) => draw_prepared(e,vm, request, Some(job))?,
+        Queued2019::ListShadows(key, light, job) => shadow_list(e, vm, key, light, Some(job))?,
+        Queued2019::Shadows(key, light) => draw_shadows(e, vm, key, light)?,
+        Queued2019::BeginPass(size, attachments, depth) => begin_indexed(e, size, attachments, depth)?,
+        Queued2019::SubPass(colors, inputs, read_only) => subpass_indexed(e, &colors, &inputs, read_only)?,
+        // 72BC70: closing a subpass keeps the pass and its targets.
+        Queued2019::EndSubPass => {
+            if e.gfx()?.srp.pass.is_none() {
+                return Err(host("EndSubPass without render pass"));
+            }
+        }
+        Queued2019::EndPass => end_pass(e)?,
+        Queued2019::Stereo(name, cam) => camera_operation(e, vm, name, cam, false)?,
+        Queued2019::RenderObject => {
+            for id in crate::native::lifecycle::receivers(e, vm, "OnRenderObject")? {
+                if crate::native::lifecycle::receives(e, id)? {
+                    crate::native::lifecycle::send(e, vm, id, "OnRenderObject")?;
                 }
             }
         }
     }
-    call(e, vm, a, "Submit_Internal")
+    Ok(())
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
@@ -754,18 +854,90 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, CTX, &[name], n, false, move |e, vm, a| {
             call(e, vm, a, name)
         });
+        // 2018.3 passes the context struct as an explicit first argument.
+        on(vm, e, CTX, &[&format!("{name}_Injected")], n + 1, true, move |e, vm, a| {
+            let mut a = a.to_vec();
+            if name == "DrawShadows_Internal" {
+                a[1] = crate::native::math::deref(vm, &a[1])?;
+            }
+            call(e, vm, &a, name)
+        });
     }
     for (name, n) in [
         ("INTERNAL_CALL_DrawRenderers_Internal", 4),
         ("INTERNAL_CALL_DrawRenderers_StateBlock_Internal", 5),
         ("INTERNAL_CALL_DrawRenderers_StateMap_Internal", 6),
+        ("DrawRenderers_Internal_Injected", 4),
+        ("DrawRenderers_StateBlock_Internal_Injected", 5),
+        ("DrawRenderers_StateMap_Internal_Injected", 6),
     ] {
         on(vm, e, CTX, &[name], n, true, draws)
     }
+    on(vm, e, CTX, &["GetNumberOfCameras_Internal_Injected"], 1, true, camera_count);
+    on(vm, e, CTX, &["GetCamera_Internal_Injected"], 2, true, camera_at);
     on(vm, e, CTX, &["BeginRenderPassInternal"], 6, true, begin);
     on(vm, e, CTX, &["BeginSubPassInternal"], 4, true, subpass);
     on(vm, e, CTX, &["EndRenderPassInternal"], 1, true, end);
 }
+#[test]
+#[ignore = "requires an installed Unity CoreModule"]
+fn installed_srp_quad_topology_color_shadow_and_invalid_group() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    let path = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    let core = vm.load_assembly(&std::fs::read(path.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine(&std::env::var("UNITY_FRAMEWORK_VERSION")?, [8, 8]);
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Mixed", "Mixed.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "Faces", false)?;
+    let filter_ty = vm.find_type(core, "UnityEngine.MeshFilter")?;
+    let renderer_ty = vm.find_type(core, "UnityEngine.MeshRenderer")?;
+    let filter = bind::core::add_component(&e, &mut vm, go, &filter_ty)?;
+    let renderer = bind::core::add_component(&e, &mut vm, go, &renderer_ty)?;
+    let mo = vm.new_object(&vm.find_type(core, "UnityEngine.Mesh")?)?;
+    let mid = material::new_asset(&e, &mut vm, mo, 43, "faces", Default::default())?;
+    props::set_object(&e, filter, "m_Mesh", &Value::Object(mo))?;
+    let t = Value::Object(vm.new_object(&vm.find_type(core, "UnityEngine.Texture2D")?)?);
+    let dst = material::create_texture(&e, &mut vm, &t, 8, 8, 4)?;
+    let faces = graphics::offscreen::mixed_face_mesh();
+    // The current device image contains the quad. The CPU image still
+    // points to a degenerate face, as after a native index buffer write.
+    let mut cpu = faces.clone();
+    cpu.submeshes[1].indices.fill(0);
+    {
+        let mut g = e.gfx()?;
+        g.store_mesh(mid, cpu);
+        let revision = g.meshes[&mid].revision;
+        g.device_meshes.insert(mid, (revision, faces.clone().into()));
+    }
+    let draw = |vm: &mut Runtime, shadow| {
+        draw_mesh(&e, vm, dst, Mat4::IDENTITY, &[(renderer, State::default())], 0, shadow)
+    };
+    for shadow in [false, true] {
+        draw(&mut vm, shadow)?;
+        let image = material::cpu_pixels(&e, dst)?;
+        let left = if shadow { [64, 64, 64, 255] } else { [0, 255, 0, 255] };
+        let right = if shadow { [128, 128, 128, 255] } else { [255, 0, 0, 255] };
+        assert_eq!(&image.rgba[4 * 48..4 * 49], left);
+        for i in [12, 55] {
+            assert_eq!(&image.rgba[4 * i..4 * i + 4], right);
+        }
+    }
+    let before = material::cpu_pixels(&e, dst)?;
+    for (topology, indices) in [(0, vec![0, 1, 2, 3]), (2, vec![0, 1, 2]), (3, vec![0, 1, 2, 2, 3, 0])] {
+        let mut invalid = faces.clone();
+        invalid.submeshes[1].topology = topology;
+        invalid.submeshes[1].indices = indices;
+        e.gfx()?.store_mesh(mid, invalid);
+        assert!(draw(&mut vm, false).is_err());
+        let after = material::cpu_pixels(&e, dst)?;
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.rgba, before.rgba);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "UnityEngine.CoreModule 2018.2"]
 fn render_target_pixels_and_depth_rejection() -> anyhow::Result<()> {
@@ -855,7 +1027,8 @@ fn installed_kks_2019_srp_submits_camera_sky_and_command_snapshots() -> anyhow::
     let mut vm = Runtime::with_game_config(Default::default());
     vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
     let core = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine("2019.4.9f1", [640, 480]);
+    let version = std::env::var("SRP_TEST_VERSION").unwrap_or_else(|_| "2019.4.9f1".into());
+    let e = session::empty_engine(&version, [640, 480]);
     bind::install(&mut vm, &e);
     let scene = e.world()?.new_scene("SRPCameraProbe", "SRPCameraProbe.unity", 0);
     e.world()?.active_scene = scene;
@@ -907,8 +1080,10 @@ fn installed_kks_2019_srp_submits_camera_sky_and_command_snapshots() -> anyhow::
     ctx(&mut vm, "ExecuteCommandBuffer", std::slice::from_ref(&buf))?;
     cb(&mut vm, "Clear", &[])?;
     cb(&mut vm, "SetGlobalFloat", &[Value::I32(property), Value::F32(5.25)])?;
-    let setup = vm.find_method(core, ctx_name, "SetupCameraProperties", 3)?;
-    vm.invoke(setup, &[byref.clone(), camera_object.clone(), Value::I32(0), Value::I32(2)])?;
+    let argc = if version.starts_with("2019.1.") { 2 } else { 3 };
+    let setup = vm.find_method(core, ctx_name, "SetupCameraProperties", argc)?;
+    let args = [byref.clone(), camera_object.clone(), Value::I32(0), Value::I32(2)];
+    vm.invoke(setup, &args[..=argc])?;
     ctx(&mut vm, "DrawSkybox", std::slice::from_ref(&camera_object))?;
     {
         let g = e.gfx()?;

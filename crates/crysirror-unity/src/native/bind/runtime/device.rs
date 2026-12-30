@@ -54,7 +54,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         "GetGraphicsUVStartsAtTop", "get_graphicsUVStartsAtTop", "HasDynamicUniformArrayIndexingInFragmentShaders", "HasMipMaxLevel",
         "SupportsSparseTextures", "get_supportsSparseTextures", "Supports32bitsIndexBuffer", "Supports3DRenderTextures", "get_supports3DRenderTextures", "SupportsAudio", "get_supportsAudio",
         "SupportsMultisampleAutoResolve", "SupportsRawShadowDepthSampling", "get_supportsRawShadowDepthSampling", "SupportsRenderToCubemap",
-        "get_supportsRenderToCubemap", "SupportsSeparatedRenderTargetsBlend", "SupportsSetConstantBuffer", "get_supportsCubemapArrayTextures",
+        "get_supportsRenderToCubemap", "SupportsSeparatedRenderTargetsBlend", "get_supportsCubemapArrayTextures",
         "get_supportsAsyncCompute", "get_supportsGPUFence",
     ] {
         on(vm, e, SI, &[name], 0, true, |_, _, _| Ok(boolean(true)));
@@ -67,6 +67,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     ] {
         on(vm, e, SI, &[name], 0, true, |_, _, _| Ok(boolean(false)));
     }
+    // Unity 6 panels then pass their page tables as arrays, which property
+    // blocks keep; a constant buffer bound to a block is not read.
+    on(vm, e, SI, &["SupportsSetConstantBuffer"], 0, true, |e, _, _| Ok(boolean(!e.since(6000, 0))));
     on(vm, e, SI, &["SupportsBlendingOnRenderTextureFormat", "SupportsBlendingOnRenderTextureFormatNative"], 1, true, |_, _, a| {
         // Depth, shadow-map and integer formats do not blend.
         Ok(boolean(!matches!(a[0].as_i32()?, 1 | 3 | 7 | 18 | 19 | 21 | 22 | 23 | 26 | 27 | 28 | 29)))
@@ -110,21 +113,25 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     const L: &str = "UnityEngine.Light";
     // Lights of `type` whose culling mask includes `layer`, in load order.
     on(vm, e, L, &["GetLights"], 2, true, |e, vm, a| {
-        let (ty, layer) = (a[0].as_i64()?, a[1].as_i32()?);
-        let candidates: Vec<i32> = {
-            let w = e.world()?;
-            w.order.iter().copied().filter(|i| w.objects.get(i).is_some_and(|o| o.class == LIGHT_CLASS)).collect()
-        };
-        let mut found = Vec::new();
-        for id in candidates {
-            let (light_type, mask) = crate::native::bind::props::with_fields(e, id, |f, _| (f.int("m_Type").unwrap_or(1), f.int("m_CullingMask.m_Bits").unwrap_or(-1)))?;
-            let active = { let w = e.world()?; w.owner(id).is_ok_and(|g| w.active_in_hierarchy(g)) };
-            if active && light_type == ty && (0..32).contains(&layer) && (mask >> layer) & 1 == 1 {
-                found.push(id);
-            }
-        }
+        let (ty, layer) = (i64::from(a[0].as_i32()?), a[1].as_i32()?);
+        // Unity 2019.4 Win64 93FDEA: filter the live light list by
+        // LightType and (cullingMask & layerBit), not the light object's layer.
         let element = e.managed_type(vm, "UnityEngine.Light")?;
-        let values: Vec<Value> = { let w = e.world()?; found.iter().filter_map(|&i| w.wrapper(i).ok()).collect() };
+        let values = {
+            let w = e.world()?;
+            let mut list = vec![];
+            for &id in w.component_ids(LIGHT_CLASS) {
+                let crate::native::world::Kind::Component(c) = &w.obj(id)?.kind else { continue };
+                if !c.enabled || !w.active_in_hierarchy(c.go)
+                    || w.go(c.go)?.scene == crate::native::loader::ASSET_SCENE
+                    || c.fields.int("m_Type").unwrap_or(2) != ty { continue; }
+                let mask = crate::native::bind::srp::mask(&c.fields, "m_CullingMask");
+                if mask & 1u32.wrapping_shl(layer as u32) != 0 {
+                    list.push(w.wrapper(id)?);
+                }
+            }
+            list
+        };
         Ok(Some(Value::Object(vm.new_array(element, values)?)))
     });
     for name in ["SetAllLightsFalloffToInverseSquared", "SetAllLightsFalloffToUnityLegacy"] {

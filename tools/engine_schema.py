@@ -331,10 +331,22 @@ def irradiance_volume(v):
 
 def reflection_probe(p):
     """Mirror of crysirror_scene::components::ReflectionProbeSpec::validate (ADR 0024)."""
-    obj(p,{'extent'},{'intensity','blend_distance','revision','source','parallax'});flags(p,['parallax'])
+    obj(p,{'extent'},{'intensity','blend_distance','revision','source','parallax','influence'});flags(p,['parallax'])
     if p.get('source')is not None:require(isinstance(p['source'],str)and p['source'].endswith('.hdr')and logical_path(p['source'])==p['source']and'..'not in p['source'],'reflection probe source')
     require(vector(p['extent'],3,lambda v:finite(v)and .01<=v<=100000)and finite(p.get('intensity',1))and 0<=p.get('intensity',1)<=16
             and finite(p.get('blend_distance',.5))and 0<=p.get('blend_distance',.5)<=100000 and integer(p.get('revision',0),0,2**32-1),'invalid reflection probe')
+
+    v = p.get('influence')
+    if v is not None:
+        obj(v, {'rotation', 'capture_offset', 'blend_positive', 'blend_negative',
+                'rendering_mask', 'weight', 'sphere'}, set())
+        flags(v, ['sphere'])
+        require(vector(v['rotation'], 4) and abs(sum(x*x for x in v['rotation']) - 1) <= 1e-4
+                and vector(v['capture_offset'], 3)
+                and all(vector(v[k], 3, lambda x: finite(x) and 0 <= x <= 100000)
+                        for k in ('blend_positive', 'blend_negative'))
+                and U32(v['rendering_mask']) and finite(v['weight']) and 0 <= v['weight'] <= 1
+                and (not v['sphere'] or len(set(p['extent'])) == 1), 'invalid reflection influence')
 
 def layer_filter(f):
     """Mirror of crysirror_scene::layer::LayerFilter::validate (ADR 0021)."""

@@ -372,7 +372,7 @@ fn webp_standard_lossless_alpha() {
 // Run with ARC_UNPACKER_ROOT=/absolute/clean/checkout cargo test -p
 // crysirror-formats-arc --test images_b external_upstream_corpus -- --ignored --nocapture.
 #[test]
-#[ignore = "requires external pinned arc_unpacker image fixtures"]
+#[ignore = "requires external pinned image fixtures"]
 fn external_upstream_corpus() {
     let root =
         std::path::PathBuf::from(std::env::var_os("ARC_UNPACKER_ROOT").expect("ARC_UNPACKER_ROOT"));

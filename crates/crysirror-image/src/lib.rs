@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 //! CPU-only image surfaces and decoder dispatch. No GPU, window or VM policy.
 #![forbid(unsafe_code)]
+#[cfg(feature = "svrac")]
+pub mod svrac;
 pub mod block_compressed;
 pub mod canvas2d;
 pub mod css_color;
+pub mod luca_cz;
 pub mod gradient_noise;
 pub mod clip_triangle;
+pub mod density;
+pub mod gpu_raster;
+pub mod mesh2d;
 pub mod mip_sampler;
+pub mod pixel_edit;
+pub mod qrcode;
+pub mod texture_batch;
+pub mod jpeg_alpha;
 pub mod label_image;
 pub mod matte_span;
 pub mod lens;
@@ -20,7 +30,10 @@ pub mod tile_compose;
 pub mod png_rows;
 pub mod palette_decode;
 pub mod pna;
+#[cfg(all(feature="clip",not(target_arch="wasm32")))]
+pub mod clip;
 pub mod psd;
+mod layer_blend;
 pub mod pvr;
 pub mod nine_slice;
 pub mod ymv;
@@ -43,6 +56,7 @@ pub use png::{encode_png_uncompressed, png_uncompressed_len};
 pub mod alpha_clip;
 pub mod layer_ex;
 pub mod area_average;
+pub mod area_resample;
 pub mod exposure;
 pub mod layer_save;
 pub mod resample_byte256;
@@ -179,6 +193,7 @@ pub mod pyramid;
 pub mod resize_byte;
 pub mod rgb_lut;
 pub mod row_copy;
+pub mod photo_adjust;
 pub mod sprite_alpha;
 pub mod coverage_key;
 pub mod cyclic_cell_sample;
@@ -186,6 +201,7 @@ pub mod stored_mask;
 pub mod temporal_pattern;
 pub mod transition;
 pub mod vector;
+pub mod vector_record;
 pub mod integer_lines;
 pub mod vector_field;
 pub mod vector_scene;
@@ -238,13 +254,25 @@ pub fn decode_standard(bytes: &[u8]) -> Result<ImageSurface> {
             return Ok(surface);
         }
     }
-    let mut reader = image::io::Reader::new(Cursor::new(bytes)).with_guessed_format()?;
+    if let Some(surface) = webp_decode::simple_lossless(bytes) {
+        return Ok(surface);
+    }
+    decode_reader(image::io::Reader::new(Cursor::new(bytes)).with_guessed_format()?)
+}
+
+/// TGA has no reliable magic. Use only when the container identifies it.
+pub fn decode_tga(bytes: &[u8]) -> Result<ImageSurface> {
+    ensure!(bytes.len() <= MAX_DECODED_BYTES, "encoded TGA exceeds 64 MiB");
+    decode_reader(image::io::Reader::with_format(Cursor::new(bytes), image::ImageFormat::Tga))
+}
+
+fn decode_reader(mut reader: image::io::Reader<Cursor<&[u8]>>) -> Result<ImageSurface> {
     let mut limits = image::io::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
     reader.limits(limits);
-    let image = reader.decode()?.to_rgba8();
+    let image = reader.decode()?.into_rgba8();
     let surface = ImageSurface {
         width: image.width(),
         height: image.height(),
@@ -333,6 +361,36 @@ impl DecoderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_png_borrows_checked_rgba_without_changing_pixels() -> Result<()> {
+        let rgba = [0, 3, 7, 0, 9, 13, 23, 255, 32, 17, 26, 42, 86, 82, 11, 128];
+        let encoded = encode_png_quick_pixels(2, 2, &rgba)?;
+        assert_eq!(decode_standard(&encoded)?.rgba, rgba);
+        assert!(encode_png_quick_pixels(2, 2, &rgba[..15]).is_err());
+        assert!(encode_png_quick_pixels(2, 1, &rgba).is_err());
+        assert!(encode_png_quick_pixels(0, 0, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn standard_png_preserves_rgba_and_expands_rgb() -> Result<()> {
+        let source = ImageSurface {
+            width: 2,
+            height: 1,
+            rgba: vec![13, 42, 163, 0, 99, 73, 5, 179],
+        };
+        let png = encode_png_quick(&source)?;
+        let decoded = decode_standard(&png)?;
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgba, source.rgba);
+        assert!(decode_standard(&png[..png.len() / 2]).is_err());
+
+        let rgb = encode_png_channels(&source, PngChannels::Rgb)?;
+        assert_eq!(decode_standard(&rgb)?.rgba, [13, 42, 163, 255, 99, 73, 5, 255]);
+        Ok(())
+    }
+
     #[test]
     fn invalid_surfaces_and_unknown_formats_fail() {
         assert!(rgba_len(u32::MAX, 2).is_err());
@@ -430,6 +488,27 @@ pub fn encode_png_channels(surface: &ImageSurface, channels: PngChannels) -> Res
 mod exr;
 pub use exr::encode_exr;
 
+/// Encode a single GIF frame, quantizing RGBA to a GIF palette.
+pub fn encode_gif(surface: &ImageSurface) -> Result<Vec<u8>> {
+    surface.validate()?;
+    let mut out = Vec::new();
+    image::codecs::gif::GifEncoder::new(&mut out).encode(
+        &surface.rgba, surface.width, surface.height, image::ColorType::Rgba8,
+    )?;
+    Ok(out)
+}
+
+/// Single-page RGBA TIFF.
+pub fn encode_tiff(surface: &ImageSurface) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    surface.validate()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::codecs::tiff::TiffEncoder::new(&mut out).write_image(
+        &surface.rgba, surface.width, surface.height, image::ColorType::Rgba8,
+    )?;
+    Ok(out.into_inner())
+}
+
 /// Uncompressed 32-bit TGA of an RGBA surface.
 pub fn encode_tga(surface: &ImageSurface) -> Result<Vec<u8>> {
     use image::ImageEncoder;
@@ -444,15 +523,17 @@ pub fn encode_tga(surface: &ImageSurface) -> Result<Vec<u8>> {
 /// `Up` row filter instead of per-row adaptive filter selection, trading a
 /// slightly larger file for several times less encoding work.
 pub fn encode_png_quick(surface: &ImageSurface) -> Result<Vec<u8>> {
+    encode_png_quick_pixels(surface.width, surface.height, &surface.rgba)
+}
+
+/// As `encode_png_quick`, borrowing the original immutable RGBA8 backing.
+pub fn encode_png_quick_pixels(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    surface.validate()?;
+    ensure!(rgba_len(width, height)? == rgba.len(), "RGBA length mismatch");
     let mut out = Vec::new();
     PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Up).write_image(
-        &surface.rgba,
-        surface.width,
-        surface.height,
-        image::ColorType::Rgba8.into(),
+        rgba, width, height, image::ColorType::Rgba8.into(),
     )?;
     Ok(out)
 }
@@ -474,6 +555,7 @@ pub mod reallive_wipe;
 pub mod cbg;
 
 pub mod vector_geometry;
+pub mod hatch;
 pub mod agg_svg;
 
 /// Engine image backing types. Native adapters share the established image
@@ -505,9 +587,12 @@ pub mod piecewise_resample;
 
 pub mod progress_curve;
 
+pub mod mag;
+pub mod rip;
 pub mod masked_pair;
 
 pub mod bmp_encode;
+pub mod raster_save;
 pub mod wcg_encode;
 pub mod cel_convert;
 pub mod paged;
@@ -519,6 +604,9 @@ pub mod packed_yuv;
 /// formats return None so the caller retains its conservative byte cap.
 /// Call on an I/O/CPU worker: parsing a container header can seek internally.
 pub fn encoded_dimensions_hint(bytes: &[u8]) -> Option<[u32; 2]> {
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return webp_decode::dimensions(bytes);
+    }
     if let Some([w, h]) = tlg_size(bytes) {
         return (w > 0 && h > 0).then_some([w, h]);
     }
@@ -558,12 +646,14 @@ pub mod particle;
 
 pub mod alpha_stamps;
 pub mod packed_stamps;
+pub mod path_mesh;
 pub mod row_strip;
 
 pub mod alpha_mask;
 pub mod block_average;
 pub mod box_reduce;
 pub mod random_runs;
+pub mod dib_ellipse;
 pub mod disc_copy;
 pub mod truncated_row_blur;
 pub mod canvas_margins;
@@ -597,7 +687,30 @@ pub mod keyed_over;
 pub mod packed_lanes;
 pub mod byte_mask_patterns;
 
-/// Lossless WebP of an RGBA surface (the bundled encoder has no lossy mode).
+pub use webp_lossy::Config as WebpLossyOptions;
+
+/// Encode a VP8 keyframe and optional alpha plane from straight RGBA8.
+/// The caller owns the encoding task and its source generation.
+pub fn encode_webp_lossy(width: u32, height: u32, rgba: &[u8], options: WebpLossyOptions) -> Result<Vec<u8>> {
+    ensure!(rgba_len(width, height)? == rgba.len(), "WebP RGBA length mismatch");
+    ensure!(rgba.len() <= 64 << 20, "WebP encoding surface limit");
+    Ok(webp_lossy::Encoder::new(options).encode_rgba(width, height, rgba)?)
+}
+
+#[cfg(test)]
+#[test]
+fn lossy_webp_retains_alpha_on_odd_edges() -> Result<()> {
+    let rgba: Vec<u8> = (0..15u8).flat_map(|i| [44, 77, 99, i * 18]).collect();
+    let config = WebpLossyOptions::new(81.);
+    let data = encode_webp_lossy(3, 5, &rgba, config)?;
+    let decoded = image::load_from_memory_with_format(&data, image::ImageFormat::WebP)?.to_rgba8();
+    assert_eq!(decoded.dimensions(), (3, 5));
+    assert!(decoded.pixels().map(|p| p[3]).eq(rgba.iter().skip(3).step_by(4).copied()));
+    assert!(encode_webp_lossy(3, 6, &rgba, config).is_err());
+    Ok(())
+}
+
+/// Lossless WebP of an RGBA surface.
 pub fn encode_webp_lossless(surface: &ImageSurface) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     surface.validate()?;
@@ -620,3 +733,6 @@ pub fn encode_png_level(surface: &ImageSurface, level: u8) -> Result<Vec<u8>> {
     PngEncoder::new_with_quality(&mut out, compression, FilterType::Adaptive).write_image(&surface.rgba, surface.width, surface.height, image::ColorType::Rgba8)?;
     Ok(out)
 }
+
+mod webp_decode;
+pub mod webp_encode;

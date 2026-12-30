@@ -14,22 +14,48 @@ fn unity_555_particle_playback_legacy_matches_stock() -> anyhow::Result<()> {
     let mut expected = stock.lines();
     let mut vm = Runtime::with_game_config(Default::default());
     let e = crate::native::session::empty_engine_for_target("5.5.6f1", [80, 45], Some(19));
-    assert!(!verified(&vm, &e));
+    assert!(e.managed_type_if_loaded(&vm, PS)?.is_none());
     vm.load_assembly(&fs::read(managed.join("mscorlib.dll"))?)?;
     vm.load_assembly(&fs::read(managed.join("UnityEngine.dll"))?)?;
     let probe = vm.load_assembly(&fs::read(managed.join("Assembly-CSharp.dll"))?)?;
-    for (version, target) in [("5.5.6f1", Some(5)), ("5.5.7f1", Some(19))] {
-        let wrong = crate::native::session::empty_engine_for_target(version, [80, 45], target);
-        assert!(!verified(&vm, &wrong));
-    }
-    assert!(verified(&vm, &e));
+    let owner = e.managed_type(&vm, PS)?;
+    let signature = [
+        TypeSig::Class(owner.token),
+        TypeSig::R4,
+        TypeSig::Bool,
+        TypeSig::Bool,
+    ];
+    assert!(declared(
+        &vm,
+        &owner,
+        "Internal_Simulate",
+        false,
+        &signature,
+        TypeSig::Bool
+    ));
+    assert!(!declared(
+        &vm,
+        &owner,
+        "Internal_Simulate",
+        false,
+        &signature,
+        TypeSig::Void
+    ));
+    assert!(!declared(
+        &vm,
+        &owner,
+        "Internal_Simulate",
+        false,
+        &signature[..3],
+        TypeSig::Bool
+    ));
     let scene = e
         .world()?
         .new_scene("Particle playback", "ParticlePlayback.unity", 0);
     e.world()?.active_scene = scene;
     crate::native::bind::install(&mut vm, &e);
-    assert!(!vm.has_any_binding(PS, "Internal_Simulate", 4, true));
-    for &(_, name, action) in CALLS {
+    assert!(vm.has_any_binding(PS, "Internal_Simulate", 4, true));
+    for &(name, action) in CALLS {
         let arity = if matches!(action, Operation::Stop) {
             2
         } else {

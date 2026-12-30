@@ -34,120 +34,273 @@ impl Core {
 pub fn adapter_registry() -> Result<AdapterRegistry> {
     #[allow(unused_mut)]
     let mut registry = AdapterRegistry::default();
+    #[cfg(any(console_engine = "all", console_engine = "siglus"))]
     crysirror_siglus_integrated::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "reallive"))]
     crysirror_reallive::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "krkr"))]
     crysirror_krkr::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "rfvp"))]
     crysirror_rfvp_integrated::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "nscripter"))]
     crysirror_nscripter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "director"))]
+    crysirror_director::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "yuuki"))]
+    crysirror_yuuki::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "yuris"))]
     crysirror_yuris::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "bgi"))]
     crysirror_bgi_integrated::register(&mut registry)?;
     #[cfg(not(any(target_os = "vita", target_os = "horizon")))]
-    crysirror_bgi_integrated::flash::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "flash"))]
+    crysirror_flash::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "softpal"))]
     crysirror_softpal::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "circus"))]
     crysirror_circus::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "cmvs"))]
     crysirror_cmvs_integrated::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "catsystem2"))]
     crysirror_catsystem2::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "majiro"))]
     crysirror_majiro::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "silky"))]
     crysirror_silky::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "qlie"))]
     crysirror_qlie::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "minori"))]
     crysirror_minori::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "entisgls"))]
+    crysirror_entisgls::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "nexas"))]
+    crysirror_nexas::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "kaguya"))]
+    crysirror_kaguya::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "propeller"))]
+    crysirror_propeller::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "shiinario"))]
+    crysirror_shiinario::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "whale"))]
+    crysirror_whale::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "tmrhiro"))]
+    crysirror_tmrhiro::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "cyberworks"))]
+    crysirror_cyberworks::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "yuka"))]
+    crysirror_yuka::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "azsystem"))]
+    crysirror_azsystem::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "rugp"))]
+    crysirror_rugp::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "comicmaker"))]
+    crysirror_comicmaker::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "lucifen"))]
+    crysirror_lucifen::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "sugarpot"))]
     crysirror_sugarpot::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "nsystem"))]
     crysirror_nsystem::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "rscript"))]
     crysirror_rscript::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "n2system"))]
     crysirror_n2system::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "malie"))]
     crysirror_malie::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "mages"))]
+    crysirror_mages::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "kid"))]
     crysirror_kid::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "leaf"))]
+    crysirror_leaf::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "luca"))]
+    crysirror_luca::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "system-nnn"))]
     crysirror_system_nnn::installed::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "system4"))]
     crysirror_system4::factory::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "avg32"))]
     crysirror_avg32::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "system35"))]
+    crysirror_system35::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "system3"))]
+    crysirror_system3::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "ai5win"))]
+    crysirror_ai5win::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "aoi"))]
     crysirror_aoi::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "livemaker"))]
     crysirror_livemaker::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "willplus"))]
     crysirror_willplus::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "cm3d2"))]
     crysirror_cm3d2::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "exhibit"))]
     crysirror_exhibit::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(console_engine = "all", console_engine = "rgss"))]
     crysirror_rgss::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "rpg2k"))]
     crysirror_rpg2k::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "wolf"))]
     crysirror_wolf::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(console_engine = "all", console_engine = "rmmv"))]
     crysirror_rmmv::register(&mut registry)?;
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(console_engine = "all", console_engine = "vnm"))]
     crysirror_vnm::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "renpy"))]
     crysirror_renpy::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "cocos2d"))]
     crysirror_cocos2d::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "tyrano"))]
     crysirror_tyrano::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "amanatsu"))]
     crysirror_amanatsu::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "pasture"))]
     crysirror_pasture::adapter::register(&mut registry)?;
     #[cfg(feature = "unity-player")]
+    #[cfg(any(console_engine = "all", console_engine = "unity"))]
     crysirror_unity::player::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "illusion"))]
+    crate::illusion::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "naughty-dog"))]
     crysirror_naughty_dog::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "srpgstudio"))]
     crysirror_srpgstudio::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "artemis"))]
     crysirror_artemis::adapter::register(&mut registry)?;
+    #[cfg(any(console_engine = "all", console_engine = "bishop"))]
     crysirror_bishop::adapter::register(&mut registry)?;
     Ok(registry)
 }
 pub fn load_project(path: &Path) -> Result<Project> {
     let project = Project::load(path)?;
+    #[cfg(any(console_engine = "all", console_engine = "system4"))]
     for client in project.clients.iter().filter(|client|client.adapter=="system4") {
         serde_json::from_value::<crysirror_system4::worker_adapter::Config>(client.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "system35"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_system35::ENGINE_ID) {
+        serde_json::from_value::<crysirror_system35::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "system3"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_system3::ENGINE_ID) {
+        serde_json::from_value::<crysirror_system3::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "ai5win"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_ai5win::ENGINE_ID) {
+        serde_json::from_value::<crysirror_ai5win::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "shiinario"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_shiinario::ENGINE_ID) {
+        serde_json::from_value::<crysirror_shiinario::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "system-nnn"))]
     for client in project.clients.iter().filter(|client|client.adapter=="system-nnn") {
         serde_json::from_value::<crysirror_system_nnn::installed::Config>(client.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "willplus"))]
     for c in project.clients.iter().filter(|c| c.adapter == "willplus") {
         serde_json::from_value::<crysirror_willplus::adapter::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "krkr"))]
     for c in project.clients.iter().filter(|c| c.adapter == "krkr") {
         serde_json::from_value::<crysirror_krkr::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "rfvp"))]
     for c in project.clients.iter().filter(|c| c.adapter == "rfvp") {
         serde_json::from_value::<crysirror_rfvp_integrated::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "cmvs"))]
     for c in project.clients.iter().filter(|c| c.adapter == "cmvs") {
         serde_json::from_value::<crysirror_cmvs_integrated::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "reallive"))]
     for c in project.clients.iter().filter(|c| c.adapter == "reallive") {
         serde_json::from_value::<crysirror_reallive::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "director"))]
+    for c in project.clients.iter().filter(|c| c.adapter == "director") {
+        crysirror_director::validate(c)?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "yuuki"))]
+    for c in project.clients.iter().filter(|c| c.adapter == "yuuki") {
+        use crysirror_core::path::{Mount, VfsPath};
+        let cfg = serde_json::from_value::<crysirror_yuuki::Config>(c.config.clone())?;
+        VfsPath::new(Mount::Asset, &cfg.work)?;
+        if let Some(package) = cfg.package {
+            VfsPath::new(Mount::Asset, &package)?;
+            ensure!(cfg.work == "autorun.yne", "expected Yuuki!Novel package entry point");
+        }
+        ensure!(c.program.is_empty(), "Yuuki!Novel runs the configured WorkFile");
+    }
+    #[cfg(any(console_engine = "all", console_engine = "yuris"))]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_yuris::ENGINE_ID) {
         serde_json::from_value::<crysirror_yuris::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "nscripter"))]
     for c in project.clients.iter().filter(|c| c.adapter == "nscripter") {
         serde_json::from_value::<crysirror_nscripter::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "circus"))]
     for c in project.clients.iter().filter(|c| c.adapter == "circus") {
         crysirror_circus::Config::from_execution_value(c.config.clone())?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "catsystem2"))]
     for c in project.clients.iter().filter(|c| c.adapter == "catsystem2") {
         serde_json::from_value::<crysirror_catsystem2::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "majiro"))]
     for c in project.clients.iter().filter(|c| c.adapter == "majiro") {
         serde_json::from_value::<crysirror_majiro::adapter::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "cm3d2"))]
     for c in project.clients.iter().filter(|c| c.adapter == "cm3d2") {
         serde_json::from_value::<crysirror_cm3d2::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "amanatsu"))]
     for c in project.clients.iter().filter(|c| c.adapter == "amanatsu") {
         serde_json::from_value::<crysirror_amanatsu::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "naughty-dog"))]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_naughty_dog::ENGINE_ID) {
         serde_json::from_value::<crysirror_naughty_dog::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "avg32"))]
     for c in project.clients.iter().filter(|c| c.adapter == "avg32") {
         serde_json::from_value::<crysirror_avg32::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "mages"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_mages::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_mages::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "kid"))]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_kid::adapter::ENGINE_ID) {
         serde_json::from_value::<crysirror_kid::adapter::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "luca"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_luca::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_luca::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "leaf"))]
+    for c in project.clients.iter().filter(|c| c.adapter == crysirror_leaf::adapter::ENGINE_ID) {
+        serde_json::from_value::<crysirror_leaf::adapter::Config>(c.config.clone())?.validate()?;
+    }
+    #[cfg(any(console_engine = "all", console_engine = "aoi"))]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_aoi::ENGINE_ID) {
         serde_json::from_value::<crysirror_aoi::adapter::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "artemis"))]
     for c in project.clients.iter().filter(|c| c.adapter == "artemis") {
         serde_json::from_value::<crysirror_artemis::adapter::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "bishop"))]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_bishop::adapter::ENGINE_ID) {
         serde_json::from_value::<crysirror_bishop::adapter::Config>(c.config.clone())?.validate()?;
     }
+    #[cfg(any(console_engine = "all", console_engine = "livemaker"))]
     for c in project.clients.iter().filter(|c| c.adapter == crysirror_livemaker::ENGINE_ID) {
         serde_json::from_value::<crysirror_livemaker::Config>(c.config.clone())?.validate()?;
     }
@@ -156,7 +309,17 @@ pub fn load_project(path: &Path) -> Result<Project> {
 pub fn bootstrap(rt: Runtime, plan: &Plan) -> Result<Core> {
     bootstrap_interruptible(rt, plan, || false)
 }
-pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn() -> bool) -> Result<Core> {
+pub fn bootstrap_interruptible(rt: Runtime, plan: &Plan, cancelled: impl Fn() -> bool) -> Result<Core> {
+    let mut core = prepare_resources(rt, plan, cancelled)?;
+    if let Core::Scripted(engine) = &mut core {
+        engine.start()?;
+    }
+    Ok(core)
+}
+
+/// Index the installed game's asset providers without starting the player loop.
+/// The caller owns the runtime and the lifetime of its scoped readers.
+pub fn prepare_resources(mut rt: Runtime, plan: &Plan, cancelled: impl Fn() -> bool) -> Result<Core> {
     ensure!(!cancelled(), "native launch cancelled");
     // Installed-game launch presents the selected scoped directory as virtual
     // media. The executable stem is its compatibility label, not an assertion
@@ -178,6 +341,20 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
     crate::rgss_rtp::mount(&mut rt)?;
     #[cfg(not(target_arch = "wasm32"))]
     crate::rgss_rtp::mount_rpg2k(&mut rt)?;
+    #[cfg(any(console_engine = "all", console_engine = "yuuki"))]
+    for i in 0..rt.project.clients.len() {
+        let spec = &rt.project.clients[i];
+        if spec.adapter == "yuuki" {
+            let cfg: crysirror_yuuki::Config = serde_json::from_value(spec.config.clone())?;
+            if let Some(file) = cfg.package {
+                use crysirror_core::path::{Mount, VfsPath};
+                let client = ClientId(i as u32 + 1);
+                let path = VfsPath::new(Mount::Asset, &file)?;
+                let source = rt.host.storage(client)?.open_asset(&path)?;
+                rt.mount_provider(client, "", Arc::new(crysirror_yuuki::Package::index(source)?))?;
+            }
+        }
+    }
     if plan.mounts.is_empty() {
         return Ok(Core::Plain(rt));
     }
@@ -204,6 +381,19 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
             if let Some(material)=config.archive_material {
                 state.resources.keys=material.provider(client,state.runtime.host.storage(client)?)?;
             }
+        }
+        if plan.engine == "Lucifen" {
+            // Keys are worked out again; they never enter a project.
+            use crysirror_core::{path::{Mount, VfsPath}, service::HostServices};
+            let state = cx.state()?;
+            let client = crysirror_core::state::ClientId(1);
+            let storage = state.runtime.host.storage(client)?;
+            let config = &state.runtime.project.clients[0].config;
+            let program = config["program"].as_str().context("Lucifen program")?.to_owned();
+            let survey = crysirror_lucifen::Survey::new(&program, &|name| {
+                Ok(storage.open_read(&VfsPath::new(Mount::Asset, name)?)?)
+            })?;
+            state.resources.keys = std::sync::Arc::new(survey.keys(client)?);
         }
         if plan.engine=="Malie" {
             use crysirror_core::{service::HostServices,path::{Mount,VfsPath}};
@@ -291,7 +481,6 @@ pub fn bootstrap_interruptible(mut rt: Runtime, plan: &Plan, cancelled: impl Fn(
             }
         }
         ensure!(!cancelled(), "native launch cancelled");
-        engine.start()?;
         Ok(Core::Scripted(Box::new(engine)))
     }
 }
@@ -336,10 +525,10 @@ pub fn materialize_canvases(renderer: &mut Renderer, rt: &mut Runtime) -> Result
         rt.prepare_target_images(|target,assets|renderer.render_target_readback(assets,target))?;
     }
     rt.prepare_world_photos(|scene,size,assets| renderer.world_photo(scene,size,assets));
-    rt.prepare_frame_captures(|rt| {
+    rt.prepare_scoped_frame_captures(|rt, omit| {
         let _span = profiler.span(frame, "canvas.frame_capture");
         // The whole presented frame: 3D world and PBR views as well as layers.
-        let snapshot = rt.schedule_render_snapshot()?.wait(rt)?;
+        let snapshot = rt.schedule_capture_snapshot(omit)?.wait(rt)?;
         renderer.set_scene3d(snapshot.simple.as_ref())?;
         renderer.set_pbr_scene(snapshot.pbr)?;
         renderer.set_engine_frame(snapshot.layers)?;

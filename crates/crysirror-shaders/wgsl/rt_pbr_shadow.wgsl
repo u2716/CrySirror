@@ -70,7 +70,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
                 let d=target_point-surface;
                 let len=length(d);
                 // Stop short of the emitter so its own proxy geometry never shadows it.
-                sum+=visible(surface,d/len,max(len-l.w-0.01,0.0002));
+                sum+=visible_local(surface,d/len,max(len-l.w-0.01,0.0002));
             }
             local[i]=sum/f32(count);
         }

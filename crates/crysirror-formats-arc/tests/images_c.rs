@@ -461,9 +461,7 @@ fn malformed_inputs_and_dimensions_fail_without_panics() {
 fn external_upstream_pixels_match_exactly() {
     let root = std::env::var_os("ARC_UNPACKER_REFERENCE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/reference/arc_unpacker")
-        });
+        .expect("set ARC_UNPACKER_REFERENCE to the pinned fixture checkout");
     let cases = [
         (
             "cronus/grp",
@@ -1185,4 +1183,116 @@ fn encrypted_rct_uses_original_cipher_and_client_scoped_raw_password_bytes() {
     assert!(images_c::decode("majiro/rct", &bytes, &other_ctx).is_err());
     keys.remove(ClientId(1), "majiro/rct").unwrap();
     assert!(images_c::decode("majiro/rct", &bytes, &first_ctx).is_err());
+}
+
+#[test]
+fn ykg_color_formats_and_separate_masks() {
+    let mut b = vec![0; 64];
+    b[..6].copy_from_slice(b"YKG000");
+    u32at(&mut b, 8, 64);
+    b.extend(rgba_png(&[9, 10, 11, 240], 1, 1));
+    expected("yuka-script/ykg", "a.ykg", &b, 1, 1, &[9, 10, 11, 240]);
+    let end = b.len() as u32;
+    u32at(&mut b, 48, end);
+    let mask = bmp(&[20, 30, 40], 1, 1);
+    u32at(&mut b, 52, mask.len() as u32);
+    b.extend(mask);
+    expected("yuka-script/ykg", "b.ykg", &b, 1, 1, &[9, 10, 11, 225]);
+    b.truncate(end as usize);
+    let mask = rgba_png(&[73, 73, 73, 255], 1, 1);
+    u32at(&mut b, 52, mask.len() as u32);
+    b.extend(mask);
+    expected("yuka-script/ykg", "c.ykg", &b, 1, 1, &[9, 10, 11, 182]);
+    b.pop();
+    assert!(decode("yuka-script/ykg", "d.ykg", &b).is_err());
+    // A mask without a colour plane.
+    b.truncate(64);
+    let mask = rgba_png(&[73, 73, 73, 200], 1, 1);
+    u32at(&mut b, 48, 64);
+    u32at(&mut b, 52, mask.len() as u32);
+    b.extend(mask);
+    expected("yuka-script/ykg", "m.ykg", &b, 1, 1, &[73, 73, 73, 255]);
+    b.truncate(48);
+    u32at(&mut b, 8, 48);
+    b.extend(bmp(&[4, 5, 6], 1, 1));
+    expected("yuka-script/ykg", "e.ykg", &b, 1, 1, &[6, 5, 4, 255]);
+}
+
+#[test]
+fn ykg_timed_frames_share_one_sprite_until_separator() -> anyhow::Result<()> {
+    use crysirror_core::service::MemoryAssetReader;
+    let mut b = vec![0; 64 + 4 * 32];
+    b[..6].copy_from_slice(b"YKG000");
+    u32at(&mut b, 8, 64);
+    u32at(&mut b, 56, 64);
+    u32at(&mut b, 60, 4 * 32);
+    for (index, x) in [(0, 0), (1, 8), (3, 16)] {
+        let at = 64 + index * 32;
+        for (i, word) in [x, 3, 8, 12, 100, 0, 0, 0].into_iter().enumerate() {
+            u32at(&mut b, at + 4 * i, word);
+        }
+    }
+    let parse = |b: &[u8]| images_c::ykg_rectangles(&MemoryAssetReader(b.into()));
+    assert_eq!(parse(&b)?, [[0, 3, 8, 12], [16, 3, 8, 12]]);
+    assert!(parse(&b[..b.len() - 1]).is_err());
+    u32at(&mut b, 60, 33);
+    assert!(parse(&b).is_err());
+    Ok(())
+}
+
+/// Decodes every picture of the archives in `CRYSIRROR_YKC_DIR`.
+#[test]
+#[ignore = "needs a local game folder"]
+fn ykc_pictures_all_decode() {
+    let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+    let dir = std::env::var_os("CRYSIRROR_YKC_DIR").expect("CRYSIRROR_YKC_DIR");
+    let (mut count, mut failed) = (0, Vec::<String>::new());
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ykc")) {
+            continue;
+        }
+        let b = std::fs::read(&path).unwrap();
+        let index = &b[word(&b, 16)..][..word(&b, 20)];
+        let pictures: Vec<_> = index
+            .chunks_exact(20)
+            .filter_map(|r| {
+                let name = b[word(r, 0)..][..word(r, 4)].to_ascii_lowercase();
+                let data = &b[word(r, 8)..][..word(r, 12)];
+                let name = String::from_utf8_lossy(&name).trim_end_matches('\0').to_owned();
+                [".ykg", ".png", ".bmp"].iter().any(|e| name.ends_with(e)).then_some((name, data))
+            })
+            .collect();
+        count += pictures.len();
+        let check = |name: &str, data: &[u8]| -> anyhow::Result<()> {
+            if name.ends_with(".ykg") {
+                decode("yuka-script/ykg", "x.ykg", data)?;
+                images_c::ykg_sequences(&crysirror_core::service::MemoryAssetReader(data.into()))?;
+            } else {
+                let r = registry();
+                let source = |_: &str| Err(crysirror_core::Error::NotFound);
+                let ctx = ImageDecodeContext::new("x", &r).with_source(&source);
+                ctx.decode_embedded(&format!("x{}", &name[name.len() - 4..]), data)?;
+            }
+            Ok(())
+        };
+        let check = &check;
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = pictures
+                .chunks(pictures.len() / 6 + 1)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .filter_map(|(name, data)| {
+                                check(name, data).err().map(|e| format!("{name}: {e:#}"))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            failed.extend(workers.into_iter().flat_map(|w| w.join().unwrap()));
+        });
+    }
+    assert!(count > 0 && failed.is_empty(), "{count} pictures, failed: {failed:#?}");
+    println!("{count} pictures decoded");
 }

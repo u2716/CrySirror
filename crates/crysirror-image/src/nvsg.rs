@@ -69,7 +69,7 @@ impl NvsgImage {
             .map_err(|e| anyhow::anyhow!("NVSG inflate: {e:?}"))?;
         ensure!(raw.len() == decoded, "NVSG inflate length mismatch");
         // RFVP's byte coverage profile: 1 means full, other values retain their
-        // stored byte. This is distinct from arc_unpacker's nonzero-is-full profile.
+        // stored byte.
         if format == 4 {
             for value in &mut raw {
                 if *value == 1 {

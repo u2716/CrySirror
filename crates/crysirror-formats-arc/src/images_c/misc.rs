@@ -36,23 +36,85 @@ pub(super) fn nvsg(b: &[u8]) -> Result<ImageSurface> {
 }
 pub(super) fn ykg(b: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageSurface> {
     let mut c = Cursor::at(b, 6)?;
-    ensure!(c.u16()? == 0, "encrypted YKG unsupported by pinned decoder");
-    ensure!(c.u32()? == 64, "unsupported YKG header size");
+    ensure!(c.u16()? == 0, "unsupported YKG flags");
+    let header = c.u32()? as usize;
+    ensure!(
+        matches!(header, 48 | 64) && b.len() >= header,
+        "invalid YKG header"
+    );
     c.skip(28)?;
     let offset = c.u32()? as usize;
-    let size = bounded(c.u32()? as usize)?;
-    c.skip(8)?;
-    let regions = c.u32()? as usize;
-    let region_size = c.u32()? as usize;
-    ensure!(region_size % 64 == 0, "truncated YKG region table");
-    Cursor::at(b, regions)?.take(region_size)?;
-    let mut data = Cursor::at(b, offset)?.take(size)?.to_vec();
+    let offset = if offset == 0 { header } else { offset };
+    let size = c.u32()? as usize;
+    let mut alpha = (0, 0);
+    let mut end = b.len();
+    if header == 64 {
+        alpha = (c.u32()? as usize, c.u32()? as usize);
+        let regions = c.u32()? as usize;
+        let region_size = c.u32()? as usize;
+        // YKG frame records have eight LE words. Some packs use pairs.
+        ensure!(region_size % 32 == 0, "truncated YKG region table");
+        for (pos, len) in [alpha, (regions, region_size)] {
+            if len != 0 {
+                ensure!(pos >= header, "YKG data overlaps header");
+                Cursor::at(b, pos)?.take(len)?;
+                if pos >= offset {
+                    end = end.min(pos);
+                }
+            }
+        }
+    }
     ensure!(
-        data.len() >= 8 && &data[1..4] == b"GNP",
-        "non-PNG YKG unsupported"
+        offset >= header && offset <= end,
+        "invalid YKG color offset"
     );
-    data[1..4].copy_from_slice(b"PNG");
-    ctx.decode_embedded("image.png", &data)
+    let size = if size == 0 { end - offset } else { size };
+    ensure!(size <= end - offset, "overlapping YKG planes");
+    let plane = |offset, size| -> Result<ImageSurface> {
+        let src = Cursor::at(b, offset)?.take(bounded(size)?)?;
+        if src.starts_with(b"BM") {
+            ctx.decode_embedded("plane.bmp", src)
+        } else {
+            let mut png;
+            let bytes = if src.starts_with(b"\x89GNP") {
+                png = src.to_vec();
+                png[1..4].copy_from_slice(b"PNG");
+                &png[..]
+            } else {
+                ensure!(src.starts_with(b"\x89PNG"), "unsupported YKG plane");
+                src
+            };
+            ctx.decode_embedded("plane.png", bytes)
+        }
+    };
+    // The native player copies a mask to a surface without alpha, so only its
+    // brightness counts, whatever channels it is stored with. Black is opaque.
+    let brightness = |p: &[u8]| ((u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])) / 3) as u8;
+    if alpha.1 != 0 && alpha.0 == offset {
+        // No colour plane: the file is the mask of another picture.
+        let mut mask = plane(alpha.0, alpha.1)?;
+        for pixel in mask.rgba.chunks_exact_mut(4) {
+            let level = brightness(pixel);
+            pixel.copy_from_slice(&[level, level, level, 255]);
+        }
+        return Ok(mask);
+    }
+    let mut color = plane(offset, size)?;
+    if alpha.1 != 0 {
+        let mask = plane(alpha.0, alpha.1)?;
+        ensure!(
+            (color.width, color.height) == (mask.width, mask.height),
+            "YKG alpha size mismatch"
+        );
+        for (dst, src) in color
+            .rgba
+            .chunks_exact_mut(4)
+            .zip(mask.rgba.chunks_exact(4))
+        {
+            dst[3] = 255 - brightness(src);
+        }
+    }
+    Ok(color)
 }
 pub(super) fn gfb(b: &[u8]) -> Result<ImageSurface> {
     let mut c = Cursor::at(b, 12)?;

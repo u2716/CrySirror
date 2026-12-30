@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Polygons, detail triangles and portals in Unity baked DNAV v16 tiles.
 pub mod build;
+pub mod carve;
+pub(crate) mod search;
 
 use crate::managed::{Fields, Value};
 use anyhow::{Context, Result, ensure};
@@ -273,13 +275,117 @@ impl Surface {
         (vertices, indices, areas)
     }
 
-    /// Closest boundary edge (outline portions not shared with a neighbor)
-    /// of polygons in `areas` to the surface point nearest `at`: (sampled
-    /// point, edge point, inward XZ normal, area mask).
+    fn wall_intervals(&self, p: &Polygon, a: Vec3, d: Vec3, len2: f32, areas: u32) -> Vec<(f32, f32)> {
+        // Parameter intervals of this edge covered by portals.
+        let mut covered: Vec<(f32, f32)> = p
+            .exits
+            .iter()
+            .filter_map(|&(next, u, v)| {
+                if self.polygons[next].area_mask & areas == 0 {
+                    return None;
+                }
+                let t = |q: Vec3| ((q.x - a.x) * d.x + (q.z - a.z) * d.z) / len2;
+                let off = |q: Vec3| ((q.x - a.x) * d.z - (q.z - a.z) * d.x).abs() / len2.sqrt();
+                let (x, y) = (t(u), t(v));
+                let (lo, hi) = (x.min(y).max(0.0), x.max(y).min(1.0));
+                (hi > lo && off(u) < 0.01 && off(v) < 0.01).then_some((lo, hi))
+            })
+            .collect();
+        covered.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut free = Vec::new();
+        let mut cursor = 0.0f32;
+        for (s, e) in covered {
+            if s > cursor + 1e-4 {
+                free.push((cursor, s));
+            }
+            cursor = cursor.max(e);
+        }
+        if cursor < 1.0 - 1e-4 {
+            free.push((cursor, 1.0));
+        }
+        free
+    }
+
+    /// A26C40 searches the neighborhood of the movement segment. The
+    /// nearest reachable wall to the target can lie around a corner.
+    pub(crate) fn move_local(
+        &self, start: usize, from: Vec3, target: Vec3, areas: u32, max_visited: usize,
+    ) -> Option<(usize, Vec3)> {
+        if self.poly_area(start)? & areas == 0 || max_visited == 0 {
+            return None;
+        }
+        // A26E58..A26E72 expands the half-length by 1 mm. A271A4
+        // caps the pending queue at 48, separately from the output list.
+        let center = (from + target) * 0.5;
+        let radius2 = (from.distance(target) * 0.5 + 0.001).powi(2);
+        let mut queue = VecDeque::from([start]);
+        let mut parents = HashMap::from([(start, (start, 1usize))]);
+        let mut best: Option<(f32, usize, Vec3)> = None;
+        while let Some(i) = queue.pop_front() {
+            let p = &self.polygons[i];
+            if self.inside_poly(i, target) {
+                best = Some((0., i, target));
+                break;
+            }
+            for &(neighbor, left, right) in &p.exits {
+                if parents.contains_key(&neighbor) || self.polygons[neighbor].area_mask & areas == 0
+                    || queue.len() >= 48 {
+                    continue;
+                }
+                let a = (left - center).with_y(0.);
+                let d = (right - left).with_y(0.);
+                let t = (-a.dot(d) / d.length_squared().max(f32::EPSILON)).clamp(0., 1.);
+                if (a + t * d).length_squared() <= radius2 {
+                    let depth = parents[&i].1 + 1;
+                    parents.insert(neighbor, (i, depth));
+                    queue.push_back(neighbor);
+                }
+            }
+            for (k, &a) in p.outline.iter().enumerate() {
+                let d = p.outline[(k + 1) % p.outline.len()] - a;
+                let length2 = d.x * d.x + d.z * d.z;
+                if length2 <= f32::EPSILON { continue; }
+                let t = (target - a).with_y(0.).dot(d) / length2;
+                for (lo, hi) in self.wall_intervals(p, a, d, length2, areas) {
+                    let point = a + d * t.clamp(lo, hi);
+                    let error = (point - target).with_y(0.).length_squared();
+                    if best.is_none_or(|(old, ..)| error < old) {
+                        best = Some((error, i, point));
+                    }
+                }
+            }
+        }
+        let (_, mut last, point) = best?;
+        // The caller projects onto the last returned polygon, including
+        // when A273BC truncates the predecessor chain.
+        while parents[&last].1 > max_visited {
+            last = parents[&last].0;
+        }
+        self.closest_on_poly(last, point).map(|p| (last, p))
+    }
+
+    /// Closest reachable boundary to the projected point, with its inward
+    /// normal and walkable area mask. Masked portals also form boundaries.
     pub fn closest_edge(&self, at: Vec3, areas: u32) -> Option<(Vec3, Vec3, Vec3, u32)> {
-        let origin = self.sample(at, f32::MAX, areas)?.point;
+        let (start, hit) = self.sample_polygon(at, f32::MAX, areas)?;
+        let (point, normal, _, mask) = self.closest_edge_from(start, hit.point, areas)?;
+        Some((hit.point, point, normal, mask))
+    }
+
+    // A21BA0 expands from the sampled polygon. Only open portals
+    // inside the best horizontal search radius can lead to a closer edge.
+    pub(crate) fn closest_edge_from(
+        &self, start: usize, origin: Vec3, areas: u32,
+    ) -> Option<(Vec3, Vec3, f32, u32)> {
+        if self.polygons.get(start)?.area_mask & areas == 0 {
+            return None;
+        }
         let mut best: Option<(f32, Vec3, Vec3, u32)> = None;
-        for p in self.polygons.iter().filter(|p| p.area_mask & areas != 0) {
+        let mut seen = vec![false; self.polygons.len()];
+        seen[start] = true;
+        let mut frontier = VecDeque::from([start]);
+        while let Some(current) = frontier.pop_front() {
+            let p = &self.polygons[current];
             let n = p.outline.len();
             for i in 0..n {
                 let (a, b) = (p.outline[i], p.outline[(i + 1) % n]);
@@ -288,32 +394,7 @@ impl Surface {
                 if len2 <= f32::EPSILON {
                     continue;
                 }
-                // Parameter intervals of this edge covered by portals.
-                let mut covered: Vec<(f32, f32)> = p
-                    .exits
-                    .iter()
-                    .filter_map(|&(_, u, v)| {
-                        let t = |q: Vec3| ((q.x - a.x) * d.x + (q.z - a.z) * d.z) / len2;
-                        let off = |q: Vec3| ((q.x - a.x) * d.z - (q.z - a.z) * d.x).abs() / len2.sqrt();
-                        (off(u) < 0.01 && off(v) < 0.01).then(|| {
-                            let (x, y) = (t(u), t(v));
-                            (x.min(y).max(0.0), x.max(y).min(1.0))
-                        })
-                    })
-                    .collect();
-                covered.sort_by(|x, y| x.0.total_cmp(&y.0));
-                let mut free = Vec::new();
-                let mut cursor = 0.0f32;
-                for (s, e) in covered {
-                    if s > cursor + 1e-4 {
-                        free.push((cursor, s));
-                    }
-                    cursor = cursor.max(e);
-                }
-                if cursor < 1.0 - 1e-4 {
-                    free.push((cursor, 1.0));
-                }
-                for (s, e) in free {
+                for (s, e) in self.wall_intervals(p, a, d, len2, areas) {
                     let t = (((origin.x - a.x) * d.x + (origin.z - a.z) * d.z) / len2).clamp(s, e);
                     let q = a + d * t;
                     let dist = (q.x - origin.x).hypot(q.z - origin.z);
@@ -323,12 +404,31 @@ impl Surface {
                         if normal.dot(centre - q) < 0.0 {
                             normal = -normal;
                         }
+                        // A224C1..A2253C reports the radial direction at
+                        // corners. Use the edge normal at zero separation.
+                        let radial = (origin - q).with_y(0.);
+                        if radial.dot(normal * len2.sqrt()) > 1e-4 {
+                            normal = radial.normalize_or_zero();
+                        }
                         best = Some((dist, q, normal, p.area_mask));
                     }
                 }
             }
+            for &(next, left, right) in &p.exits {
+                if seen[next] || self.polygons[next].area_mask & areas == 0 {
+                    continue;
+                }
+                let a = (left - origin).with_y(0.);
+                let d = (right - left).with_y(0.);
+                let t = (-a.dot(d) / d.length_squared().max(f32::EPSILON)).clamp(0., 1.);
+                if best.is_some_and(|(r, ..)| (a + d * t).length_squared() > r * r) {
+                    continue;
+                }
+                seen[next] = true;
+                frontier.push_back(next);
+            }
         }
-        best.map(|(_, q, n, m)| (origin, q, n, m))
+        best.map(|(d, q, n, m)| (q, n, d, m))
     }
 
     pub fn polygon_count(&self) -> usize {
@@ -380,12 +480,25 @@ impl Surface {
     /// Inside projections take precedence over lateral edge candidates.
     /// UnityPlayer 2019.4 FindNearestPoly (RVA 0xa22e70) keeps both.
     pub(crate) fn sample(&self, position: Vec3, distance: f32, areas: u32) -> Option<SurfaceHit> {
+        self.sample_polygon(position, distance, areas).map(|(_, hit)| hit)
+    }
+
+    pub(crate) fn sample_polygon(&self, position: Vec3, distance: f32, areas: u32) -> Option<(usize, SurfaceHit)> {
+        self.sample_filtered(position, distance, areas, |p| position.distance_squared(p) <= distance * distance)
+    }
+
+    /// Use a conservative local radius for rejecting distant polygons.
+    /// Placement has a world-space box test instead of SamplePosition's sphere.
+    pub(crate) fn sample_filtered(
+        &self, position: Vec3, distance: f32, areas: u32, accepts: impl Fn(Vec3) -> bool,
+    ) -> Option<(usize, SurfaceHit)> {
         if !position.is_finite() || distance < 0.0 || distance.is_nan() {
             return None;
         }
         self.polygons
             .iter()
-            .filter(|p| {
+            .enumerate()
+            .filter(|(_, p)| {
                 p.area_mask & areas != 0
                     && !p.detail.is_empty()
                     && position
@@ -393,9 +506,9 @@ impl Surface {
                         .distance_squared(position)
                         <= distance * distance
             })
-            .filter_map(|p| p.project(position))
-            .filter(|h| position.distance_squared(h.point) <= distance * distance)
-            .min_by(|a, b| a.priority(b, position))
+            .filter_map(|(i, p)| Some((i, p.project(position)?)))
+            .filter(|(_, h)| accepts(h.point))
+            .min_by(|(_, a), (_, b)| a.priority(b, position))
     }
 
     /// A connected polygon corridor. Crossing points lie on the shared
@@ -410,54 +523,32 @@ impl Surface {
     }
 
     pub(crate) fn weighted_corners(&self, from: Vec3, to: Vec3, snap: f32, areas: u32, costs: &[f32; 32]) -> Option<(Vec<Vec3>, bool, f32)> {
-        let usable = |i: usize| self.polygons[i].area_mask & areas != 0;
-        let weight = |i: usize| costs[self.polygons[i].area_mask.trailing_zeros() as usize];
-        let (start, a) = self.nearest(from, snap, areas)?;
+        let start = self.nearest(from, snap, areas)?;
         let goal = self.nearest(to, snap, areas);
+        self.weighted_corridor(start, goal, to, areas, costs)
+    }
+
+    /// The query already selected the polygon refs. A goal on a different
+    /// instance cannot be snapped back to this one, even at overlapping edges.
+    pub(crate) fn weighted_corridor(
+        &self, (start, a): (usize, Vec3), goal: Option<(usize, Vec3)>, to: Vec3,
+        areas: u32, costs: &[f32; 32],
+    ) -> Option<(Vec<Vec3>, bool, f32)> {
+        if self.poly_area(start)? & areas == 0 {
+            return None;
+        }
         let target = goal.map_or(to, |(_, p)| p);
-        // The regular traversal stops on the first pop in this case.
-        // Avoid three surface-sized scratch arrays for a local move.
         if goal.is_some_and(|(i, _)| i == start) {
-            return Some((funnel(a, target, &[]), true, a.distance(target) * weight(start)));
+            let price = costs[self.polygons[start].area_mask.trailing_zeros() as usize];
+            return Some((funnel(a, target, &[]), true, a.distance(target) * price));
         }
-        let n = self.polygons.len();
-        let mut cost = vec![f32::INFINITY; n];
-        let mut via: Vec<Option<(usize, Vec3, Vec3)>> = vec![None; n];
-        let mut point = vec![a; n];
-        let mut open = std::collections::BinaryHeap::new();
-        cost[start] = 0.0;
-        open.push((std::cmp::Reverse(ordered(a.distance(target))), start));
-        let mut best = (a.distance(target), start);
-        while let Some((_, i)) = open.pop() {
-            if goal.is_some_and(|(g, _)| g == i) {
-                best = (0.0, i);
-                break;
-            }
-            let h = point[i].distance(target);
-            if h < best.0 {
-                best = (h, i);
-            }
-            for &(next, l, r) in &self.polygons[i].exits {
-                if !usable(next) {
-                    continue;
-                }
-                let mid = (l + r) * 0.5;
-                let last = goal.is_some_and(|(g, _)| g == next);
-                let mut c = cost[i] + point[i].distance(mid) * weight(i);
-                if last {
-                    c += mid.distance(target) * weight(next);
-                }
-                if c < cost[next] {
-                    cost[next] = c;
-                    via[next] = Some((i, l, r));
-                    point[next] = mid;
-                    open.push((std::cmp::Reverse(ordered(c + if last { 0.0 } else { mid.distance(target) })), next));
-                }
-            }
-        }
-        let end = best.1;
+        let mut search = search::Search::new(
+            (start, a), goal.map(|(index, _)| index), target, areas, *costs, self.polygons.len(),
+        );
+        search.advance(self, usize::MAX);
+        let (end, point, travel_cost) = search.endpoint();
         let complete = goal.is_some_and(|(g, _)| g == end);
-        let finish = if complete { target } else { point[end] };
+        let finish = if complete { target } else { point };
         // Portal endpoints as (left, right) of the step between the two
         // polygons' centres: robust where consecutive portals are nearly
         // collinear (corridors crossed by many narrow polygons).
@@ -468,7 +559,7 @@ impl Surface {
         let mut portals = Vec::new();
         let mut i = end;
         while i != start {
-            let (prev, l, r) = via[i]?;
+            let (prev, l, r) = search.previous(i)?;
             let (from, to) = (center(prev), center(i));
             let side = (to.x - from.x) * (l.z - from.z) - (l.x - from.x) * (to.z - from.z);
             let side_r = (to.x - from.x) * (r.z - from.z) - (r.x - from.x) * (to.z - from.z);
@@ -477,7 +568,6 @@ impl Surface {
             i = prev;
         }
         portals.reverse();
-        let travel_cost = if end == start { a.distance(finish) * weight(start) } else { cost[end] };
         Some((funnel(a, finish, &portals), complete, travel_cost))
     }
 
@@ -561,66 +651,61 @@ impl Surface {
             .map(|(i, h)| (i, h.point))
     }
 
-    /// A* over the polygon graph from `start` (at `from`) towards `goal`
-    /// (at `to`) with per-area costs: the polygon corridor and whether it
-    /// reaches the goal (else it ends at the polygon closest to `to`).
+    #[cfg(test)]
     pub(crate) fn corridor(&self, start: usize, from: Vec3, goal: usize, to: Vec3, areas: u32, costs: &[f32; 32]) -> (Vec<usize>, bool) {
-        let n = self.polygons.len();
-        if start >= n {
-            return (Vec::new(), false);
-        }
-        let weight = |i: usize| costs[self.polygons[i].area_mask.trailing_zeros().min(31) as usize];
-        let mut cost = vec![f32::INFINITY; n];
-        let mut via = vec![usize::MAX; n];
-        let mut point = vec![from; n];
-        let mut open = std::collections::BinaryHeap::new();
-        cost[start] = 0.0;
-        open.push((std::cmp::Reverse(ordered(from.distance(to))), start));
-        let mut best = (from.distance(to), start);
-        while let Some((_, i)) = open.pop() {
-            if i == goal {
-                best = (0.0, i);
-                break;
-            }
-            let h = point[i].distance(to);
-            if h < best.0 {
-                best = (h, i);
-            }
-            for &(next, l, r) in &self.polygons[i].exits {
-                if self.polygons[next].area_mask & areas == 0 {
-                    continue;
-                }
-                let mid = (l + r) * 0.5;
-                let c = cost[i] + point[i].distance(mid) * weight(i);
-                if c < cost[next] {
-                    cost[next] = c;
-                    via[next] = i;
-                    point[next] = mid;
-                    open.push((std::cmp::Reverse(ordered(c + mid.distance(to))), next));
-                }
-            }
-        }
-        let end = best.1;
-        let mut path = vec![end];
-        let mut i = end;
-        while i != start && via[i] != usize::MAX {
-            i = via[i];
-            path.push(i);
-        }
-        path.reverse();
-        (path, end == goal)
+        let mut search = search::Search::new((start, from), Some(goal), to, areas, *costs, self.polygons.len());
+        search.advance(self, usize::MAX);
+        search.corridor()
     }
 
     /// Walk the straight segment `from` → `to` across polygons from
     /// `start` in XZ (Detour raycast): the polygons visited, the end point
     /// and, when a wall stops the walk, the wall's outward XZ normal.
     pub(crate) fn walk(&self, start: usize, from: Vec3, to: Vec3, areas: u32, max_polys: usize) -> (Vec<usize>, Vec3, Option<Vec3>) {
+        let (visited, point, wall) = self.walk_masked(start, from, to, areas, max_polys);
+        (visited, point, wall.map(|(normal, _)| normal))
+    }
+
+    /// Preserve the blocking polygon's mask. A wall with no portal has mask zero.
+    pub(crate) fn walk_masked(
+        &self, start: usize, from: Vec3, to: Vec3, areas: u32, max_polys: usize,
+    ) -> (Vec<usize>, Vec3, Option<(Vec3, u32)>) {
+        self.walk_spans(start, from, to, areas, max_polys, |_, _| {})
+    }
+
+    /// A29D65..A29DC4 accumulates each polygon's fraction of the ray
+    /// times its area cost. A2A129 then scales by the full 3D ray length.
+    pub(crate) fn weighted_ray(
+        &self, start: usize, from: Vec3, to: Vec3, areas: u32, costs: &[f32; 32],
+    ) -> Option<(Vec<usize>, Vec3, Option<Vec3>, u32, f32)> {
+        if self.poly_area(start)? & areas == 0 {
+            return None;
+        }
+        let mut price = 0.;
+        let (visited, end, wall) = self.walk_spans(
+            start, from, to, areas, self.polygons.len() + 1, |i, fraction| {
+                let area = self.polygons[i].area_mask.trailing_zeros() as usize;
+                price += fraction * costs[area];
+            },
+        );
+        let mask = match wall {
+            Some((_, blocked)) => blocked,
+            None => self.poly_area(*visited.last()?)?,
+        };
+        Some((visited, end, wall.map(|(normal, _)| normal), mask, price * from.distance(to)))
+    }
+
+    fn walk_spans(
+        &self, start: usize, from: Vec3, to: Vec3, areas: u32, max_polys: usize,
+        mut span: impl FnMut(usize, f32),
+    ) -> (Vec<usize>, Vec3, Option<(Vec3, u32)>) {
         let mut visited = vec![start];
         let mut cur = start;
         let mut entry = 0.0f32;
         let d = to - from;
         loop {
             if self.inside_poly(cur, to) || visited.len() >= max_polys.max(1) {
+                span(cur, 1. - entry);
                 let end = self.closest_on_poly(cur, to).unwrap_or(to);
                 return (visited, end, None);
             }
@@ -642,18 +727,32 @@ impl Surface {
                 }
             }
             let Some((t, a, b)) = exit else {
+                span(cur, 1. - entry);
                 let end = self.closest_on_poly(cur, to).unwrap_or(to);
                 return (visited, end, None);
             };
-            let t = t.clamp(0.0, 1.0);
+            let t = t.clamp(entry, 1.0);
+            span(cur, t - entry);
+            if t == 1. {
+                let end = self.closest_on_poly(cur, to).unwrap_or(to);
+                return (visited, end, None);
+            }
             let crossing = from + d * t;
             // A neighbor sharing the crossed edge at the crossing point.
+            let mut blocking = 0;
             let next = p.exits.iter().find(|&&(next, l, r)| {
                 let seg = r - l;
                 let len2 = seg.x * seg.x + seg.z * seg.z;
                 let s = if len2 > 0.0 { ((crossing.x - l.x) * seg.x + (crossing.z - l.z) * seg.z) / len2 } else { 0.0 };
                 let q = l + seg * s.clamp(0.0, 1.0);
-                (-1e-3..=1.0 + 1e-3).contains(&s) && (q.x - crossing.x).powi(2) + (q.z - crossing.z).powi(2) < 1e-4 && self.polygons[next].area_mask & areas != 0 && !visited.contains(&next)
+                if !(-1e-3..=1.0 + 1e-3).contains(&s)
+                    || (q.x - crossing.x).powi(2) + (q.z - crossing.z).powi(2) >= 1e-4
+                    || visited.contains(&next)
+                {
+                    return false;
+                }
+                blocking = self.polygons[next].area_mask;
+                blocking & areas != 0
             });
             match next {
                 Some(&(next, _, _)) => {
@@ -666,7 +765,7 @@ impl Surface {
                     let normal = Vec3::new(e.z, 0.0, -e.x).normalize_or_zero();
                     let normal = if normal.dot(d) > 0.0 { -normal } else { normal };
                     let end = self.closest_on_poly(cur, crossing).unwrap_or(crossing);
-                    return (visited, end, Some(normal));
+                    return (visited, end, Some((normal, blocking)));
                 }
             }
         }
@@ -735,10 +834,10 @@ fn funnel(start: Vec3, end: Vec3, portals: &[(Vec3, Vec3)]) -> Vec<Vec3> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn rectangle(x: i32, side: u16, edge: usize) -> Value {
+    pub(crate) fn rectangle(x: i32, side: u16, edge: usize) -> Value {
         let mut data = vec![0u8; 72 + 4 * 12 + 32 + 12 + 2 * 8];
         data[..4].copy_from_slice(b"VAND");
         for (off, n) in [(4, 16), (8, x), (20, 1), (24, 4), (28, 1), (36, 2)] {
@@ -824,6 +923,94 @@ mod tests {
         assert!(edge.point.distance(Vec3::new(0.5, 0.0, 0.3)) < 1e-5);
         assert!(surface.sample(from, 0.01, 12).is_none());
         assert!(surface.sample(from, 1.0, 2).is_none());
+    }
+
+    #[test]
+    fn trace_distinguishes_area_boundaries_from_open_edges() {
+        let mut surface = Surface::decode(&Fields(vec![
+            ("m_NavMeshTiles".into(), Value::Array(vec![
+                rectangle(0, 0x8000, 1), rectangle(1, 0x8004, 3),
+            ])),
+            ("m_NavMeshBuildSettings".into(),
+                Value::Struct(Fields(vec![("agentClimb".into(), Value::Float(0.3))]))),
+        ])).unwrap();
+        surface.polygons[1].area_mask = 8;
+        let start = Vec3::new(0.4, 0., 0.75);
+        let end = Vec3::new(1.4, 0., 0.75);
+        let mut costs = [1.; 32];
+        costs[0] = 0.5;
+        costs[3] = 3.;
+        let ray = |target, areas| surface.weighted_ray(0, start, target, areas, &costs);
+        assert!(ray(end, 8).is_none());
+        let (visited, _, wall, mask, dist) = ray(end, 1).unwrap();
+        assert_eq!((visited, wall, mask), (vec![0], Some(Vec3::NEG_X), 8));
+        assert!((dist - 0.3).abs() < 1e-5);
+        let (visited, _, wall, mask, dist) = ray(end + Vec3::Y, 9).unwrap();
+        assert_eq!((visited, wall, mask), (vec![0, 1], None, 8));
+        assert!((dist - 1.5 * 2f32.sqrt()).abs() < 1e-5);
+        let (_, _, wall, mask, dist) = ray(end + Vec3::X, 9).unwrap();
+        assert_eq!((wall, mask), (Some(Vec3::NEG_X), 0));
+        assert!((dist - 3.3).abs() < 1e-5);
+        let (visited, point, wall) = surface.walk_masked(0, start, end, 1, 3);
+        assert_eq!(visited, [0]);
+        assert_eq!(point, Vec3::new(1., 0., 0.75));
+        assert_eq!(wall, Some((Vec3::NEG_X, 8)));
+        let (visited, point, wall) = surface.walk_masked(0, start, end, 9, 3);
+        assert_eq!(visited, [0, 1]);
+        assert_eq!(point, end);
+        assert_eq!(wall, None);
+        let (_, point, wall) = surface.walk_masked(0, start, end + Vec3::X, 9, 3);
+        assert_eq!(point, Vec3::new(2., 0., 0.75));
+        assert_eq!(wall, Some((Vec3::NEG_X, 0)));
+    }
+
+    #[test]
+    fn local_move_slides_to_the_closest_reachable_wall_and_honors_the_visit_limit() {
+        let mut surface = Surface::decode(&Fields(vec![
+            ("m_NavMeshTiles".into(), Value::Array(vec![
+                rectangle(0, 0x8000, 1), rectangle(1, 0x8004, 3),
+            ])),
+            ("m_NavMeshBuildSettings".into(),
+                Value::Struct(Fields(vec![("agentClimb".into(), Value::Float(0.3))]))),
+        ])).unwrap();
+        surface.polygons[1].area_mask = 8;
+        let from = Vec3::new(0.25, 0., 0.25);
+        let to = Vec3::new(1.75, 0., 2.);
+        let (_, ray, _) = surface.walk(0, from, to, 9, 3);
+        assert!(ray.x < 1.);
+        let moved = |mask, limit| surface.move_local(0, from, to, mask, limit);
+        assert_eq!(moved(9, 16), Some((1, Vec3::new(1.75, 0., 1.))));
+        assert_eq!(moved(9, 1), Some((0, Vec3::new(1., 0., 1.))));
+        assert_eq!(moved(1, 16), Some((0, Vec3::new(1., 0., 1.))));
+        assert!(moved(8, 16).is_none());
+    }
+
+    #[test]
+    fn closest_edge_respects_filtered_portals_and_disconnected_levels() {
+        let mut surface = Surface::decode(&Fields(vec![
+            ("m_NavMeshTiles".into(), Value::Array(vec![
+                rectangle(0, 0x8000, 1), rectangle(1, 0x8004, 3), rectangle(2, 0, 0),
+            ])),
+            ("m_NavMeshBuildSettings".into(),
+                Value::Struct(Fields(vec![("agentClimb".into(), Value::Float(0.3))]))),
+        ])).unwrap();
+        surface.polygons[1].area_mask = 8;
+        // A disconnected floor directly above crosses the query's XZ.
+        let upper = &mut surface.polygons[2];
+        let shift = Vec3::new(-1.1, 4., 0.);
+        for point in upper.outline.iter_mut().chain(upper.detail.iter_mut().flatten()) {
+            *point += shift;
+        }
+        upper.bounds.0 += shift;
+        upper.bounds.1 += shift;
+        let origin = Vec3::new(0.9, 0., 0.5);
+        let (_, wall, normal, mask) = surface.closest_edge(origin, 1).unwrap();
+        assert_eq!((wall, mask), (Vec3::new(1., 0., 0.5), 1));
+        assert!(normal.abs_diff_eq(Vec3::NEG_X, 1e-6));
+        let (_, open, _, _) = surface.closest_edge(origin, 9).unwrap();
+        assert_eq!(open.y, 0.);
+        assert!((open.distance(origin) - 0.5).abs() < 1e-5);
+        assert!(surface.closest_edge(origin, 0).is_none());
     }
 
     #[test]

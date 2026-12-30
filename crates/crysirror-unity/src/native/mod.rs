@@ -10,6 +10,7 @@ pub(crate) mod bind;
 pub(crate) mod classes;
 pub(crate) mod gfx;
 pub(crate) mod lifecycle;
+mod light_color;
 pub(crate) mod loader;
 pub(crate) mod math;
 pub(crate) mod render;
@@ -31,6 +32,7 @@ pub(crate) type R<T> = Result<T, Error>;
 /// mscorlib types executed from the player's IL to retain its BCL profile.
 pub(crate) const CORLIB_IL_TYPES: &[&str] = &[
     "System.Collections.ObjectModel.ReadOnlyDictionary`2",
+    "System.Collections.ObjectModel.KeyedCollection`2",
     "System.Buffer",
     "System.ThrowHelper",
     "System.ExceptionArgument",
@@ -53,6 +55,10 @@ mod clock;
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Clock {
     pub frame: i32,
+    pub rendered_frames: i32,
+    pub smooth_delta: f32,
+    pub smooth_weight: f32,
+    pub reset_smoothing: bool,
     pub time: f64,
     pub delta: f32,
     pub unscaled_time: f64,
@@ -61,7 +67,9 @@ pub(crate) struct Clock {
     pub level_load_time: f64,
     pub fixed_delta: f32,
     pub realtime: f64,
+    pub realtime_delta: f64,
     pub maximum_delta: f32,
+    pub maximum_particle_delta: Option<f32>,
     pub capture_rate: i32,
     /// `Time.captureDeltaTime`; a fixed step that need not be 1/n seconds.
     pub capture_delta: f32,
@@ -80,10 +88,18 @@ pub(crate) struct Engine {
     pub nav_settings: Mutex<bind::nav_settings::Settings>,
     pub captures: Mutex<bind::capture::Captures>,
     pub probes: Mutex<bind::probes::Probes>,
+    pub culling: Mutex<bind::culling::Groups>,
+    pub yoga: Mutex<bind::yoga::State>,
+    pub(crate) late_settings: bind::late_misc::State,
+    /// Zeroed native blocks behind the profiler marker handles.
+    pub(crate) marker_blocks: Mutex<Vec<usize>>,
     pub font_engine: Mutex<bind::font_engine::FontEngineState>,
+    pub text_faces: Mutex<bind::font_engine::asset::Faces>,
     pub services: Mutex<bind::runtime_services::Services>,
     pub device_settings: Mutex<bind::device_settings::DeviceSettings>,
     pub uir: Mutex<bind::uir::Uir>,
+    /// Scripts whose `destroyCancellationToken` exists.
+    pub cancellation: Mutex<std::collections::HashSet<i32>>,
     pub dsp: Mutex<bind::dsp::Dsp>,
     pub legacy_peer: Mutex<Option<bind::legacy_network::peer::State>>,
     pub devices: Mutex<bind::devices::Devices>,
@@ -95,6 +111,7 @@ pub(crate) struct Engine {
     pub lifecycle: Mutex<lifecycle::Schedule>,
     pub clock: Mutex<Clock>,
     pub types: Mutex<HashMap<String, TypeHandle>>,
+    serialized_fields: Mutex<serial::FieldMaps>,
     pub messages: Mutex<crysirror_dotnet::clr::fast_hash::HashMap<(TypeHandle, String), Option<MethodHandle>>>,
     pub log: Mutex<Vec<String>>,
     pub natives: Mutex<(HashMap<isize, bind::values::NativeValue>, isize)>,
@@ -122,8 +139,16 @@ pub(crate) struct Engine {
     pub player_loop: Mutex<bind::playerloop::Loop>,
     pub auto: Mutex<bind::auto::Statics>,
     pub wrappers: Mutex<bind::generated_wrappers::Plans>,
+    pub compute_buffers: Mutex<std::collections::BTreeMap<isize, bind::compute::Buffer>>,
+    pub readbacks: Mutex<bind::readback::Requests>,
+    pub(crate) tasks: Mutex<bind::tasks::Tasks>,
     pub command_buffers: Mutex<bind::commandbuffer::Buffers>,
     pub animators: Mutex<bind::animation::Animators>,
+    pub animation_streams: Mutex<bind::animation::stream::State>,
+    pub animated: Mutex<bind::animation::BoundRoots>,
+    pub bound_properties: Mutex<bind::animation::BoundProperties>,
+    /// Serialized paths and defaults of the bound properties by class.
+    pub property_defaults: Mutex<std::collections::BTreeMap<&'static str, Vec<(&'static str, bind::props::P)>>>,
     pub particles: Mutex<bind::particles::Particles>,
     pub attachments: Mutex<bind::instrument::Attachments>,
     pub temp: Mutex<(usize, Vec<crysirror_dotnet::clr::heap::RootedObject>)>,
@@ -131,12 +156,24 @@ pub(crate) struct Engine {
     pub layers: Vec<String>,
     /// Sorting layers in order: (name, unique id).
     pub sorting_layers: Vec<(String, u32)>,
+    /// Rendering layer names by bit (Unity 6).
+    pub rendering_layers: Vec<String>,
+    /// Global settings registered per render pipeline type.
+    pub pipeline_settings: Mutex<HashMap<String, i32>>,
     pub build_scenes: Vec<String>,
     pub data_dir: String,
     pub unity_version: String,
     pub build_target: Option<i32>,
     pub physics_2d: Mutex<Option<bind::physics2d::Sim>>,
+    pub graphics_state_collections: Mutex<bind::graphics_state_collection::Collections>,
+    pub mipmap_limit_groups: Mutex<std::collections::BTreeMap<String, (i32, i32)>>,
+    pub audio_containers: Mutex<bind::audio::random_container::Containers>,
+    pub low_level_physics2d: Mutex<bind::physics2d::low_level::Worlds>,
 }
+
+const BUILTIN_TAGS: [(u32, &str); 7] = [
+    (0, "Untagged"), (1, "Respawn"), (2, "Finish"), (3, "EditorOnly"), (5, "MainCamera"), (6, "Player"), (7, "GameController"),
+];
 
 impl Engine {
     pub fn world(&self) -> R<MutexGuard<'_, World>> {
@@ -160,6 +197,16 @@ impl Engine {
             t.0 += 1;
         }
         TempScope(self)
+    }
+    /// The number the tag manager gives a tag: fixed ones, then the
+    /// project's own from 20000.
+    pub(crate) fn tag_index(&self, name: &str) -> Option<u32> {
+        BUILTIN_TAGS.iter().find(|t| t.1 == name).map(|t| t.0)
+            .or_else(|| self.tags.iter().position(|t| t == name).map(|i| 20000 + i as u32))
+    }
+    pub(crate) fn tag_by_index(&self, index: u32) -> Option<String> {
+        BUILTIN_TAGS.iter().find(|t| t.0 == index).map(|t| t.1.to_owned())
+            .or_else(|| self.tags.get(index.checked_sub(20000)? as usize).cloned())
     }
     pub fn files(&self) -> R<MutexGuard<'_, assets::Files>> {
         lock(&self.files, "files")
@@ -187,6 +234,9 @@ impl Engine {
     }
 
     pub(crate) fn managed_type_if_loaded(&self, vm: &Runtime, name: &str) -> R<Option<TypeHandle>> {
+        // Metadata names nested types with a plus sign.
+        let plus = name.contains('/').then(|| name.replace('/', "+"));
+        let name = plus.as_deref().unwrap_or(name);
         if let Some(t) = self.types.lock().map_err(|_| host("type lock"))?.get(name) {
             return Ok(Some(t.clone()));
         }
@@ -209,6 +259,12 @@ impl Engine {
 
     /// A parameterless instance message (Awake, Start, …) on the most
     /// derived declaring type.
+    /// Whether this player's release is `major.minor` or later.
+    pub(crate) fn since(&self, major: u32, minor: u32) -> bool {
+        let mut parts = self.unity_version.split('.').map_while(|p| p.parse::<u32>().ok());
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (major, minor)
+    }
+
     pub fn message(&self, vm: &mut Runtime, ty: &TypeHandle, name: &str) -> R<Option<MethodHandle>> {
         let key = (ty.clone(), name.to_owned());
         if let Some(m) = self.messages.lock().map_err(|_| host("message lock"))?.get(&key) {
@@ -285,10 +341,49 @@ impl Drop for TempScope<'_> {
         if let Ok(mut t) = self.0.temp.lock() {
             t.0 = t.0.saturating_sub(1);
             if t.0 == 0 {
-                t.1.clear();
+                // Bulk deserialization can root hundreds of thousands of
+                // objects. Do not retain that high-water mark for every frame.
+                if t.1.capacity() > TEMP_ROOT_REUSE_BYTES / std::mem::size_of::<crysirror_dotnet::clr::heap::RootedObject>() {
+                    t.1 = Vec::new();
+                } else {
+                    t.1.clear();
+                }
             }
         }
     }
+}
+
+const TEMP_ROOT_REUSE_BYTES: usize = 1024 * 1024;
+
+#[test]
+fn temp_roots_release_bulk_storage_only_after_outer_scope() -> anyhow::Result<()> {
+    use crysirror_dotnet::clr::heap::RootedObject;
+    let e = session::empty_engine("2019.4.9f1", [64, 64]);
+    let mut vm = Runtime::new();
+    let value = vm.string("alive")?;
+    let retain = || e.keep(&vm, &Value::Object(value));
+    let outer = e.scope();
+    retain()?;
+    {
+        let _inner = e.scope();
+        retain()?;
+        e.temp.lock().unwrap().1.reserve(TEMP_ROOT_REUSE_BYTES / size_of::<RootedObject>());
+    }
+    {
+        let roots = e.temp.lock().unwrap();
+        assert_eq!(roots.1.len(), 2);
+        assert!(roots.1.iter().all(|r| r.object() == value));
+    }
+    drop(outer);
+    assert_eq!(e.temp.lock().unwrap().1.capacity(), 0);
+    let small = e.scope();
+    retain()?;
+    let cap = e.temp.lock().unwrap().1.capacity();
+    drop(small);
+    let roots = e.temp.lock().unwrap();
+    assert!(roots.1.is_empty());
+    assert_eq!(roots.1.capacity(), cap);
+    Ok(())
 }
 
 mod shader_program;

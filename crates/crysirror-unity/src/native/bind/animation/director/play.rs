@@ -24,7 +24,8 @@ pub(in crate::native::bind::animation) struct Player {
     deferred: bool,
     /// Captured on binding the track. Used by activation's Revert mode.
     initial: HashMap<(Source, i32), bool>,
-    rest: HashMap<(Source, i32), Arc<Vec<Option<f32>>>>,
+    rest: HashMap<(Source, i32), (Arc<Vec<Option<f32>>>, graph::Origin)>,
+    outputs: Option<Arc<HashMap<Source, i32>>>,
 }
 
 fn data(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<Arc<Graph>>> {
@@ -62,8 +63,7 @@ fn time(e: &Engine, id: i32) -> R<f64> {
 
 /// Match a serialized key directly. Bindings set from scripts keep the
 /// runtime id of the same original object.
-fn target(e: &Engine, vm: &mut Runtime, id: i32, key: Source) -> R<Option<i32>> {
-    let (f, file) = props::component_fields(e, id)?;
+fn target(e: &Engine, vm: &mut Runtime, f: &crate::managed::Fields, file: Option<usize>, key: Source) -> R<Option<i32>> {
     for row in f.array("m_SceneBindings").unwrap_or_default() {
         let Field::Struct(fields) = row else { continue };
         let p = fields.pptr("key").unwrap_or_default();
@@ -88,6 +88,51 @@ fn target(e: &Engine, vm: &mut Runtime, id: i32, key: Source) -> R<Option<i32>> 
     }
     Ok(None)
 }
+
+fn animator_target(w: &crate::native::world::World, id: i32) -> Option<i32> {
+    match w.objects.get(&id)?.class {
+        95 => Some(id),
+        crate::native::world::CLASS_GAME_OBJECT => w.go(id).ok()?.components.iter().copied()
+            .find(|c| w.objects.get(c).is_some_and(|o| o.class == 95)),
+        _ => None,
+    }
+}
+
+pub(super) fn invalidate_outputs(e: &Engine, id: i32) -> R<()> {
+    if let Some(p) = e.animators()?.directors.get_mut(&id) {
+        p.outputs = None;
+    }
+    Ok(())
+}
+
+// Re-resolve track targets without rewinding playback or re-decoding clips.
+// GetGenericBinding keeps the assigned object, even when an animation
+// output needs its Animator rather than the GameObject itself.
+fn outputs(e: &Engine, vm: &mut Runtime, id: i32, graph: &Graph) -> R<Arc<HashMap<Source, i32>>> {
+    if let Some(cached) = e.animators()?.directors.get(&id).and_then(|p| p.outputs.clone()) {
+        return Ok(cached);
+    }
+    let (fields, file) = props::component_fields(e, id)?;
+    let mut bound = HashMap::new();
+    for track in &graph.tracks {
+        let Some(raw) = target(e, vm, &fields, file, track.key)? else { continue };
+        let w = e.world()?;
+        let output = match &track.content {
+            Content::Animation { .. } => animator_target(&w, raw),
+            Content::Activation { .. } => w.go(raw).ok().map(|_| raw),
+        };
+        if let Some(target) = output {
+            bound.insert(track.key, target);
+        }
+    }
+    let bound = Arc::new(bound);
+    if let Some(p) = e.animators()?.directors.get_mut(&id) {
+        p.rest.retain(|(key, target), _| bound.get(key) == Some(target));
+        p.outputs = Some(bound.clone());
+    }
+    Ok(bound)
+}
+
 pub(in crate::native::bind::animation) fn has_bound_animator(
     e: &Engine,
     vm: &mut Runtime,
@@ -100,9 +145,10 @@ pub(in crate::native::bind::animation) fn has_bound_animator(
         .filter_map(|(id, p)| p.bound.then(|| p.graph.clone().map(|g| (*id, g))).flatten())
         .collect();
     for (id, g) in graphs {
+        let targets = outputs(e, vm, id, &g)?;
         for track in &g.tracks {
             if matches!(track.content, Content::Animation { .. })
-                && target(e, vm, id, track.key)? == Some(animator)
+                && targets.get(&track.key) == Some(&animator)
             {
                 return Ok(true);
             }
@@ -120,10 +166,13 @@ fn evaluate(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
     };
     e.animators()?.directors.entry(id).or_default().bound = true;
     let time = time(e, id)?;
+    let targets = outputs(e, vm, id, &graph)?;
     for track in &graph.tracks {
-        let Some(target) = target(e, vm, id, track.key)? else {
+        let Some(&target) = targets.get(&track.key) else { continue };
+        if !e.world()?.objects.contains_key(&target) {
+            invalidate_outputs(e, id)?;
             continue;
-        };
+        }
         match &track.content {
             Content::Animation { .. } => {
                 let root = e.world()?.owner(target)?;
@@ -132,7 +181,7 @@ fn evaluate(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
                     .directors
                     .get(&id)
                     .and_then(|p| p.rest.get(&(track.key, target)).cloned());
-                let base = if let Some(base) = base {
+                let (base, origin) = if let Some(base) = base {
                     base
                 } else {
                     let base = Arc::new(super::super::pose::rest(
@@ -142,6 +191,7 @@ fn evaluate(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
                         &graph.scripts,
                         &track.channels,
                     )?);
+                    let base = (base, track.origin(e, target, root)?);
                     e.animators()?
                         .directors
                         .entry(id)
@@ -150,7 +200,8 @@ fn evaluate(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
                         .insert((track.key, target), base.clone());
                     base
                 };
-                let pose = track.sample(time, &base);
+                let mut pose = track.sample(time, &base, origin);
+                super::super::human_pose::lifetime2017::retarget(e, target, root, &mut pose)?;
                 super::super::pose::apply(e, vm, root, &graph.scripts, &pose)?;
             }
             Content::Activation { .. } => {
@@ -169,7 +220,7 @@ fn evaluate(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
     Ok(())
 }
 pub(super) fn stop(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
-    crate::native::bind::playables::release_owned_graph(id)?;
+    crate::native::bind::playables::release_owned_graph(e, vm, id)?;
     let Some(p) = e.animators()?.directors.remove(&id) else {
         return Ok(());
     };
@@ -212,6 +263,9 @@ fn play(e: &Engine, vm: &mut Runtime, id: i32) -> R<()> {
 }
 
 pub(in crate::native::bind::animation) fn frame(e: &Engine, vm: &mut Runtime) -> R<()> {
+    if crate::native::classes::early_component(&e.unity_version, 320).is_some() {
+        return Ok(()); // Evaluated by the pre-Timeline DirectorPlayer.
+    }
     let (ids, autoplay, disabled) = {
         let w = e.world()?;
         let mut state = e.animators()?;
@@ -287,16 +341,12 @@ pub(in crate::native::bind::animation) fn frame(e: &Engine, vm: &mut Runtime) ->
         }
         let (fields, _) = props::component_fields(e, id)?;
         let mode = fields.int("m_DirectorUpdateMode").unwrap_or(1);
-        let dt = match mode {
-            0 | 2 => clock.unscaled_delta,
-            1 => clock.delta,
-            3 => continue,
-            _ => return Err(host("invalid director time mode")),
-        };
+        let mode = i32::try_from(mode).map_err(|_| host("invalid director time mode"))?;
+        let Some(dt) = clock.director_delta(mode)? else { continue };
         let Some(graph) = data(e, vm, id)? else {
             continue;
         };
-        let mut next = time(e, id)? + f64::from(dt);
+        let mut next = time(e, id)? + dt;
         let wrap = fields.int("m_WrapMode").unwrap_or(0);
         let end = next >= graph.duration;
         if end {
@@ -349,18 +399,28 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // The graph is rebuilt from the asset; time and play state are kept.
     on(vm, e, DIRECTOR, &["RebuildGraph"], 0, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
+        crate::native::bind::playables::release_owned_graph(e, vm, id)?;
         if let Some(p) = e.animators()?.directors.get_mut(&id) {
             p.graph = None;
+            p.outputs = None;
+            p.rest.clear();
         }
         data(e, vm, id)?;
         Ok(None)
     });
-    // Graph changes and output bindings are applied on every evaluation, so
-    // nothing is pending; there is no accumulated frame timing to reset.
-    on(vm, e, DIRECTOR, &["ProcessPendingGraphChanges", "RebindPlayableGraphOutputs"], 0, false, |e, _, a| {
-        e.world()?.id(&a[0])?;
-        Ok(None)
-    });
+    for (name, force) in [("ProcessPendingGraphChanges", false), ("RebindPlayableGraphOutputs", true)] {
+        on(vm, e, DIRECTOR, &[name], 0, false, move |e, vm, a| {
+            let id = e.world()?.id(&a[0])?;
+            if force {
+                invalidate_outputs(e, id)?;
+            }
+            let graph = e.animators()?.directors.get(&id).and_then(|p| p.graph.clone());
+            if let Some(g) = graph {
+                outputs(e, vm, id, &g)?;
+            }
+            Ok(None)
+        });
+    }
     on(vm, e, DIRECTOR, &["ResetFrameTiming"], 0, true, |_, _, _| Ok(None));
     // A valid graph exists while the director is playing or has evaluated.
     on(vm, e, DIRECTOR, &["GetGraphHandle_Injected"], 1, false, |e, vm, a| {
@@ -457,3 +517,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         });
     }
 }
+
+#[cfg(test)]
+mod binding_tests;

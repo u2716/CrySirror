@@ -8,10 +8,11 @@
   in the startup library and while playing. The AppKit window and device owner
   live on the application main thread; the embedded session receives logical
   mapped samples through its bounded mailbox.
-- Windows: a persistent **CrySirror → Settings…** window-menu entry and
-  **Ctrl+,** coexist with the guest's menu roots.
-- Linux: a GTK 3 **CrySirror Host** window provides **Settings…**, independently
-  of the guest's existing menu presentation and the winit render surface.
+- On Windows, right-click the game window title bar or click its icon and
+  choose **CrySirror → Settings…**. Guest menus retain their own menu bar.
+- On Linux, choose **☰ → Settings…** from the title bar. If the display
+  backend cannot draw the title bar, choose **Settings…** in the separate
+  **CrySirror** tool window.
 - `crysirror settings` opens settings without loading a game on all three.
 
 Linux compilation requires GTK 3 development files (`libgtk-3-dev` on Debian/
@@ -20,6 +21,13 @@ runtime. Windows uses system controls; macOS uses AppKit. The window is native
 and separate from the game, never a WebView or an in-game overlay.
 
 ## Device and mapping ownership
+
+The winit player forwards motor levels to the gilrs worker for connected devices
+with force feedback. Clients submit strong and weak levels per admitted controller
+ID. The highest request for each motor wins for the current frame. Synthetic input
+tracks never drive hardware. Lost focus, device removal and the settings UI clear
+output. A finite half-second effect expires if the player stops sending frames.
+Unsupported controllers and hosts silently ignore these requests.
 
 The existing `crysirror-gamepad` worker remains the only desktop device driver.
 Its additions expose a completed snapshot of display names and model GUIDs.

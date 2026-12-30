@@ -252,6 +252,14 @@ fn remember11_listing_follows_jumps() {
 struct Memory(Vec<(&'static str, Vec<u8>)>);
 
 impl Files for Memory {
+    fn append_files(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|f| f.0.ends_with(".snr"))
+            .map(|f| f.0.to_owned())
+            .collect()
+    }
+
     fn size(&self, name: &str) -> anyhow::Result<Option<u64>> {
         Ok(self
             .0
@@ -303,6 +311,58 @@ fn game_is_recognised_and_finds_its_files() {
     );
 }
 
+#[test]
+fn append_choices_branch_and_restore_in_the_same_folder() {
+    let game = Game::open(Box::new(Memory(vec![
+        ("script.dat", lnk(&[("op.scr", b"SC3\0", false)])),
+        ("bg.dat", lnk(&[])),
+        ("chara.dat", lnk(&[])),
+        ("wave.dat", lnk(&[])),
+        (
+            "append/sub/start.snr",
+            br#"SCRIP-400
+Reg
+{
+result
+}
+:START
+Select result
+{
+"Stay"
+"Go"
+}
+if result == 0,finish
+Load "Next.snr"
+:finish
+End"#
+                .to_vec(),
+        ),
+        (
+            "append/sub/next.snr",
+            b"Reg\n{\n}\n:START\nif result == 1,ok\nEnd\n:ok\nWait 12\nEnd".to_vec(),
+        ),
+        (
+            "append/sub/bad.snr",
+            b"Reg\n{\n}\nLoad ../outside.snr".to_vec(),
+        ),
+        ("append/sub/missing.snr", b"Reg\n{\n}\nGoto absent".to_vec()),
+    ])))
+    .unwrap();
+    assert_eq!(game.append_entries(), ["append/sub/start.snr"]);
+    assert!(game.script("append/sub/bad.snr").is_err());
+    assert!(game.script("append/sub/missing.snr").is_err());
+    let mut vm = Machine::starting(game.profile, &game.append_entries()[0], &game, 1).unwrap();
+    assert_eq!(vm.run(&game, 100).unwrap(), Stop::Choice);
+    let saved = vm.save();
+    vm.choose(0).unwrap();
+    assert_eq!(vm.run(&game, 100).unwrap(), Stop::End);
+    vm.load(&saved, &game).unwrap();
+    vm.choose(1).unwrap();
+    assert_eq!(vm.run(&game, 100).unwrap(), Stop::Delay(12));
+    assert!(vm.position().starts_with("append/sub/next.snr "));
+    assert_eq!(vm.run(&game, 100).unwrap(), Stop::End);
+}
+
 /// Set `CRYSIRROR_KID_GAME` to the folder of an installed *Ever17* or *Never7*.
 #[test]
 #[ignore = "needs an owned KID PC game"]
@@ -310,19 +370,20 @@ fn installed_game_scripts_decode() {
     let folder = std::env::var_os("CRYSIRROR_KID_GAME").expect("CRYSIRROR_KID_GAME");
     let game = Game::open(Box::new(Folder::open(folder).unwrap())).unwrap();
     let mut failed = Vec::new();
-    for name in game.script_names() {
+    let names = game.script_names();
+    println!("{} archived scripts", names.len());
+    for name in names {
         let script = Script::parse(game.script(&name).unwrap()).unwrap();
         let count = code::listing(&script, game.profile, Default::default()).1;
-        // The reference cannot read these two either.
-        if count > 0 && !matches!(name.as_str(), "system" | "startup") {
+        if count > 0 {
             failed.push((name, count));
         }
     }
     assert!(failed.is_empty(), "blocks that do not decode: {failed:?}");
 }
 
-/// Plays the story with changing choices and checks everything it asks for. What a
-/// lenient machine left out is printed; `--nocapture` shows it.
+/// Plays the story with changing choices and checks everything it asks for. What
+/// the machine skipped or could not load fails the test.
 #[test]
 #[ignore = "needs an owned KID PC game"]
 fn installed_game_plays() {
@@ -333,11 +394,15 @@ fn installed_game_plays() {
     let mut left_out = BTreeSet::new();
     for round in 1..=12u64 {
         let mut machine = Machine::new(game.profile, &game, round).unwrap();
-        machine.lenient = true;
+        machine.lenient = false;
         machine.set_progress(progress);
         let mut pages = 0;
+        let mut ended = false;
+        let mut branch = round;
+
         // Long enough for a whole route; a loop without an end stops here too.
-        for step in 0..200_000u64 {
+        for _ in 0..200_000u64 {
+            machine.now += 100;
             let stop = machine
                 .run(&game, 100_000)
                 .unwrap_or_else(|e| panic!("round {round}: {e:#}"));
@@ -357,6 +422,14 @@ fn installed_game_plays() {
             }
             for event in machine.take_events() {
                 match &event {
+                    Event::Score(_) => {
+                        check("score", "score", &|| game.picture(3, "score").map(drop))
+                    }
+                    Event::Effect(48 | 49) if game.profile == &EVER17 => {
+                        for name in ["map_coment", "map_cur", "map_root"] {
+                            check("map", name, &|| game.picture(3, name).map(drop));
+                        }
+                    }
                     Event::Voice(name) => check("voice", name, &|| game.voice(name).map(drop)),
                     Event::Sound { name, .. } => {
                         check("sound", name, &|| game.sound(name).map(drop));
@@ -372,15 +445,31 @@ fn installed_game_plays() {
                 Stop::Choice => {
                     let options = machine.choice().unwrap().options.iter().enumerate();
                     let open: Vec<_> = options.filter(|(_, option)| option.1).collect();
-                    let pick = open[(step * 7 + round) as usize % open.len()].0;
+                    // Keep branch selection independent of the number of intervening waits.
+                    let pick = open[branch as usize % open.len()].0;
+                    branch = branch
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1)
+                        .rotate_left(23);
                     machine.choose(pick).unwrap();
                 }
                 Stop::Text => pages += 1,
+                Stop::Movie(ref name) => check("movie", name, &|| {
+                    game.movie(name)?.context("movie missing").map(drop)
+                }),
                 Stop::Budget => panic!("round {round} loops at {}", machine.position()),
-                Stop::End => break,
+                Stop::End => {
+                    ended = true;
+                    break;
+                }
                 _ => {}
             }
         }
+        assert!(
+            ended,
+            "round {round} did not finish at {}",
+            machine.position()
+        );
         let chapter = machine.scene().chapter.clone().unwrap_or_default();
         println!(
             "round {round}: {pages} pages, ends at {} {chapter}",
@@ -389,6 +478,7 @@ fn installed_game_plays() {
         left_out.extend(machine.left_out.keys().cloned());
         progress = machine.progress;
     }
+    assert!(left_out.is_empty(), "{left_out:#?}");
     println!("left out: {left_out:#?}");
     assert!(missing.is_empty(), "{missing:#?}");
 }
@@ -474,6 +564,7 @@ fn installed_game_starts_with_its_program() {
     let folder = std::env::var_os("CRYSIRROR_KID_GAME").expect("CRYSIRROR_KID_GAME");
     let game = Game::open(Box::new(Folder::open(folder).unwrap())).unwrap();
     if game.profile.program.is_empty() {
+        play_append_scenarios(&game);
         return;
     }
     let mut machine = Machine::program(game.profile, &game, 1).unwrap();
@@ -497,4 +588,120 @@ fn installed_game_starts_with_its_program() {
     }
     assert_eq!(machine.position(), "startup block 21 at 0x5");
     assert!(machine.left_out.is_empty(), "{:?}", machine.left_out);
+}
+
+#[test]
+#[ignore = "needs an owned KID PC game"]
+fn installed_game_menu_and_credits() {
+    let folder = std::env::var_os("CRYSIRROR_KID_GAME").expect("CRYSIRROR_KID_GAME");
+    let game = Game::open(Box::new(Folder::open(folder).unwrap())).unwrap();
+    if game.profile.program.is_empty() {
+        let mut machine = Machine::new(game.profile, &game, 1).unwrap();
+        for _ in 0..500 {
+            match machine.run(&game, 10000).unwrap() {
+                Stop::Text => return,
+                Stop::End => break,
+                _ => {}
+            }
+        }
+        panic!("no dialogue at {}", machine.position());
+    }
+    use crysirror_kid::machine::Scripts;
+    assert!(
+        !game
+            .credit_rows(0, crysirror_kid::text::Encoding::Japanese)
+            .unwrap()
+            .is_empty()
+    );
+    let mut player = crysirror_kid::program::ProgramPlayer::new(game.profile, game, 1).unwrap();
+    for tick in 0..1000 {
+        let keys = match tick {
+            165 | 375 => 256,
+            230 => 32,
+            _ => 0,
+        };
+        player
+            .frame(keys, Some([342, if tick < 300 { 362 } else { 322 }]))
+            .unwrap();
+        player.movie_done();
+    }
+    assert!(
+        player.machine.position().starts_with("op00 conversation"),
+        "{}",
+        player.machine.position()
+    );
+    assert!(player.machine.left_out.is_empty());
+    assert!(player.left_out().is_empty(), "{:?}", player.left_out());
+    let position = player.machine.position();
+    let data = player.machine.save();
+    player.machine.load(&data, &player.library).unwrap();
+    assert_eq!(player.machine.position(), position);
+    player.frame(0, None).unwrap();
+}
+
+fn play_append_scenarios(game: &Game) {
+    let mut seen = BTreeSet::new();
+    for entry in game.append_entries() {
+        let mut endings = BTreeSet::new();
+        for round in 0..4 {
+            let mut vm = Machine::starting(game.profile, entry, game, 1).unwrap();
+            let mut pages = 0;
+            let mut picks = 0;
+            let mut ended = false;
+            for _ in 0..50000 {
+                vm.now += 1000;
+                vm.tick(game).unwrap();
+                let stop = vm
+                    .run(game, 10000)
+                    .unwrap_or_else(|e| panic!("{} {e:#}", vm.position()));
+                if let Background::Image { file, .. } = &vm.scene().background
+                    && seen.insert(("bg", file.clone()))
+                {
+                    game.background(file).unwrap();
+                }
+                for ch in vm.scene().characters.values() {
+                    if seen.insert(("ch", ch.file.clone())) {
+                        game.character(&ch.file).unwrap();
+                    }
+                }
+                for event in vm.take_events() {
+                    if let Event::Sound { name, .. } = event
+                        && seen.insert(("se", name.clone()))
+                    {
+                        game.sound(&name).unwrap();
+                    }
+                }
+                match stop {
+                    Stop::End => {
+                        ended = true;
+                        break;
+                    }
+                    Stop::Text => {
+                        vm.mark_read();
+                        pages += 1;
+                    }
+                    Stop::Choice => {
+                        let choices = vm.choice().unwrap().options.len();
+                        let pick = if entry.ends_with("/testmode.snr") && picks > 0 {
+                            1
+                        } else if picks == 7 {
+                            0
+                        } else {
+                            round
+                        };
+                        vm.choose(pick % choices).unwrap();
+                        picks += 1;
+                    }
+                    _ => {}
+                }
+            }
+            println!("APP {entry} {pages} {picks} {}", vm.position());
+            assert!(ended && pages > 0);
+            assert!(vm.left_out.is_empty());
+            endings.insert(vm.position());
+        }
+        if entry.ends_with("/c_yuka0.snr") {
+            assert!(endings.iter().any(|s| s.contains("/c_yuka7.snr ")));
+        }
+    }
 }

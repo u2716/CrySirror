@@ -1,20 +1,31 @@
 ---
 name: crysirror-reverse-engineering
-description: Trace native engine behavior, ABI, opcodes or formats from the original program.
+description: Use when implementing, extending or auditing a CrySirror engine, VM or plugin, or tracing original behavior, ABI, opcodes and formats.
 ---
 
-# Original-engine analysis
+# Original-engine implementation and analysis
 
-Tool: [setup](references/tool-setup.md). Engine notes go on the
-[engine page](../../../docs/wiki/README.md); native mappings sit beside the
-source, with the [native references](../../../docs/native-api/README.md).
+## Implementation coverage
 
-- Use the matching original build and read the real call/branch; treat the
-  decompiler, old notes, our code and third-party ports as fallible.
-- Keep profile, receiver, opcode/subselector, operand widths and PC units
-  explicit. Separate original behavior, original no-op, inference and
-  unknown; unknown or unsupported behavior fails visibly.
-- Keep game data and analysis artifacts private and originals read-only.
-  Do not send private paths, keys, dumps or game data to search services.
-- For shared API changes, use the
-  [compatibility review](../../../docs/api/README.md#compatibility-assessment).
+- For every implementation, cover the full target version even when the
+  available games never use some operations. Inventory the original dispatch
+  tables and exposed APIs, including subcommands, argument variants, overloads,
+  properties and events.
+- Implement every valid operation and its observable effects. Registration,
+  parsing, stubs and placeholder return values do not count. Preserve a no-op
+  only when the original has that behavior.
+- Check the implementation against the inventory. Exercise paths absent from
+  game samples with synthetic behavior tests. A playable game alone cannot
+  establish completeness.
+- If a behavior cannot be established, identify the exact unresolved items
+  and continue with the rest. Report missing evidence and untested behavior
+  separately. Never claim full coverage with an incomplete inventory.
+
+## Original-engine analysis
+
+- Check the matching build's dispatch and helper code. Distinguish observed
+  behavior, intentional no-ops, inference and unknowns.
+- Keep [native mappings](../../../docs/native-api/README.md) beside the source.
+  Record the profile, receiver, opcode, subselector, operand widths and PC units.
+- Keep originals read-only and analysis databases outside the game folder.
+  Keep game data, private paths, keys and dumps private.

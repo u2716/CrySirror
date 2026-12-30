@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Unity 2017 native submit-time render pass for a single real RGBA8/D24 pair.
+//! Unity 2017 native submit-time render pass for one RGBA8 and D16/D24 pair.
 use super::{LegacyCommand, Pending};
 use crate::managed::Fields;
 use crate::native::{
@@ -159,7 +159,7 @@ pub(super) fn submit(
         || depth.int("clearStencil").unwrap_or(0) != 0
     {
         return Err(invalid(
-            "expected clear RGBA8 and D24 with store color and no resolve/stencil",
+            "expected clear RGBA8 and depth with store color and no resolve/stencil",
         ));
     }
     let rgba: [f32; 4] = color
@@ -175,7 +175,7 @@ pub(super) fn submit(
     let (target, _) = props::component_fields(e, id)?;
     if e.world()?.obj(id)?.class != 84
         || target.int("m_Format") != Some(0)
-        || target.int("m_Depth") != Some(24)
+        || !matches!(target.int("m_Depth"), Some(16 | 24))
         || target.int("m_Dimension") != Some(2)
         || target.int("m_AntiAliasing") != Some(1)
         || target.int("m_Width") != Some(i64::from(a.w))
@@ -183,13 +183,13 @@ pub(super) fn submit(
     {
         return Err(invalid("incompatible render target shape or format"));
     }
-    let count = usize::try_from(i64::from(a.w) * i64::from(a.h))
-        .map_err(|_| invalid("depth size overflow"))?;
+    let format = rendertexture::msaa::Depth::target(e, id)?;
+    let count = rendertexture::sample_len(a.w as u32, a.h as u32, 1)?;
     let mut z_values = Vec::new();
     z_values
         .try_reserve_exact(count)
         .map_err(|_| invalid("depth allocation failed"))?;
-    z_values.resize(count, z);
+    z_values.resize(count, format.raster_forward(z));
     rendertexture::clear_color(e, id, rgba)?;
     // Native keeps the resolved RT selected after EndRenderPass, not the
     // previous binding. Both color/depth are real storage, not queue flags.
@@ -252,7 +252,22 @@ fn installed_ec_2017_srp_single_sample_render_pass_uses_real_buffers() -> anyhow
     let camera = e.world()?.wrapper(camera)?;
     let ty = "CryLegacyPassFixture";
     vm.invoke_static(fixture, ty, "Configure", &[])?;
-    for mode in 0..4 {
+    // Preserve the original four cases and exercise the exact midpoint
+    // where increasing device Z rounds in the opposite direction to D3D.
+    for (mode, bits, clear, expected) in [
+        (0, 24, 0.625, 0.625),
+        (1, 24, 0.625, 0.625),
+        (0, 16, 0.5, 32_768. / 65_535.),
+        (0, 24, 0.5, 8_388_608. / 16_777_215.),
+        (2, 24, 0.625, 0.625),
+        (3, 24, 0.625, 0.625),
+    ] {
+        vm.invoke_static(
+            fixture,
+            ty,
+            "SetDepth",
+            &[Value::I32(bits), Value::F32(clear)],
+        )?;
         let managed = vm.invoke_static(fixture, ty, "Run", &[camera.clone(), Value::I32(mode)]);
         let id = |vm: &mut Runtime, name| -> anyhow::Result<i32> {
             let v = vm.invoke_static(fixture, ty, name, &[])?.unwrap();
@@ -306,7 +321,11 @@ fn installed_ec_2017_srp_single_sample_render_pass_uses_real_buffers() -> anyhow
         );
         assert!(gfx.textures[&prior].rgba.iter().all(|x| *x == 0));
         if mode == 0 {
-            assert_eq!(gfx.offscreen_depth[&target], vec![0.625; 512]);
+            assert_eq!(
+                gfx.offscreen_depth[&target],
+                vec![expected; 512],
+                "D{bits} clear"
+            );
         } else {
             assert!(!gfx.offscreen_depth.contains_key(&target));
         }

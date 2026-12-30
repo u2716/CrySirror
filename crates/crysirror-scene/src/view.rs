@@ -27,9 +27,51 @@ fn sun_lux() -> f32 {
     3.
 }
 
+/// Direct sun response, independent of the sky or baked illumination.
+/// The optional caster override separates shadow and receiver layers.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SunFilter {
+    pub object_mask: u32,
+    /// Override direct receivers without changing the shadow caster set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_object_mask: Option<u32>,
+    pub rendering_mask: u32,
+    pub shadow_rendering_mask: Option<u32>,
+    pub diffuse: bool,
+    pub specular: bool,
+}
+
+impl Default for SunFilter {
+    fn default() -> Self {
+        Self {
+            object_mask: u32::MAX,
+            receiver_object_mask: None,
+            rendering_mask: u32::MAX,
+            shadow_rendering_mask: None,
+            diffuse: true,
+            specular: true,
+        }
+    }
+}
+
+impl SunFilter {
+    pub fn receives(self, layers: [u32; 2]) -> bool {
+        self.receiver_object_mask.unwrap_or(self.object_mask) & layers[0] != 0
+            && self.rendering_mask & layers[1] != 0
+    }
+
+    pub fn casts(self, layers: [u32; 2]) -> bool {
+        self.object_mask & layers[0] != 0
+            && self.shadow_rendering_mask.unwrap_or(self.rendering_mask) & layers[1] != 0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SunFilter>,
     /// Direction the light travels (world space).
     #[serde(default = "sun_dir")]
     pub direction: [f32; 3],
@@ -39,6 +81,16 @@ pub struct Sun {
     /// Illuminance (lux-like renderer units).
     #[serde(default = "sun_lux")]
     pub intensity: f32,
+    /// Minimum GGX alpha for direct specular lighting from this source.
+    /// Independent of the shadow-ray disc and the material's IBL roughness.
+    #[serde(default)]
+    pub direct_min_roughness: f32,
+    /// RGBA channel of this sun's baked visibility on each receiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowmask_channel: Option<u8>,
+    /// Limit realtime shadow casters to objects without a baked lightmap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadowmask_non_lightmapped_only: bool,
     /// Cast shadows (cascades or virtual shadow maps).
     #[serde(default = "yes")]
     pub shadows: bool,
@@ -52,18 +104,53 @@ pub struct Sun {
     #[serde(default)]
     pub angular_diameter_degrees: f32,
 }
+#[test]
+fn direct_sun_roughness_is_bounded_and_independent_of_shadow_radius() {
+    let mut env = Environment::default();
+    let legacy: Sun = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.direct_min_roughness, 0.);
+    for value in [0., 0.25, 1., -0.01, 1.01, f32::NAN, f32::INFINITY] {
+        env.sun = Some(Sun { direct_min_roughness: value, ..legacy.clone() });
+        assert_eq!(env.validate().is_ok(), (0.0..=1.).contains(&value));
+    }
+}
+
+#[test]
+fn sun_receivers_and_casters_are_independent() {
+    let unrestricted: Sun = serde_json::from_str("{}").unwrap();
+    assert!(unrestricted.filter.is_none());
+    let sun: Sun = serde_json::from_str(r#"{"filter":{"object_mask":2,"rendering_mask":4,"shadow_rendering_mask":8,"specular":false}}"#).unwrap();
+    let f = sun.filter.unwrap();
+    assert!(f.diffuse && !f.specular);
+    assert!(f.receives([2,4]) && !f.casts([2,4]));
+    assert!(!f.receives([2,8]) && f.casts([2,8]));
+    assert!(!f.receives([1,12]) && !f.casts([1,12]));
+    let split = SunFilter { receiver_object_mask: Some(1), ..f };
+    assert!(split.receives([1,4]) && !split.receives([2,4]));
+    assert!(!split.receives([1,8]) && !split.casts([1,8]) && split.casts([2,8]));
+    assert_eq!(serde_json::from_str::<SunFilter>(&serde_json::to_string(&split).unwrap()).unwrap(), split);
+    assert_eq!(serde_json::from_str::<Sun>(&serde_json::to_string(&sun).unwrap()).unwrap(), sun);
+}
+
 fn yes() -> bool {
     true
+}
+fn is_true(v: &bool) -> bool {
+    *v
 }
 impl Default for Sun {
     fn default() -> Self {
         Self {
+            filter: None,
             direction: sun_dir(),
             color: white3(),
             intensity: sun_lux(),
             shadows: true,
             shadow_strength: 1.,
             angular_diameter_degrees: 0.,
+            direct_min_roughness: 0.,
+            shadowmask_channel: None,
+            shadowmask_non_lightmapped_only: false,
         }
     }
 }
@@ -518,10 +605,19 @@ fn filmic_white() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColorGrading {
+    /// Screen-space adjustment after the camera curve, in linear light.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_adjustment: Option<DisplayAdjustment>,
     /// Fraction of exposed scene luminance to mix in *before* RGB gain/lift.
     /// Independent from the post-filter saturation; zero is neutral.
     #[serde(default)]
     pub pre_filter_desaturation: f32,
+    /// Linear channel gains blended by luminance, before global saturation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bands: Option<LuminanceBands>,
+    /// Apply contrast in Alexa LogC before the color filter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_contrast: bool,
     /// Linear-HDR lift after the colour filter and before contrast/tonemapping.
     #[serde(default)]
     pub color_offset: [f32; 3],
@@ -533,9 +629,37 @@ pub struct ColorGrading {
     pub saturation: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuminanceBands {
+    pub shadows: [f32; 3],
+    pub midtones: [f32; 3],
+    pub highlights: [f32; 3],
+    /// Shadow start/end followed by highlight start/end.
+    pub limits: [f32; 4],
+}
+
+/// Optional final full-screen colour pass. The source stays HDR until this
+/// pass when the camera has no tone curve. All coefficients are pre-blended.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayAdjustment {
+    /// Enable an ACES fit with this linear input multiplier.
+    pub aces_exposure: Option<f32>,
+    /// Brightness, contrast, adaptive saturation and colour separation.
+    pub boost: [f32; 4],
+    /// Blend and intensity.
+    pub hard_light: [f32; 2],
+    pub dither: f32,
+    /// Strength, depth threshold, magnitude limit, luma relaxation.
+    pub sharpen: [f32; 4],
+    /// Min/max normalized eye depth and falloff.
+    pub depth_range: [f32; 3],
+}
+
 impl Default for ColorGrading {
     fn default() -> Self {
-        Self { pre_filter_desaturation:0., color_filter: [1.; 3], color_offset: [0.;3], contrast: 1., saturation: 1. }
+        Self { display_adjustment:None, log_contrast:false, bands:None, pre_filter_desaturation:0., color_filter: [1.; 3], color_offset: [0.;3], contrast: 1., saturation: 1. }
     }
 }
 
@@ -632,6 +756,45 @@ impl NativeSunAtlas {
     }
 }
 
+/// World-space search radius and fraction of screen occlusion applied to direct lighting.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AmbientOcclusionSettings {
+    pub radius: f32,
+    pub direct_lighting_strength: f32,
+}
+
+/// Contact shadows traced against opaque camera depth.
+/// Distances are in scene units. Bias and thickness use HDRP slider units.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactShadows {
+    /// Legacy settings affected the sun. Point and spot lights opt in separately.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub directional: bool,
+    pub length: f32,
+    pub opacity: f32,
+    pub distance_scale_factor: f32,
+    pub max_distance: f32,
+    pub min_distance: f32,
+    pub fade_distance: f32,
+    pub fade_in_distance: f32,
+    pub ray_bias: f32,
+    pub thickness_scale: f32,
+    pub sample_count: u32,
+}
+
+impl ContactShadows {
+    fn valid(&self) -> bool {
+        [self.length, self.opacity, self.distance_scale_factor, self.ray_bias]
+            .into_iter().all(|x| (0.0..=1.).contains(&x))
+            && [self.max_distance, self.min_distance, self.fade_distance, self.fade_in_distance]
+                .into_iter().all(|x| x.is_finite() && x >= 0.)
+            && (0.02..=1.).contains(&self.thickness_scale)
+            && (4..=64).contains(&self.sample_count)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Environment {
@@ -701,6 +864,8 @@ pub struct Environment {
     /// Directional sun light; `null` for none.
     #[serde(default)]
     pub sun: Option<Sun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_shadows: Option<ContactShadows>,
     /// Key light of toon materials (direction, colour, intensity; shadow
     /// fields unused), for scenes that light characters apart from the world
     /// (Unity per-layer character lights). `null` lights them with the sun;
@@ -761,12 +926,22 @@ pub struct Environment {
     /// Screen-space ambient occlusion strength (0 disables).
     #[serde(default = "ao")]
     pub ambient_occlusion: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_occlusion_settings: Option<AmbientOcclusionSettings>,
     /// Temporal anti-aliasing (jittered projection + reprojection).
     #[serde(default = "yes")]
     pub temporal_aa: bool,
-    /// Post-tonemap SMAA 1x on the world only. 0 low, 1 medium, 2 high.
+    /// Include blended world surfaces in the temporal history. Screen UI
+    /// remains outside the world pass. Disabled for opaque-only pipelines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporal_transparency: bool,
+    /// SMAA 1x on the world only. 0 low, 1 medium, 2 high.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smaa: Option<u8>,
+    /// Filter the linear HDR image before bloom and grading. The default
+    /// retains post-tonemap SMAA for clients using the display-space pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smaa_before_post: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raster_quality: Option<RasterQuality>,
     /// Maximum distance covered by the cascaded sun shadows.
@@ -814,7 +989,7 @@ pub struct ColorLut {
     pub contribution: f32,
 }
 
-/// Additive HDR bloom with an absolute linear threshold and knee width.
+/// HDR bloom with an absolute linear threshold and knee width.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Glow {
@@ -822,6 +997,23 @@ pub struct Glow {
     pub knee: f32,
     pub clamp: f32,
     pub gain: [f32; 3],
+    /// Share of the wider blur mixed into each level on the way up, 0 to 1.
+    /// Without it the levels add up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scatter: Option<f32>,
+    /// When present, the halo redistributes existing light. Other pipelines
+    /// add the halo to the source and keep their scene-linear threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribution: Option<BloomRedistribution>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BloomRedistribution {
+    /// Untinted share of source highlights transferred to the blur.
+    pub intensity: f32,
+    /// Multiplier before the threshold, excluding output color grading.
+    pub pre_exposure: f32,
 }
 
 /// Source contract of the original ordinary title's HDR RGB halo.
@@ -872,6 +1064,7 @@ impl Default for Environment {
             output_transfer: OutputTransfer::default(),
             show_sky: true,
             sun: Some(Sun::default()),
+            contact_shadows: None,
             toon_light: None,
             toon_light_camera: false,
             ambient: None,
@@ -887,8 +1080,11 @@ impl Default for Environment {
             vignette: None,
             bloom: bloom(),
             ambient_occlusion: ao(),
+            ambient_occlusion_settings: None,
             temporal_aa: true,
             smaa: None,
+            temporal_transparency: false,
+            smaa_before_post: false,
             raster_quality: None,
             shadow_distance: shadow_distance(),
             fog: None,
@@ -934,7 +1130,11 @@ impl Environment {
         }
         if let Some(b) = self.glow {
             ensure!([b.threshold, b.knee, b.clamp].iter().chain(&b.gain)
-                .all(|x| (0.0..=65504.0).contains(x)), "invalid glow");
+                .all(|x| (0.0..=65504.0).contains(x))
+                && b.scatter.is_none_or(|s| (0.0..=1.).contains(&s))
+                && b.redistribution.is_none_or(|r| b.scatter.is_some() && b.knee > 0.
+                    && (0.0..=1.).contains(&r.intensity)
+                    && (2f32.powi(-20)..=2f32.powi(20)).contains(&r.pre_exposure)), "invalid glow");
         }
         if let Some(v) = self.vignette {
             ensure!(v.center.iter().all(|x| x.is_finite())
@@ -944,6 +1144,18 @@ impl Environment {
         }
         if let Some(g) = &self.grading {
             let r = |x: f32, a: f32, b: f32| x.is_finite() && (a..=b).contains(&x);
+            if let Some(a) = g.display_adjustment {
+                ensure!(a.aces_exposure.is_none_or(|x| r(x, 0., 65504.))
+                    && a.boost.iter().all(|&x| r(x, -65504., 65504.))
+                    && r(a.hard_light[0], 0., 1.) && r(a.hard_light[1], 0., 65504.)
+                    && r(a.dither, 0., 1.) && a.sharpen.iter().all(|&x| r(x, 0., 65504.))
+                    && a.depth_range.iter().all(|&x| r(x, 0., 65504.)),
+                    "invalid display adjustment");
+            }
+            if let Some(b) = g.bands {
+                ensure!(b.shadows.iter().chain(&b.midtones).chain(&b.highlights)
+                    .chain(&b.limits).all(|x| r(*x, 0., 65504.)), "invalid luminance bands");
+            }
             ensure!(g.color_filter.iter().all(|c| r(*c, 0., 16.)) && g.color_offset.iter().all(|c| c.is_finite()) && r(g.pre_filter_desaturation,0.,1.) && r(g.contrast, 0., 4.) && r(g.saturation, 0., 4.), "colour grading range");
         }
         ensure!(
@@ -1002,6 +1214,11 @@ impl Environment {
         if let Some(v) = &self.virtual_shadows {
             v.validate()?;
         }
+        if let Some(a) = self.ambient_occlusion_settings {
+            ensure!((0.25..=5.).contains(&a.radius) && (0.0..=1.).contains(&a.direct_lighting_strength),
+                "invalid screen-space ambient occlusion settings");
+        }
+        ensure!(self.contact_shadows.as_ref().is_none_or(ContactShadows::valid), "invalid contact shadows");
         if let Some(s) = &self.sun {
             ensure!(
                 finite(&s.direction)
@@ -1011,6 +1228,8 @@ impl Environment {
                     && s.intensity.is_finite()
                     && (0.0..=100_000.).contains(&s.intensity)
                     && (0.0..=10.).contains(&s.angular_diameter_degrees)
+                    && (0.0..=1.).contains(&s.direct_min_roughness)
+                    && s.shadowmask_channel.is_none_or(|c| c < 4)
                     && (0.0..=1.).contains(&s.shadow_strength),
                 "invalid sun"
             );
@@ -1106,7 +1325,10 @@ pub enum PbrDrawable {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct PbrInstance {
+    pub light_layers: [u32; 2],
     pub diffuse_probe: Option<Box<[[f32; 3]; 9]>>,
+    /// Interpolated RGBA visibility for lights with assigned mask channels.
+    pub probe_occlusion: Option<[f32; 4]>,
     pub material: Option<(u32, crate::material::MaterialSpec)>,
     /// Stable identity across frames (client << 32 | entity id; static
     /// project meshes use the high bit), used for motion vectors.
@@ -1124,11 +1346,19 @@ pub struct ParticleEmitter {
 /// A local light resolved to world space for the renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PbrLight {
+    pub shadow_strength: f32,
+    pub shadow_rendering_mask: Option<u32>,
+    pub shadow_frustum: Option<crate::components::ShadowFrustum>,
+    pub response: crate::components::LightResponse,
+    pub attenuation_radius: f32,
+    pub projection: crate::components::SpotProjection,
+    pub light_layers: [u32; 2],
+    pub area_luminance: bool,
     pub key: u64,
     pub position: [f32; 3],
     /// Unit emission axis (spot/rect), world space.
     pub direction: [f32; 3],
-    /// Rect light half-extent axes (world space, scaled), zero otherwise.
+    /// Rect or projector half-extent axes at unit depth, zero otherwise.
     pub right: [f32; 3],
     pub up: [f32; 3],
     /// Linear color × candela.
@@ -1158,6 +1388,8 @@ pub struct PbrScene {
     pub lights: Vec<PbrLight>,
     pub probes: Vec<PbrProbe>,
     pub volumes: Vec<PbrVolume>,
+    /// Data program draws share, by client and block.
+    pub program_blocks: std::collections::BTreeMap<(u32, u32), std::sync::Arc<Vec<u32>>>,
 }
 /// Irradiance volume in world space (ADR 0028).
 #[derive(Clone, Debug, PartialEq)]
@@ -1178,6 +1410,7 @@ pub struct PbrProbe {
     /// (owning client, equirect .hdr asset) of an authored probe.
     pub source: Option<(u32, String)>,
     pub parallax: bool,
+    pub influence: Option<crate::components::ReflectionInfluence>,
 }
 
 impl World {
@@ -1222,7 +1455,9 @@ impl World {
                     scale: m.scale,
                 };
                 instances.push(PbrInstance {
+                    light_layers: [u32::MAX; 2],
                     diffuse_probe: None,
+                    probe_occlusion: None,
                     material: None,
                     key: (1u64 << 63) | mi as u64,
                     drawable: PbrDrawable::Triangles {
@@ -1281,6 +1516,7 @@ impl World {
                         revision: p.revision,
                         source: p.source.clone().map(|s| (client, s)),
                         parallax: p.parallax,
+                        influence: p.influence,
                     });
                 }
                 if let Some(l) = spec
@@ -1298,21 +1534,36 @@ impl World {
                         crate::components::LightShape::Rect { size } => {
                             [size[0] * 0.5, size[1] * 0.5]
                         }
+                        crate::components::LightShape::Spot { outer_degrees, .. } => l.projection.half_extents(outer_degrees),
                         _ => [0.; 2],
+                    };
+                    let up_size = if l.shadow_frustum.is_some() && matches!(l.shape, crate::components::LightShape::Spot { .. })
+                        && l.projection == crate::components::SpotProjection::Cone {
+                        1. // retain authored roll for the square shadow view
+                    } else {
+                        half[1]
                     };
                     let direction = axis(-Vec3::Z).normalize_or(-Vec3::Y);
                     let cd = l.candela();
                     lights.push(PbrLight {
+                        light_layers: spec.light_layers.unwrap_or([u32::MAX; 2]),
+                        area_luminance: l.units == crate::components::LightUnits::Nits,
                         key: (u64::from(client) << 32) | u64::from(id),
                         position: m.transform_point3(Vec3::ZERO).to_array(),
                         direction: direction.to_array(),
                         right: (axis(Vec3::X).normalize_or_zero() * half[0]).to_array(),
-                        up: (axis(Vec3::Y).normalize_or_zero() * half[1]).to_array(),
+                        up: (axis(Vec3::Y).normalize_or_zero() * up_size).to_array(),
                         intensity: l.color.map(|c| c * cd),
                         range: l.range,
                         shape: l.shape,
                         falloff: l.falloff,
-                        shadows: l.shadows,
+                        shadows: l.shadows && l.shadow_strength > 0.,
+                        shadow_strength: l.shadow_strength,
+                        shadow_rendering_mask: l.shadow_rendering_mask,
+                        shadow_frustum: l.shadow_frustum,
+                        response: l.response,
+                        attenuation_radius: l.attenuation_radius,
+                        projection: l.projection,
                         source_radius: l.source_radius * m.transform_vector3(Vec3::X).length(),
                     });
                 }
@@ -1400,7 +1651,9 @@ impl World {
                     }
                 }
                 instances.push(PbrInstance {
+                    light_layers: spec.light_layers.unwrap_or([u32::MAX; 2]),
                     diffuse_probe: spec.diffuse_probe.clone(),
+                    probe_occlusion: spec.probe_occlusion,
                     material: material.map(|m| (client, m)),
                     key: (u64::from(client) << 32) | u64::from(id),
                     drawable,
@@ -1422,6 +1675,7 @@ impl World {
             lights,
             probes,
             volumes,
+            program_blocks: self.program_blocks(),
         }))
     }
 }
@@ -1429,6 +1683,99 @@ impl World {
 #[cfg(test)]
 mod ray_lighting_tests {
     use super::*;
+
+    #[test]
+    fn contact_shadows_legacy_sun_default_and_explicit_local_only_roundtrip() -> Result<()> {
+        let mut settings: ContactShadows = serde_json::from_str(r#"{
+            "length":0.2,"opacity":1,"distance_scale_factor":0.5,
+            "max_distance":12,"min_distance":0,"fade_distance":4,"fade_in_distance":0,
+            "ray_bias":0.1,"thickness_scale":0.5,"sample_count":16
+        }"#)?;
+        assert!(settings.directional && settings.valid());
+        assert!(serde_json::to_value(settings)?.get("directional").is_none());
+        settings.directional = false;
+        let mut env = Environment { sun: None, contact_shadows: Some(settings), ..Default::default() };
+        env.validate()?;
+        let encoded = serde_json::to_value(&env)?;
+        assert_eq!(encoded["contact_shadows"]["directional"], false);
+        let read: Environment = serde_json::from_value(encoded)?;
+        assert_eq!(read.contact_shadows, Some(settings));
+        env.contact_shadows.as_mut().unwrap().sample_count = 3;
+        assert!(env.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shadowmask_channels_default_to_absent_and_validate_rgba() -> Result<()> {
+        use crate::components::LightResponse;
+        let mut light = crate::components::LightSpec::default();
+        let mut env = Environment::default();
+        let mut sun: Sun = serde_json::from_str("{}")?;
+        let mut response: LightResponse = serde_json::from_str("{}")?;
+        for legacy in [serde_json::to_value(&sun)?, serde_json::to_value(response)?] {
+            assert!(legacy.get("shadowmask_channel").is_none());
+            assert!(legacy.get("shadowmask_non_lightmapped_only").is_none());
+        }
+        assert_eq!(response, LightResponse::default());
+        assert!(sun.shadowmask_channel.is_none() && !sun.shadowmask_non_lightmapped_only);
+        for channel in [0, 1, 2, 3, 4, 255] {
+            response.shadowmask_channel = Some(channel);
+            light.response = response;
+            sun.shadowmask_channel = Some(channel);
+            env.sun = Some(sun.clone());
+            assert_eq!(light.validate().is_ok(), channel <= 3);
+            assert_eq!(env.validate().is_ok(), channel <= 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shadowmask_probe_updates_survive_extraction_and_reject_bad_batches() -> Result<()> {
+        use crate::{EntitySpec, WorldCommand as C};
+        use crysirror_core::state::ClientId;
+        let owner = ClientId(1);
+        let mut w = World::default();
+        let entity: EntitySpec = serde_json::from_str(r#"{
+            "id":1,"name":"receiver","geometry":{"kind":"cube"},
+            "light":{"response":{"shadowmask_channel":3,"shadowmask_non_lightmapped_only":true}}
+        }"#)?;
+        assert!(serde_json::to_value(&entity)?.get("probe_occlusion").is_none());
+        let mut env = Environment::default();
+        env.sun = Some(serde_json::from_str(
+            r#"{"shadowmask_channel":0,"shadowmask_non_lightmapped_only":true}"#,
+        )?);
+        w.apply_batch(owner, &[
+            C::Spawn { entity }, C::SetEnvironment { environment: env },
+            C::SetDiffuseProbe { id: 1, probe: Some(Box::new([[0.5; 3]; 9])) },
+            serde_json::from_str(r#"{"op":"set_probe_occlusion","id":1,"occlusion":[0,0.25,0.75,1]}"#)?,
+        ])?;
+        let mut w: World = serde_json::from_slice(&serde_json::to_vec(&w)?)?;
+        let scene = w.pbr_scene(None)?.unwrap();
+        let sun = scene.environment.sun.unwrap();
+        assert_eq!(sun.shadowmask_channel, Some(0));
+        assert!(sun.shadowmask_non_lightmapped_only);
+        assert_eq!(scene.lights[0].response.shadowmask_channel, Some(3));
+        assert!(scene.lights[0].response.shadowmask_non_lightmapped_only);
+        let mask = Some([0., 0.25, 0.75, 1.]);
+        assert_eq!(scene.instances[0].probe_occlusion, mask);
+        let handle = w.handle(owner, 1)?;
+        for bad in [-0.01, 1.01, f32::INFINITY, f32::NAN] {
+            let update = C::SetProbeOcclusion { id: 1, occlusion: Some([1., bad, 1., 1.]) };
+            assert!(w.apply_batch(owner, &[C::SetVisible { id: 1, visible: false }, update]).is_err());
+            assert!(w.entity(handle)?.visible);
+            assert_eq!(w.entity(handle)?.probe_occlusion, mask);
+        }
+        let clear = C::SetProbeOcclusion { id: 1, occlusion: None };
+        let json = serde_json::to_value(&clear)?;
+        assert!(json.get("occlusion").is_none());
+        assert!(w.apply_batch(ClientId(2), &[clear]).is_err());
+        w.apply_batch(owner, &[serde_json::from_value(json)?])?;
+        let draw = w.pbr_scene(None)?.unwrap().instances.remove(0);
+        assert!(draw.probe_occlusion.is_none());
+        assert_eq!(draw.diffuse_probe.as_deref(), Some(&[[0.5; 3]; 9]));
+        Ok(())
+    }
+
     #[test]
     fn native_ray_budgets_are_defaulted_and_bounded() {
         let g: RayTracedGi = serde_json::from_str("{}").unwrap();

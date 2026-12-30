@@ -3,7 +3,8 @@
 //!
 //! The Windows player runs these as online services. This player sends no
 //! telemetry and fetches no remote configuration: event, transaction and
-//! continuous-event calls return `AnalyticsResult.UnsupportedPlatform` (7),
+//! continuous-event calls with a result return `AnalyticsResult.UnsupportedPlatform` (7),
+//! earlier void calls configure local collectors while the session is stopped,
 //! the session is stopped with id/count/elapsed 0, and remote settings are
 //! an empty configuration that was never updated from a server (every
 //! getter returns its default). Flags games set (enabled, device stats,
@@ -14,6 +15,9 @@ use crate::native::math::{bool_arg, boolean};
 use crate::native::{R, Shared, host, text};
 use crysirror_dotnet::clr::{Runtime, Value};
 use std::collections::HashMap;
+
+mod remote_maps;
+mod continuous;
 
 const UNSUPPORTED: i32 = 7;
 
@@ -86,6 +90,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
 
     // ---- Continuous events ----
     const CE: &str = "UnityEngine.Analytics.ContinuousEvent";
+    continuous::install(vm, e);
     on(vm, e, CE, &["InternalRegisterCollector"], 3, true, |_, _, _| unsupported());
     on(vm, e, CE, &["InternalSetCustomEventHistogramThresholds"], 4, true, |_, _, _| unsupported());
     on(vm, e, CE, &["InternalConfigureCustomEvent"], 5, true, |_, _, _| unsupported());
@@ -192,12 +197,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     // GetSafeTopMap never yields a map, so only null handles exist; a null
     // map answers each read with the caller's default or an empty value.
     const RH: &str = "UnityEngine.RemoteConfigSettingsHelper";
-    fn null_map(a: &Value) -> R<()> {
-        match a.as_native_int()? {
-            0 => Ok(()),
-            ptr => Err(crate::native::host(format!("remote config map {ptr:#x} was never issued"))),
-        }
-    }
+    use remote_maps::null_map;
+    remote_maps::install(vm, e);
     on(vm, e, RH, &["GetSafeMap", "GetSafeArray"], 2, true, |_, _, a| { null_map(&a[0])?; Ok(Some(Value::NativeInt(0))) });
     on(vm, e, RH, &["GetSafeArrayArray", "GetSafeArrayMap"], 2, true, |_, _, a| { null_map(&a[0])?; Ok(Some(Value::NativeInt(0))) });
     on(vm, e, RH, &["GetSafeArraySize"], 1, true, |_, _, a| { null_map(&a[0])?; Ok(Some(Value::I64(0))) });
@@ -209,11 +210,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, RH, &["GetSafeNumber", "GetSafeFloat", "GetSafeBool"], 3, true, |_, _, a| { null_map(&a[0])?; Ok(Some(a[2].clone())) });
     // The default is converted to a UTF-8 C string and back: null becomes
     // empty and an embedded NUL ends it.
-    on(vm, e, RH, &["GetSafeStringValue"], 3, true, |e, vm, a| {
-        null_map(&a[0])?;
-        let value = if a[2].is_null() { String::new() } else { crate::native::text(vm, &a[2])? };
-        e.string(vm, value.split('\0').next().unwrap_or_default())
-    });
+    on(vm, e, RH, &["GetSafeStringValue"], 3, true, remote_maps::string_value);
     on(vm, e, RH, &["GetSafeMapKeys"], 1, true, |_, vm, a| {
         null_map(&a[0])?;
         Ok(Some(crate::player_bindings::string_array(vm, std::iter::empty())?))

@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod native;
+mod never7;
 mod system;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -41,11 +42,25 @@ const MAX_THREADS: usize = 8192;
 const TURN: usize = 10_000;
 /// Which script slot an address belongs to is kept above its offset.
 const SLOT_SHIFT: u32 = 24;
-const SAVE: &[u8; 8] = b"KIDSAVE\x07";
+const SAVE: &[u8; 8] = b"KIDSAVE\x08";
+const PREVIOUS_SAVE: &[u8; 8] = b"KIDSAVE\x07";
 const PROGRESS: &[u8; 8] = b"KIDPROG\x03";
 
 /// Where scenario files come from.
 pub trait Scripts {
+    /// Optional SCRIP-400 entry points in the current asset root.
+    fn append_entries(&self) -> &[String] {
+        &[]
+    }
+    /// Track or scene captions from the installed edition's string table.
+    fn caption(&self, _scene: bool, _index: usize, _encoding: Encoding) -> Result<String> {
+        anyhow::bail!("KID caption table unavailable")
+    }
+    /// Read-only credit rows in the installed Windows release, with centering.
+    fn credit_rows(&self, _ending: usize, _encoding: Encoding) -> Result<Vec<(String, bool)>> {
+        anyhow::bail!("KID ending credits need the installed program's resource table")
+    }
+
     /// Reads a scenario file by the name scripts use, without extension.
     fn script(&self, name: &str) -> Result<Vec<u8>>;
 
@@ -103,6 +118,8 @@ pub enum Stop {
 /// Sound and unlock requests since the last [`Machine::take_events`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    Score([i32; 2]),
+    MovieClose,
     /// Volumes go from 0 to 100.
     Music {
         track: i32,
@@ -197,7 +214,8 @@ struct Thread {
     slot: i32,
     script: Arc<Script>,
     at: Position,
-    calls: Vec<Position>,
+    // Saves before version 8 only retained the script name.
+    calls: Vec<(Option<i32>, Position)>,
     vars: BTreeMap<i32, i32>,
     /// The value that cases compare with.
     register: i32,
@@ -260,6 +278,12 @@ pub struct Progress {
 }
 
 pub struct Machine {
+    // Startup runs synchronously until a child first yields. Limit just
+    // this nesting, independently of the number of live script threads.
+    startup_depth: usize,
+    pub(crate) native_store: Option<Arc<dyn crate::player::Store + Send + Sync>>,
+    pub(crate) checkpoint: Option<Vec<u8>>,
+    pub(crate) restore_slot: Option<usize>,
     pub profile: &'static Profile,
     pub encoding: Encoding,
     pub lenient: bool,
@@ -338,6 +362,49 @@ impl State {
             .with_context(|| format!("KID script slot {slot} is empty"))
     }
 
+    // Resolve an encoded script address before adding the offset. Carry
+    // into another slot must never turn an invalid access into a valid one.
+    fn script_address(&self, base: i32, delta: i64) -> Result<(i32, &str, &Arc<Script>, usize)> {
+        let offset = usize::try_from(i64::from(base & ((1 << SLOT_SHIFT) - 1)) + delta)?;
+        ensure!(offset < 1 << SLOT_SHIFT, "KID offset outside script slot");
+        match base >> SLOT_SHIFT {
+            0 => Ok((self.run.slot, &self.run.at.script, &self.run.script, offset)),
+            encoded => {
+                let (name, script) = self.slot(encoded - 1)?;
+                Ok((encoded - 1, name, script, offset))
+            }
+        }
+    }
+
+    fn read_word(&self, base: i32, delta: i64) -> Result<i32> {
+        let (_, _, script, offset) = self.script_address(base, delta)?;
+        script.number(offset)
+    }
+
+    // Ever17 0x401fff / 0x402018: both stores target a 32-bit cell.
+    // All threads using one loaded slot must see the same private copy.
+    fn write_word(&mut self, base: i32, delta: i64, value: i32) -> Result<()> {
+        let (slot, name, script, offset) = self.script_address(base, delta)?;
+        let name = name.to_owned();
+        let mut script = script.clone();
+        Arc::make_mut(&mut script).write_number(offset, value)?;
+        self.replace_script(slot, &name, script);
+        Ok(())
+    }
+
+    fn replace_script(&mut self, slot: i32, name: &str, script: Arc<Script>) {
+        if let Some((key, loaded)) = self.loaded.get_mut(&slot)
+            && key == name
+        {
+            *loaded = script.clone();
+        }
+        for thread in std::iter::once(&mut self.run).chain(&mut self.others) {
+            if thread.slot == slot && thread.at.script == name {
+                thread.script = script.clone();
+            }
+        }
+    }
+
     fn guess(&mut self, value: Option<i32>, what: String) -> Result<i32> {
         if let Some(value) = value {
             return Ok(value);
@@ -369,7 +436,12 @@ impl Memory for State {
                 let value = self.other(thread.wrapping_neg())?.load(address);
                 self.guess(value, format!("KID thread variable {address}"))
             }
-            Space::Remote(start) => self.number(start.wrapping_add(address.wrapping_mul(4))),
+            Space::Remote(start) => self.read_word(start, i64::from(address) * 4),
+            Space::ByteOffset(handle) if handle < 0 => {
+                ensure!(address % 4 == 0, "unaligned KID thread field");
+                self.load(Space::Remote(handle), address / 4)
+            }
+            Space::ByteOffset(start) => self.read_word(start, i64::from(address)),
         }
     }
 
@@ -393,8 +465,15 @@ impl Memory for State {
                 }
             }
             Space::Thread => self.run.store(address, value)?,
+            Space::ByteOffset(handle) if handle < 0 => {
+                ensure!(address % 4 == 0, "unaligned KID thread field");
+                self.store(Space::Remote(handle), address / 4, value)?;
+            }
+            Space::ByteOffset(start) => self.write_word(start, i64::from(address), value)?,
+            Space::Remote(start) if start >= 0 => {
+                self.write_word(start, i64::from(address) * 4, value)?
+            }
             Space::Remote(thread) => {
-                ensure!(thread < 0, "KID script data cannot be written");
                 self.other(thread.wrapping_neg())?.store(address, value)?;
             }
         }
@@ -413,13 +492,7 @@ impl Memory for State {
     }
 
     fn number(&mut self, address: i32) -> Result<i32> {
-        match address >> SLOT_SHIFT {
-            0 => self.run.script.number(usize::try_from(address)?),
-            slot => {
-                let offset = address & ((1 << SLOT_SHIFT) - 1);
-                self.slot(slot - 1)?.1.number(usize::try_from(offset)?)
-            }
-        }
+        self.read_word(address, 0)
     }
 
     fn random(&mut self, limit: i32) -> Result<i32> {
@@ -527,8 +600,7 @@ impl Machine {
         Self::starting(profile, profile.start, scripts, seed)
     }
 
-    /// Starts with another script. The games themselves begin with `startup`, which this
-    /// crate does not understand yet.
+    /// Starts with a chosen scenario. Use [`Machine::program`] for the original startup sequence.
     pub fn starting(
         profile: &'static Profile,
         start: &str,
@@ -558,6 +630,10 @@ impl Machine {
             loaded.insert(1, system);
         }
         Ok(Self {
+            startup_depth: 0,
+            native_store: None,
+            checkpoint: None,
+            restore_slot: None,
             profile,
             encoding: Encoding::default(),
             lenient: false,
@@ -657,6 +733,10 @@ impl Machine {
     }
 
     /// The open choice.
+    pub(crate) fn in_conversation(&self) -> bool {
+        self.state.talk.is_some()
+    }
+
     pub fn choice(&self) -> Option<&Choice> {
         self.state
             .choice
@@ -797,6 +877,12 @@ impl Machine {
         !self.state.others.is_empty() || self.state.run.flags() & flag::SECOND != 0
     }
 
+    // Story scripts can enter the same audio waits as the startup threads.
+    pub(crate) fn needs_tick(&self) -> bool {
+        let program = &self.state.native.program;
+        self.has_threads() || program.sound_fade != 0 || program.voice_fade != 0
+    }
+
     /// `0x4270e0`: everything starts again from `startup`; what outlives a
     /// playthrough stays.
     fn restart(&mut self, scripts: &dyn Scripts) -> Result<()> {
@@ -826,9 +912,7 @@ impl Machine {
         let priority = |thread: &Thread| thread.vars.get(&field::PRIORITY).copied().unwrap_or(0);
         order.sort_by_key(|thread| (priority(thread), thread.group, thread.id));
         let order: Vec<_> = order.iter().map(|thread| thread.id).collect();
-        if self.program {
-            self.program_tick();
-        }
+        self.program_tick();
         let mut result = order.into_iter().try_for_each(|id| self.turn(id, scripts));
         if result.is_ok() && self.state.ready(&self.state.run) {
             result = self.second_program(scripts);
@@ -908,6 +992,7 @@ impl Machine {
         scripts: &dyn Scripts,
     ) -> Result<()> {
         let state = &mut self.state;
+        ensure!(self.startup_depth < 32, "KID nested thread startup limit");
         ensure!(state.others.len() + 1 < MAX_THREADS, "too many KID threads");
         let (name, script) = state.slot(slot)?.clone();
         script.event(block as usize)?;
@@ -938,7 +1023,10 @@ impl Machine {
             second: None,
         });
         // It runs first, and then the one that started it.
-        self.turn(id, scripts)
+        self.startup_depth += 1;
+        let result = self.turn(id, scripts);
+        self.startup_depth -= 1;
+        result
     }
 
     /// A thread waits for a flag, or for good if there is nobody to change it.
@@ -955,7 +1043,7 @@ impl Machine {
     fn talk_step(&mut self) -> Result<Option<Stop>> {
         let (talk, pc) = self.state.talk.context("no KID conversation")?;
         let mut input = Cursor::new(self.state.run.script.talk(talk.into())?, pc as usize);
-        if input.is_empty() {
+        if input.is_empty() || input.peek() == Some(0) {
             if let Some(choice) = &self.state.choice {
                 ensure!(
                     choice.options.iter().any(|option| option.1),
@@ -1001,6 +1089,7 @@ impl Machine {
             }
             Token::Page | Token::Section => self.finish_page(),
             Token::Large => {
+                self.state.run.set(102, 3);
                 self.start_page();
                 self.state.scene.page.large = true;
             }
@@ -1032,10 +1121,111 @@ impl Machine {
                 ensure!(choice.picked.is_none(), "KID choice is already answered");
                 choice.options.push((text, shown));
             }
-            Token::Other(..) => {}
+            Token::Other(code, operands) => {
+                if self.talk_control(code, &Args(&operands))? {
+                    return Ok(Some(Stop::Delay(1)));
+                }
+            }
         }
         self.state.talk = Some((talk, next));
         Ok(stop)
+    }
+
+    // Never 7 0x410a78 and Ever17 0x4147bc. Thread fields below
+    // are DWORD indices. True keeps the conversation byte PC on this
+    // instruction so the scheduler can poll the voice or yield an empty slot.
+    fn talk_control(&mut self, code: u8, args: &Args) -> Result<bool> {
+        let state = &mut self.state;
+        match code {
+            5 => {
+                let face = args.value(0, state)?;
+                state.run.set(0x130 / 4, face);
+                if self.profile == &crate::profile::NEVER7 {
+                    // 0x41059a uses the second operand to index 0x430a94.
+                    const PALETTE: [i32; 9] = [
+                        0x887722, 0x775588, 0x778877, 0x558844, 0x8b99d4, 0x626c72, 0x5c989c,
+                        0x65a2c4, 0xa36f6d,
+                    ];
+                    let index = args.value(1, state)?;
+                    let color = PALETTE
+                        .get(usize::try_from(index)?)
+                        .context("KID text palette")?;
+                    state.run.set(0x124 / 4, *color);
+                } else {
+                    state.flags.insert(0x151);
+                }
+            }
+            6 | 7 => {
+                let first = args.value(0, state)?;
+                let second = args.value(1, state)?;
+                let field = if code == 6 { 0x118 / 4 } else { 0x13c / 4 };
+                state.run.set(field, first);
+                state.run.set(field + 1, second);
+            }
+            8 | 0xf => return Ok(true),
+            9 => {
+                let value = args.value(0, state)?;
+                state.run.set(0x138 / 4, value);
+            }
+            10 => {
+                let color = args.value(0, state)?;
+                state.run.set(0x148 / 4, i32::from(color != -1));
+                if color != -1 {
+                    state.run.set(0x124 / 4, color);
+                }
+            }
+            0xc => return Ok(self.wait_for_voice()),
+            0x10 => match args.number(0)? {
+                // Both labels enter the same increment-only handler at 0x413d68.
+                0 | 1 => {}
+                2 | 3 => {
+                    let (x, y) = if args.number(0)? == 2 {
+                        (args.number(1)?, args.number(2)?)
+                    } else {
+                        (0, 0)
+                    };
+                    state.run.set(0x19c / 4, x.into());
+                    state.run.set(0x1a0 / 4, y.into());
+                }
+                5 => state.memory[78] = args.value(1, state)?,
+                6 => return Ok(self.wait_for_voice()),
+                // 0x413fb7 clears a latch which has no reader in this build.
+                7 => {}
+                other => bail!("KID text format {other}"),
+            },
+            0x11 => {
+                let size = args.number(0)?;
+                state.run.set(0x198 / 4, size.into());
+                self.start_page();
+                self.state.scene.page.large = false;
+            }
+            0x12 => {
+                let column = state.run.field(0x13c / 4);
+                state.run.set(0x13c / 4, column.wrapping_add(15));
+            }
+            _ => self.unknown(format!("KID text control {code:02x}"))?,
+        }
+        Ok(false)
+    }
+
+    fn wait_for_voice(&self) -> bool {
+        (self.playing[1]
+            || self
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Voice(_))))
+            && self.buttons & 0x10 == 0
+            && self.held & 0x40 == 0
+            && !self.pressed
+    }
+
+    pub(crate) fn dialogue_color(&self) -> [u8; 4] {
+        let thread = &self.state.run;
+        if thread.field(0x148 / 4) == 0 {
+            return [255; 4];
+        }
+        let [b, g, r, _] = thread.field(0x124 / 4).to_le_bytes();
+        [r, g, b, 255]
     }
 
     fn open_choice(&mut self, id: Option<u16>) -> Result<()> {
@@ -1139,7 +1329,10 @@ impl Machine {
             self.state.run.calls.len() < MAX_CALLS,
             "KID calls are nested too deeply"
         );
-        self.state.run.calls.push(self.state.run.at.clone());
+        self.state
+            .run
+            .calls
+            .push((Some(self.state.run.slot), self.state.run.at.clone()));
         Ok(())
     }
 
@@ -1204,6 +1397,16 @@ impl Machine {
         Ok(())
     }
 
+    fn key_value(&self, mask: i32, kind: i32) -> i32 {
+        let bits = match kind {
+            0 => self.held,
+            1 => self.buttons,
+            2 => self.keys.repeat,
+            _ => return mask,
+        };
+        i32::from((mask as u32 & bits) != 0 || (!self.program && self.pressed && mask != 0))
+    }
+
     fn perform(
         &mut self,
         step: Instruction,
@@ -1223,6 +1426,12 @@ impl Machine {
         }
         let state = &mut self.state;
         match op {
+            // Empty dispatch slots leave the PC unchanged. Yield to the host
+            // instead of spinning inside the original dispatch loop.
+            Op::System(crate::profile::System::Stall) => {
+                state.run.at = begin.clone();
+                return Ok(Some(Stop::Delay(1)));
+            }
             Op::Mark => {}
             // A negative number reads as a thread in [`Space::Remote`].
             Op::Handle => state.run.store(7, state.run.id.wrapping_neg())?,
@@ -1301,7 +1510,10 @@ impl Machine {
                 }
             }
             Op::KeyJump { buttons, target } => {
-                if args.value(buttons, state)? != 0 && self.pressed {
+                let wanted = args.number(0)?;
+                let mask = args.value(buttons, state)?;
+                let kind = args.value(buttons + 1, state)?;
+                if i32::from(wanted) == self.key_value(mask, kind) {
                     self.jump(args.number(target)?.into())?;
                 }
             }
@@ -1334,26 +1546,33 @@ impl Machine {
                 self.jump(u32::try_from(target)?)?;
             }
             Op::Return => {
-                let back = state
+                let (slot, back) = state
                     .run
                     .calls
                     .last()
                     .cloned()
                     .context("KID return without a call")?;
-                if back.script != state.run.at.script {
-                    let loaded = state.loaded.iter().find(|entry| entry.1.0 == back.script);
-                    let loaded = loaded.map(|(slot, entry)| (*slot, entry.1.clone()));
-                    match loaded {
-                        Some((slot, script)) => {
-                            (state.run.slot, state.run.script) = (slot, script);
-                        }
-                        None => {
-                            // It was replaced in its slot.
+                let slot = slot
+                    .or_else(|| {
+                        state
+                            .loaded
+                            .iter()
+                            .find(|(_, entry)| entry.0 == back.script)
+                            .map(|(&slot, _)| slot)
+                    })
+                    .unwrap_or(state.run.slot);
+                if slot != state.run.slot || back.script != state.run.at.script {
+                    let script = match state.loaded.get(&slot) {
+                        Some((name, script)) if *name == back.script => script.clone(),
+                        _ => {
                             let entry = read(&back.script, scripts)?;
-                            state.run.script = entry.1.clone();
-                            state.loaded.insert(state.run.slot, entry);
+                            let script = entry.1.clone();
+                            state.loaded.insert(slot, entry);
+                            script
                         }
-                    }
+                    };
+                    state.run.slot = slot;
+                    state.run.script = script;
                 }
                 state.run.calls.pop();
                 state.run.at = back;
@@ -1390,10 +1609,28 @@ impl Machine {
                 let talk = args.number(talk)?;
                 state.run.script.talk(talk.into())?;
                 self.come_to_front()?;
+                if self.profile == &crate::profile::EVER17 {
+                    // Both entries reset the font-size index at 0x426eb9.
+                    self.state.run.set(0x198 / 4, 0);
+                }
                 self.state.talk = Some((talk, 0));
                 self.state.page_done = true;
             }
             Op::Script(name) => self.enter(args.name(name)?, 0, scripts)?,
+            // 0x415ed0 (Never 7), 0x41d470 (Ever17). The first
+            // expression names the destination slot. Save both caller PC
+            // and caller slot even if the same file is loaded twice.
+            Op::System(crate::profile::System::CallScript) => {
+                let slot = args.value(0, state)?;
+                ensure!((0..127).contains(&slot), "KID load call slot {slot}");
+                ensure!(state.run.calls.len() < 8, "KID load call stack overflow");
+                let (name, script) = read(args.name(1)?, scripts)?;
+                script.event(0)?;
+                self.call()?;
+                self.go(name.clone(), script.clone(), 0)?;
+                self.state.loaded.insert(slot, (name, script));
+                self.state.run.slot = slot;
+            }
             Op::CallScript(name) => self.call_script(args.name(name)?, 0, scripts)?,
             Op::ChoiceResult { address, id } => {
                 let address = args.value(address, state)?;
@@ -1489,6 +1726,18 @@ impl Machine {
             }
             Op::Effect(number) => {
                 let number = args.value(number, state)?;
+                if (self.profile == &crate::profile::NEVER7 && matches!(number,0..=3|7..=11|25))
+                    || (self.profile == &crate::profile::EVER17
+                        && matches!(number, 7 | 11 | 25 | 37))
+                {
+                    return Ok(None);
+                }
+                // No general overlay for these system-thread effects. Keep
+                // the native surface, cell, task flag and variable operations.
+                if self.profile == &crate::profile::EVER17 && matches!(number,33..=36|38..=40|43) {
+                    self.effect_start(number, scripts)?;
+                    return Ok(None);
+                }
                 let look = find(self.profile.effects, number);
                 if number == 0 && look.is_none() {
                     state.scene.effects.clear();
@@ -1497,6 +1746,12 @@ impl Machine {
                 }
                 if look.is_none() {
                     self.unknown(format!("look of effect {number}"))?;
+                }
+                if matches!(
+                    look,
+                    Some(crate::profile::Effect::Map | crate::profile::Effect::MapRoute)
+                ) {
+                    self.map_start(number, false)?;
                 }
                 let lasting = look.is_none_or(|look| look.length().is_none());
                 let running = &mut self.state.scene.effects;
@@ -1512,11 +1767,18 @@ impl Machine {
                     self.unknown(format!("effect group {group}"))?;
                 }
                 let running = &mut self.state.scene.effects;
+                let had_map = running.iter().any(|n| matches!(n, 48 | 49));
                 match members.unwrap_or(Stops::All) {
                     Stops::All => running.clear(),
                     Stops::Only(members) => running.retain(|effect| !members.contains(effect)),
                 }
+                if had_map && !running.iter().any(|n| matches!(n, 48 | 49)) {
+                    self.map_stop();
+                }
                 self.events.push(Event::EffectStop);
+                if self.profile == &crate::profile::EVER17 && members.is_some() {
+                    return self.effect_stop(group);
+                }
             }
             Op::Clock(hour, minute) => {
                 state.scene.clock = Some([args.value(hour, state)?, args.value(minute, state)?]);
@@ -1541,10 +1803,61 @@ impl Machine {
                 state.run.vars.insert(field::DELAY, 0);
                 return Ok(Some(Stop::Delay(left)));
             }
+            Op::System(crate::profile::System::TimerWait) => {
+                let limit = args.value(0, state)? as u32;
+                let elapsed = self.now.wrapping_sub(state.native.timer) as u32;
+                if self.profile == &crate::profile::NEVER7 && self.buttons & 32 != 0 {
+                    state.run.set(field::RESULT, 0);
+                } else if elapsed < limit {
+                    state.run.set(field::RESULT, elapsed as i32);
+                    state.run.at = begin.clone();
+                    return Ok(Some(Stop::Delay(1)));
+                }
+            }
+            Op::System(
+                key @ (crate::profile::System::TimedKey | crate::profile::System::WaitKey),
+            ) => {
+                let timed = key == crate::profile::System::TimedKey;
+                let at = usize::from(timed);
+                let limit = if timed { args.value(0, state)? } else { 1 };
+                let mask = args.value(at, state)?;
+                let kind = args.value(at + 1, state)?;
+                let left = state.run.field(field::DELAY);
+                let remaining = if self.key_value(mask, kind) != 0 {
+                    0
+                } else if timed && left > 0 {
+                    left - 1
+                } else {
+                    limit
+                };
+                if timed {
+                    self.state.run.set(field::DELAY, remaining);
+                }
+                if remaining > 0 {
+                    self.state.run.at = begin.clone();
+                    return Ok(Some(Stop::Delay(1)));
+                }
+            }
+            Op::System(op) if self.profile == &crate::profile::NEVER7 => {
+                return self.never7(op, &args, begin, scripts);
+            }
+            Op::System(crate::profile::System::TextBoxLook) if !routine => {
+                let mode = args.value(0, state)?;
+                match mode {
+                    0..=2 => state.scene.perspective = mode,
+                    3 => state.scene.box_hidden = false,
+                    4 => state.scene.box_hidden = true,
+                    _ => {}
+                }
+            }
+            Op::System(crate::profile::System::ShowBox) => self.state.scene.box_hidden = false,
             Op::System(op) if routine => return self.routine(op, &args, begin, scripts),
             Op::System(op) => return self.system(op, &args, scripts),
             Op::Movie(name) => {
                 let name = args.name(name)?.to_owned();
+                if self.profile == &crate::profile::NEVER7 {
+                    self.state.native.program.movie_data[0] = 1;
+                }
                 self.come_to_front()?;
                 return Ok(Some(Stop::Movie(name)));
             }
@@ -1678,13 +1991,35 @@ impl Machine {
         out.number(scene.section);
         out.option(scene.chapter.as_ref(), |out, name| out.text(name));
         state.native.save(&mut out);
+        // Persist only the final bytes changed in each live slot.
+        let mut modified = BTreeMap::new();
+        for (&slot, (name, script)) in &state.loaded {
+            if !script.writes.is_empty() {
+                modified.insert((slot, name), script);
+            }
+        }
+        for thread in std::iter::once(&state.run).chain(&state.others) {
+            if !thread.script.writes.is_empty() {
+                modified.insert((thread.slot, &thread.at.script), &thread.script);
+            }
+        }
+        out.number(modified.len() as i32);
+        for ((slot, name), script) in modified {
+            out.number(slot);
+            out.text(name);
+            out.number(script.writes.len() as i32);
+            for &offset in &script.writes {
+                out.number(offset as i32);
+                out.number(script.number(offset).expect("validated script write"));
+            }
+        }
         out.0
     }
 
     /// Replaces the playthrough; on an error nothing changes.
     pub fn load(&mut self, data: &[u8], scripts: &dyn Scripts) -> Result<()> {
         ensure!(
-            data.starts_with(SAVE),
+            data.starts_with(SAVE) || data.starts_with(PREVIOUS_SAVE),
             "not a save of this KID engine version"
         );
         let mut input = Reader(Cursor::new(data, SAVE.len()));
@@ -1692,7 +2027,8 @@ impl Machine {
             input.text()? == self.profile.name,
             "the save belongs to another KID game"
         );
-        let threads = |input: &mut Reader| input.thread(scripts);
+        let current = data.starts_with(SAVE);
+        let threads = |input: &mut Reader| input.thread(scripts, current);
         let run = threads(&mut input)?;
         let others = input.list(MAX_THREADS, threads)?;
         let front = input.number()?;
@@ -1774,7 +2110,6 @@ impl Machine {
             chapter: input.option(Reader::text)?,
         };
         let native = Native::load(&mut input)?;
-        ensure!(input.0.is_empty(), "KID save has extra data");
         if let Some((talk, _)) = talk {
             run.script.talk(talk.into())?;
         }
@@ -1783,7 +2118,7 @@ impl Machine {
         } else {
             scene.page.text.chars().count()
         };
-        self.state = State {
+        let mut restored = State {
             run,
             others,
             front,
@@ -1806,6 +2141,39 @@ impl Machine {
             keys: None,
             native,
         };
+        if current {
+            let count = usize::try_from(input.number()?)?;
+            ensure!(
+                count <= restored.loaded.len() + restored.others.len() + 1,
+                "KID save script count"
+            );
+            for _ in 0..count {
+                let slot = input.number()?;
+                let name = input.text()?;
+                let mut script = restored
+                    .loaded
+                    .get(&slot)
+                    .filter(|(key, _)| key == &name)
+                    .map(|(_, script)| script)
+                    .or_else(|| {
+                        std::iter::once(&restored.run)
+                            .chain(&restored.others)
+                            .find(|t| t.slot == slot && t.at.script == name)
+                            .map(|t| &t.script)
+                    })
+                    .context("KID save script slot missing")?
+                    .clone();
+                let count = usize::try_from(input.number()?)?;
+                ensure!(count <= 1 << SLOT_SHIFT, "KID save script write count");
+                for _ in 0..count {
+                    let offset = usize::try_from(input.number()?)?;
+                    Arc::make_mut(&mut script).write_number(offset, input.number()?)?;
+                }
+                restored.replace_script(slot, &name, script);
+            }
+        }
+        ensure!(input.0.is_empty(), "KID save has extra data");
+        self.state = restored;
         self.pending = None;
         // Endings seen since then stay seen.
         self.recall();
@@ -1906,7 +2274,10 @@ impl Writer {
         self.number(thread.slot);
         self.position(&thread.at);
         self.number(thread.calls.len() as i32);
-        thread.calls.iter().for_each(|call| self.position(call));
+        for (slot, call) in &thread.calls {
+            self.option(slot.as_ref(), |out, slot| out.number(*slot));
+            self.position(call);
+        }
         self.number(thread.vars.len() as i32);
         for (address, value) in &thread.vars {
             self.number(*address);
@@ -1964,7 +2335,7 @@ impl Reader<'_> {
         (0..count).map(|_| read(self)).collect()
     }
 
-    fn thread(&mut self, scripts: &dyn Scripts) -> Result<Thread> {
+    fn thread(&mut self, scripts: &dyn Scripts, current: bool) -> Result<Thread> {
         let (id, group, slot) = (self.number()?, self.number()?, self.number()?);
         let at = self.position()?;
         let script = read(&at.script, scripts)?.1;
@@ -1975,7 +2346,14 @@ impl Reader<'_> {
             slot,
             script,
             at,
-            calls: self.list(MAX_CALLS, Reader::position)?,
+            calls: self.list(MAX_CALLS, |input| {
+                let slot = if current {
+                    input.option(Reader::number)?
+                } else {
+                    None
+                };
+                Ok((slot, input.position()?))
+            })?,
             vars: self
                 .list(THREAD as usize, |input| {
                     Ok((input.number()?, input.number()?))

@@ -10,6 +10,70 @@ use super::{
 use crate::native::anyhow_err;
 use crysirror_tasks::{CapacityExceeded, Task, TaskPool};
 
+#[derive(Default)]
+pub(crate) struct PreloadStats {
+    waits: u64,
+    wait_us: u64,
+    pub(super) worker_us: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) multi: u64,
+    pub(crate) single: u64,
+}
+
+pub(super) struct WorkerTimer(
+    pub std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub std::time::Instant,
+);
+
+impl Drop for WorkerTimer {
+    fn drop(&mut self) {
+        self.0.fetch_add(
+            self.1.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+impl PreloadStats {
+    pub(crate) fn snapshot(&self) -> [u64; 5] {
+        [
+            self.waits,
+            self.wait_us,
+            self.worker_us.load(std::sync::atomic::Ordering::Relaxed),
+            self.multi,
+            self.single,
+        ]
+    }
+}
+
+impl super::Audio {
+    pub(crate) fn residency_report(&self) -> String {
+        let mut seen = std::collections::HashSet::new();
+        let pcm: usize = self
+            .runtime_clips
+            .values()
+            .filter(|v| seen.insert(v.samples.as_ptr() as usize))
+            .map(|v| v.samples.capacity() * std::mem::size_of::<f32>())
+            .sum();
+        let mut streaming = 0;
+        let mut encoded = 0;
+        for state in self.imported.values() {
+            match state {
+                State::Ready(Some(Source::Bank(_))) => streaming += 1,
+                State::Ready(Some(Source::Encoded(v)))
+                    if seen.insert(v.bytes.as_ptr() as usize) =>
+                {
+                    encoded += v.bytes.len()
+                }
+                _ => {}
+            }
+        }
+        format!(
+            "audio pcm_clips={} pcm_capacity_bytes={pcm} encoded_bytes={encoded} streaming_clips={streaming}\n",
+            self.runtime_clips.len()
+        )
+    }
+}
+
 pub(super) enum Data {
     Pcm(Resident),
     Source(Source),
@@ -41,7 +105,14 @@ fn finish(e: &Engine, id: i32, wait: bool) -> R<()> {
             unreachable!()
         };
         drop(audio);
-        job.wait().map(Some)
+        let start = crate::native::session::tracing_transitions().then(std::time::Instant::now);
+        let result = job.wait().map(Some);
+        if let Some(start) = start {
+            let mut audio = e.audio()?;
+            audio.preload_stats.waits += 1;
+            audio.preload_stats.wait_us += start.elapsed().as_micros() as u64;
+        }
+        result
     } else {
         let result = job.try_take();
         drop(audio);
@@ -68,7 +139,7 @@ fn submit(e: &Engine, id: i32, wait: bool) -> R<()> {
     let pool = {
         let mut a = e.audio()?;
         if a.sample_workers.is_none() {
-            a.sample_workers = Some(TaskPool::new("unity-samples", 1, 1).map_err(anyhow_err)?);
+            a.sample_workers = Some(TaskPool::serial("unity-samples").map_err(anyhow_err)?);
         }
         a.sample_workers
             .clone()
@@ -150,7 +221,9 @@ pub(crate) fn preload(e: &Engine, id: i32) -> R<()> {
 }
 
 pub(super) fn poll(e: &Engine) -> R<()> {
-    e.audio()?.retired_samples.retain_mut(|job| matches!(job.try_take(), Ok(None)));
+    e.audio()?
+        .retired_samples
+        .retain_mut(|job| matches!(job.try_take(), Ok(None)));
     let mut ids: Vec<_> = e
         .audio()?
         .imported

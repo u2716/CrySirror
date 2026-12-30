@@ -202,6 +202,14 @@ pub struct EntitySpec {
     /// Per entity, not a new copy of the material or of the skinned mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diffuse_probe: Option<Box<[[f32; 3]; 9]>>,
+    /// Interpolated baked visibility by RGBA shadowmask channel, in [0, 1].
+    /// One is fully visible. Independent of the diffuse probe coefficients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_occlusion: Option<[f32; 4]>,
+    /// Optional object and rendering layer masks. Local lights and receivers
+    /// must overlap on both masks. Legacy entities participate in every layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_layers: Option<[u32; 2]>,
     /// Local light (ADR 0018).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<crate::components::LightSpec>,
@@ -236,6 +244,9 @@ struct ClientWorld {
     /// Named level sequences (ADR 0040).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sequences: BTreeMap<String, crate::sequence::SequencePlayback>,
+    /// Data shared by program draws.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    program_blocks: BTreeMap<u32, std::sync::Arc<Vec<u32>>>,
 }
 /// First dynamic-surface slot used for video frames (adapter surfaces use low slots).
 pub const VIDEO_SLOT_BASE: u32 = 1000;
@@ -409,9 +420,28 @@ pub enum WorldCommand {
         id: u32,
         program: crate::program::ProgramSpec,
     },
+    /// Replace the words of existing constant blocks of a program draw,
+    /// by index into its `uniforms`. Each block keeps its binding and size;
+    /// per-frame constants change without resending the whole program.
+    SetProgramUniforms {
+        id: u32,
+        blocks: Vec<(u32, Vec<u32>)>,
+    },
+    /// Set (or remove) data that program draws of this client read through
+    /// [`crate::program::SharedData`]. A block keeps its size while it exists.
+    SetProgramBlock {
+        block: u32,
+        words: Option<std::sync::Arc<Vec<u32>>>,
+    },
     SetDiffuseProbe {
         id: u32,
         probe: Option<Box<[[f32; 3]; 9]>>,
+    },
+    /// Update or clear the receiver's baked visibility without replacing its mesh.
+    SetProbeOcclusion {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occlusion: Option<[f32; 4]>,
     },
     SetLight {
         id: u32,
@@ -452,6 +482,13 @@ impl World {
             .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
+    }
+    /// Data shared by program draws, by client and block.
+    pub(crate) fn program_blocks(&self) -> BTreeMap<(u32, u32), std::sync::Arc<Vec<u32>>> {
+        self.clients
+            .iter()
+            .flat_map(|(client, owner)| owner.program_blocks.iter().map(|(block, words)| ((*client, *block), words.clone())))
+            .collect()
     }
     pub fn client_paused(&self, client: u32) -> bool {
         self.clients.get(&client).is_some_and(|owner| owner.paused)
@@ -612,6 +649,13 @@ impl World {
                     owner.entities.retain(|id, _| !remove.contains(id));
                 }
                 WorldCommand::Pause { paused } => owner.paused = *paused,
+                WorldCommand::SetProgramBlock { block, words: Some(words) } => {
+                    let old = owner.program_blocks.insert(*block, words.clone());
+                    ensure!(old.is_none_or(|old| old.len() == words.len()), "program block size changed");
+                }
+                WorldCommand::SetProgramBlock { block, words: None } => {
+                    ensure!(owner.program_blocks.remove(block).is_some(), "program block {block} missing");
+                }
                 WorldCommand::SetVideo { name, video } => {
                     ensure!(!name.is_empty() && name.len() <= 128, "video name");
                     match video {
@@ -747,7 +791,9 @@ impl World {
                         | WorldCommand::SetParticles { id, .. }
                         | WorldCommand::SetVfx { id, .. }
                         | WorldCommand::SetProgram { id, .. }
+                        | WorldCommand::SetProgramUniforms { id, .. }
                         | WorldCommand::SetDiffuseProbe { id, .. }
+                        | WorldCommand::SetProbeOcclusion { id, .. }
                         | WorldCommand::SetLight { id, .. }
                         | WorldCommand::SetReflectionProbe { id, .. }
                         | WorldCommand::SetIrradianceVolume { id, .. } => *id,
@@ -797,7 +843,18 @@ impl World {
                             program.validate()?;
                             spec.geometry = Some(crate::model::Geometry::Program(program.clone()))
                         }
+                        WorldCommand::SetProgramUniforms { blocks, .. } => {
+                            let Some(crate::model::Geometry::Program(program)) = spec.geometry.as_mut() else {
+                                anyhow::bail!("program uniforms for an entity without a program");
+                            };
+                            for (index, words) in blocks {
+                                let block = program.uniforms.get_mut(*index as usize).context("program uniform block index")?;
+                                ensure!(block.words.len() == words.len(), "program uniform block size changed");
+                                block.words.clone_from(words);
+                            }
+                        }
                         WorldCommand::SetDiffuseProbe { probe, .. } => spec.diffuse_probe = probe.clone(),
+                        WorldCommand::SetProbeOcclusion { occlusion, .. } => spec.probe_occlusion = *occlusion,
                         WorldCommand::SetLight { light, .. } => spec.light = light.clone(),
                         WorldCommand::SetReflectionProbe { probe, .. } => {
                             spec.reflection_probe = probe.clone()
@@ -854,6 +911,11 @@ impl World {
                 owner.sequences.len() <= crate::sequence::MAX_SEQUENCES_PER_CLIENT,
                 "sequence limit per client"
             );
+            ensure!(
+                owner.program_blocks.len() <= crate::program::MAX_BLOCKS_PER_CLIENT
+                    && owner.program_blocks.values().all(|w| w.len() <= crate::program::MAX_BLOCK_WORDS),
+                "shared program data limit"
+            );
             for seq in owner.sequences.values() {
                 seq.spec.validate()?;
                 ensure!(
@@ -873,6 +935,9 @@ impl World {
                     "world entity name"
                 );
                 e.spec.transform.validate()?;
+                if let Some(crate::model::Geometry::Program(p)) = &e.spec.geometry {
+                    ensure!(p.shared.iter().all(|s| owner.program_blocks.contains_key(&s.block)), "program draw reads a missing block");
+                }
                 if let Some(m) = &e.spec.material {
                     m.validate_paths()?;
                 }
@@ -900,6 +965,9 @@ impl World {
                 }
                 if let Some(sh) = &e.spec.diffuse_probe {
                     ensure!(sh.iter().flatten().all(|x| x.is_finite()), "non-finite diffuse probe");
+                }
+                if let Some(mask) = &e.spec.probe_occlusion {
+                    ensure!(mask.iter().all(|v| (0.0..=1.0).contains(v)), "invalid probe occlusion");
                 }
                 if let Some(l) = &e.spec.light {
                     l.validate()?;

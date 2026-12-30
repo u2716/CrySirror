@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Resolve clip-relative binding paths in the live hierarchy and apply
 //! sampled properties before LateUpdate and the canvas rebuild.
-use crate::animator::{Binding, UiProperty, crc32};
-use crate::managed;
-use crate::native::{
-    Engine, R,
-    bind::props,
-    lifecycle,
-    world::{Kind, World},
-};
+use super::slots;
+use crate::animator::{Binding, crc32};
+use crate::native::{Engine, R, world::World};
 use crysirror_dotnet::clr::{Runtime, Value};
 use std::collections::{HashMap, HashSet};
+
+#[cfg(test)]
+mod rotation_tests;
 
 pub(super) fn targets(w: &World, root: i32) -> R<HashMap<u32, i32>> {
     let mut out = HashMap::new();
@@ -36,22 +34,6 @@ pub(super) fn targets(w: &World, root: i32) -> R<HashMap<u32, i32>> {
     Ok(out)
 }
 
-fn script(
-    e: &Engine,
-    vm: &mut Runtime,
-    go: i32,
-    name: &str,
-) -> R<Option<(i32, crysirror_dotnet::clr::ObjectRef)>> {
-    let w = e.world()?;
-    for &id in &w.go(go)?.components {
-        let obj = w.obj(id)?;
-        if matches!(obj.kind, Kind::Script(_)) && e.derives(vm, &obj.ty, name)? {
-            return Ok(Some((id, obj.wrapper.object())));
-        }
-    }
-    Ok(None)
-}
-
 /// Read the live rest pose before a Timeline graph writes an animated channel.
 pub(super) fn rest(
     e: &Engine,
@@ -60,82 +42,34 @@ pub(super) fn rest(
     types: &[String],
     bindings: &[(Binding, usize)],
 ) -> R<Vec<Option<f32>>> {
-    let paths = targets(&*e.world()?, root)?;
+    let mut bound = slots::Root::open(e, root)?;
     let mut values = Vec::with_capacity(bindings.len());
     for (b, k) in bindings {
-        let Some(&go) = paths.get(&b.path) else {
+        let Some(go) = bound.target(b.path)? else {
             values.push(None);
             continue;
         };
-        let w = e.world()?;
-        let tr = w.transform_of(go)?;
-        let value = match (b.class_id, b.attribute, b.ugui(*k)) {
-            (4, 1, _) => Some(w.local_position(tr)?[*k]),
-            (4, 2, _) => Some(w.tr(tr)?.rotation.to_array()[*k]),
-            (4, 3, _) => Some(w.tr(tr)?.scale[*k]),
-            (_, _, Some(UiProperty::AnchoredPosition(i))) => {
-                w.tr(tr)?.rect.as_ref().map(|r| r.anchored_position[i])
+        values.push(match (b.class_id, b.attribute) {
+            (4, 1..=3) => {
+                let w = e.world()?;
+                let tr = w.transform_of(go)?;
+                Some(match b.attribute {
+                    1 => w.local_position(tr)?[*k],
+                    2 => w.tr(tr)?.rotation.to_array()[*k],
+                    _ => w.tr(tr)?.scale[*k],
+                })
             }
-            (_, _, Some(UiProperty::SizeDelta(i))) => {
-                w.tr(tr)?.rect.as_ref().map(|r| r.size_delta[i])
-            }
-            (_, _, Some(UiProperty::Active)) => Some(if w.go(go)?.active_self { 1. } else { 0. }),
-            (_, _, Some(UiProperty::GroupAlpha)) => w.go(go)?.components.iter().find_map(|id| {
-                let obj = w.obj(*id).ok()?;
-                let Kind::Component(c) = &obj.kind else {
-                    return None;
-                };
-                (obj.class == 225).then(|| c.fields.float("m_Alpha").unwrap_or(1.) as f32)
-            }),
-            (
-                _,
-                _,
-                Some(prop @ (UiProperty::Color(_) | UiProperty::Fill | UiProperty::RaycastTarget)),
-            ) => {
-                drop(w);
-                let Some(name) = b
-                    .script
-                    .path_id
-                    .checked_sub(1)
-                    .and_then(|i| types.get(i as usize))
-                else {
-                    values.push(None);
-                    continue;
-                };
-                let Some((_, obj)) = script(e, vm, go, name)? else {
-                    values.push(None);
-                    continue;
-                };
-                match prop {
-                    UiProperty::Color(i) => {
-                        let field = color_field(b, i);
-                        let v = vm.get_field(obj, field)?;
-                        Some(e.layouts.color(vm, &v)?[i])
-                    }
-                    UiProperty::RaycastTarget => {
-                        Some(vm.get_field(obj, "m_RaycastTarget")?.as_i32()? as f32)
-                    }
-                    UiProperty::Fill => match vm.get_field(obj, "m_FillAmount")? {
-                        Value::F32(v) => Some(v),
-                        _ => None,
-                    },
-                    _ => unreachable!(),
-                }
-            }
-            _ => None,
-        };
-        values.push(value);
+            // Muscles and controller parameters are not hierarchy properties.
+            (95, _) => None,
+            _ => bound.read(vm, go, b, script_name(b, types))?,
+        });
     }
     Ok(values)
 }
 
-fn color_field(b: &Binding, i: usize) -> &'static str {
-    let component = ["r", "g", "b", "a"][i];
-    if b.attribute == crc32(&format!("m_fontColor.{component}")) {
-        "m_fontColor"
-    } else {
-        "m_Color"
-    }
+/// The script class a binding names; unnamed bindings match by field.
+pub(super) fn script_name<'a>(b: &Binding, types: &'a [String]) -> Option<&'a str> {
+    b.script.path_id.checked_sub(1).and_then(|i| types.get(i as usize)).map(String::as_str)
 }
 
 pub(super) fn apply(
@@ -148,127 +82,77 @@ pub(super) fn apply(
     if values.is_empty() {
         return Ok(());
     }
-    let paths = targets(&*e.world()?, root)?;
+    let mut bound = slots::Root::open(e, root)?;
     let mut changed = Vec::new();
-    for (b, channel, value) in values {
-        let Some(&go) = paths.get(&b.path) else {
-            continue;
-        };
-        if b.pptr {
-            e.warn(format!(
-                "unsupported animation object reference binding {}",
-                b.attribute
-            ));
-            continue;
-        }
+    let trace = super::pose_trace::active();
+    let mut pending = values;
+    while let Some(((b, _, value), rest)) = pending.split_first() {
+        // A clip has a scalar curve per lane. Committing each lane used to
+        // walk the entire subtree up to 13 times for one local TRS. Merge
+        // only adjacent writes to the same transform; a script property in
+        // between may observe the pose and must see all preceding changes.
         if b.class_id == 4 && matches!(b.attribute, 1..=3) {
+            let count = 1 + rest.iter().take_while(|(next, _, _)| {
+                next.class_id == 4 && next.path == b.path && matches!(next.attribute, 1..=3)
+            }).count();
+            let group = &pending[..count];
+            pending = &pending[count..];
+            let Some(go) = bound.target(b.path)? else { continue };
             let mut w = e.world()?;
             let id = w.transform_of(go)?;
-            match b.attribute {
-                1 => {
-                    let mut p = w.local_position(id)?;
-                    p[*channel] = *value;
-                    w.set_local_position(id, p)?;
-                }
-                2 => {
-                    let rotation = &mut w.tr_mut(id)?.rotation;
-                    let mut q = rotation.to_array();
-                    q[*channel] = *value;
-                    *rotation = glam::Quat::from_array(q);
-                }
-                3 => w.tr_mut(id)?.scale[*channel] = *value,
-                _ => unreachable!(),
-            }
-            w.mark_changed(id);
-            continue;
-        }
-        match b.ugui(*channel) {
-            Some(UiProperty::GroupAlpha) => {
-                let component = {
-                    let w = e.world()?;
-                    w.go(go)?
-                        .components
-                        .iter()
-                        .copied()
-                        .find(|id| w.obj(*id).is_ok_and(|o| o.class == 225))
-                };
-                if let Some(id) = component {
-                    props::update_fields(e, id, |f| {
-                        props::set_field(f, "m_Alpha", managed::Value::Float(f64::from(*value)))
-                    })?;
-                }
-            }
-            Some(UiProperty::Active) => {
-                super::super::core::set_active(e, vm, go, *value > 0.5)?;
-            }
-            Some(prop @ (UiProperty::AnchoredPosition(_) | UiProperty::SizeDelta(_))) => {
-                let mut w = e.world()?;
-                let id = w.transform_of(go)?;
-                if let Some(rect) = &mut w.tr_mut(id)?.rect {
-                    match prop {
-                        UiProperty::AnchoredPosition(i) => rect.anchored_position[i] = *value,
-                        UiProperty::SizeDelta(i) => rect.size_delta[i] = *value,
-                        _ => unreachable!(),
+            let mut channels = 0;
+            let mut rotation = [0.; 4];
+            let mut rotation_mask = 0u8;
+            for (binding, channel, value) in group {
+                match binding.attribute {
+                    1 => {
+                        let mut p = w.local_position(id)?;
+                        p[*channel] = *value;
+                        w.write_local_position(id, p)?;
                     }
-                    w.mark_changed(id);
-                }
-            }
-            Some(prop @ (UiProperty::Color(_) | UiProperty::Fill | UiProperty::RaycastTarget)) => {
-                let Some(name) = b
-                    .script
-                    .path_id
-                    .checked_sub(1)
-                    .and_then(|i| script_types.get(i as usize))
-                else {
-                    continue;
-                };
-                let Some((id, object)) = script(e, vm, go, name)? else {
-                    continue;
-                };
-                match prop {
-                    UiProperty::Color(i) => {
-                        let field = color_field(b, i);
-                        let old = vm.get_field(object, field)?;
-                        let mut color = e.layouts.color(vm, &old)?;
-                        if color[i].to_bits() == value.to_bits() {
-                            continue;
+                    2 => {
+                        if rotation_mask == 0 {
+                            rotation = w.tr(id)?.rotation.to_array();
                         }
-                        color[i] = *value;
-                        let value = e.layouts.make(vm, "UnityEngine.Color", &color)?;
-                        vm.set_field(object, field, value)?;
+                        rotation[*channel] = *value;
+                        rotation_mask |= 1 << *channel;
                     }
-                    UiProperty::RaycastTarget => {
-                        let enabled = i32::from(*value != 0.);
-                        if vm.get_field(object, "m_RaycastTarget")?.as_i32()? == enabled {
-                            continue;
-                        }
-                        vm.set_field(object, "m_RaycastTarget", Value::I32(enabled))?;
-                    }
-                    UiProperty::Fill => {
-                        let old = vm.get_field(object, "m_FillAmount")?;
-                        if matches!(old,Value::F32(v) if v.to_bits()==value.to_bits()) {
-                            continue;
-                        }
-                        vm.set_field(object, "m_FillAmount", Value::F32(*value))?;
-                    }
+                    3 => w.tr_mut(id)?.scale[*channel] = *value,
                     _ => unreachable!(),
                 }
-                if !changed.contains(&id) {
-                    changed.push(id)
-                }
+                channels |= 1 << (binding.attribute - 1);
             }
-            _ => {
-                e.warn(format!(
-                    "unsupported animation binding class {} attribute {} (path {})",
-                    b.class_id, b.attribute, b.path
-                ));
+            if rotation_mask != 0 {
+                // Interpolating four scalar curves need not preserve length.
+                // Normalize once, after all lanes have arrived. A partial
+                // write must leave every unanimated component untouched.
+                let q = glam::Quat::from_array(rotation);
+                w.tr_mut(id)?.rotation = if rotation_mask == 0b1111 {
+                    crate::native::world::unit_rotation(q)
+                } else {
+                    q
+                };
             }
+            w.mark_animated(id, channels);
+            if trace {
+                super::pose_trace::applied(e, root, id, b.path, group);
+            }
+            continue;
+        }
+        pending = rest;
+        let Some(go) = bound.target(b.path)? else { continue };
+        if b.class_id == 95 {
+            super::clips::AnimatorCurve::classify(b.custom, b.attribute).report(e)?;
+            continue;
+        }
+        if let Some(id) = bound.write(vm, go, b, script_name(b, script_types), *value)?
+            && !changed.contains(&id)
+        {
+            changed.push(id);
         }
     }
-    for id in changed {
-        lifecycle::send(e, vm, id, "OnDidApplyAnimationProperties")?;
-    }
-    Ok(())
+    drop(bound);
+    slots::notify(e, vm, changed)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -293,6 +177,7 @@ pub(crate) fn verify_raycast_target(e: &Engine, vm: &mut Runtime) -> anyhow::Res
             path_id: 1,
         },
         pptr: false,
+        custom: 24,
         curves: 1,
     };
     assert_eq!(binding.attribute, crc32("m_RaycastTarget"));
@@ -312,5 +197,52 @@ pub(crate) fn verify_raycast_target(e: &Engine, vm: &mut Runtime) -> anyhow::Res
     let other = vec!["UnityEngine.UI.RawImage".to_string()];
     apply(e, vm, go, &other, &[(binding, 0, 1. - original)])?;
     assert_eq!(read(vm)?, original as i32);
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "requires a player CoreModule for Transform hierarchy and animation"]
+fn installed_adjacent_transform_curves_preserve_child_and_channel_flags() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use glam::{Quat, Vec3};
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_MODULES_2019")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
+    vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine("2019.4.9f1", [320, 180]);
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Pose", "Pose.unity", 0);
+    e.world()?.active_scene = scene;
+    let root = bind::core::create_game_object(&e, &mut vm, None, "root", false)?;
+    let child = bind::core::create_game_object(&e, &mut vm, None, "hand", false)?;
+    let a = e.world()?.transform_of(root)?;
+    let b = e.world()?.transform_of(child)?;
+    {
+        let mut world = e.world()?;
+        world.set_parent(b, Some(a), false)?;
+        for id in [a, b] {
+            world.tr_mut(id)?.has_changed = false;
+            world.transform_watchers.insert(id, 0);
+        }
+    }
+    let lane = |path: &str, attribute, channel, x| (Binding {
+        path: crc32(path), attribute, class_id: 4, script: Default::default(),
+        pptr: false, custom: 0, curves: if attribute == 2 { 4 } else { 3 },
+    }, channel, x);
+    apply(&e, &mut vm, root, &[], &[
+        lane("", 1, 0, 1.), lane("", 1, 1, 2.), lane("", 1, 2, 3.),
+        lane("", 2, 2, 1.), lane("", 2, 3, 0.), lane("", 3, 0, 2.),
+        lane("missing", 1, 0, 100.), lane("hand", 1, 0, 1.),
+        lane("", 1, 0, 4.),
+    ])?;
+    let world = e.world()?;
+    assert_eq!(world.local_position(a)?, Vec3::new(4., 2., 3.));
+    assert_eq!(world.tr(a)?.rotation, Quat::from_xyzw(0., 0., 1., 0.));
+    assert_eq!(world.tr(a)?.scale, Vec3::new(2., 1., 1.));
+    assert_eq!(world.world_position(b)?, Vec3::new(2., 2., 3.));
+    assert!(world.tr(a)?.has_changed && world.tr(b)?.has_changed);
+    assert_eq!(world.transform_watchers[&a], 0b111_1111);
+    assert_eq!(world.transform_watchers[&b], 0b100_1111);
     Ok(())
 }

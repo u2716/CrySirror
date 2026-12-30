@@ -28,7 +28,62 @@ public class InlineCaches {
   static void Out(string n) { Console.WriteLine(n + " " + h); h = 17; }
   static int Refs(ref int a, out int b) { b = a++; return a; }
   static void RefV(ref V v) { v.x += 1; v.Bump(.3); }
+  class BaseData { public object First; public int Tail; }
+  class DerivedData : BaseData { public new object First; public int Last; }
+  struct Record { public int A, B; public object Late; }
+  static void Write(ref Record r, object v) { r.Late = v; }
+  static void CheckFields() {
+    var child = new DerivedData { First = "derived", Last = 17 };
+    BaseData[] data = { new BaseData(), child };
+    Record local = new Record();
+    for (int i = 0; i < 80; ++i) {
+      var o = data[i & 1];
+      o.Tail = i;
+      o.First = new object();
+      local.A = i + 2;
+      local.B = i - 7;
+      local.Late = child;
+      Mix(object.ReferenceEquals(local.Late, child) ? 1 : 0);
+      Write(ref local, o.First);
+      Mix(object.ReferenceEquals(local.Late, o.First) ? 1 : 0);
+      Mix(o.Tail + local.A + local.B);
+    }
+    Mix((string)child.First);
+    Mix(child.Last);
+    Out("field-stores");
+  }
+  // Exercise core static loads alongside mutable statics at the same
+  // sites. Object identity must survive collection; pointers stay native.
+  static IntPtr currentPointer;
+  static string currentString;
+  static void CheckCoreStatics() {
+    object empty = string.Empty, yes = bool.TrueString, no = bool.FalseString;
+    for (int i = 0; i < 130; ++i) {
+      currentPointer = (i & 1) == 0 ? new IntPtr(i) : IntPtr.Zero;
+      currentString = (i & 1) == 0 ? string.Empty : bool.FalseString;
+      Mix(currentPointer != IntPtr.Zero ? 1 : 0);
+      Mix(new UIntPtr((uint)(i % 3)) == UIntPtr.Zero ? 3 : 7);
+      Mix(object.ReferenceEquals(empty, string.Empty) ? 1 : 0);
+      Mix(object.ReferenceEquals(yes, bool.TrueString) ? 1 : 0);
+      Mix(object.ReferenceEquals(no, bool.FalseString) ? 1 : 0);
+      Mix(object.ReferenceEquals(currentString, string.Empty) ? 11 : 13);
+      Mix(object.ReferenceEquals(bool.TrueString, bool.FalseString) ? 0 : 1);
+    }
+    Out("core-statics");
+  }
   public static void Main() {
+    CheckCoreStatics();
+    CheckFields();
+    // A single linked site sees changing object kinds. Equal text and
+    // equal boxed integers do not imply a shared reference.
+    object text = new string('x', 2);
+    object identityBox = 19;
+    object[] identity = { null, text, new string('x', 2), text, identityBox, 19, identityBox, new object() };
+    for (int pass = 0; pass < 3; pass++)
+      foreach (object x in identity)
+        foreach (object y in identity)
+          Mix(object.ReferenceEquals(x, y) ? 1 : 0);
+    Out("identity");
     Shape[] shapes = { new A { id = 1 }, new B { id = 2 }, new C { id = 3 }, new D { id = 4 }, new E5 { id = 5 } };
     IShape[] all = { shapes[0], shapes[1], new F(), shapes[2], shapes[3], shapes[4] };
     for (int i = 0; i < 60; i++) { foreach (var s in all) { try { Mix(s.Area(i)); } catch (InvalidOperationException e) { Mix(e.Message); } Mix(s.Tag); } }

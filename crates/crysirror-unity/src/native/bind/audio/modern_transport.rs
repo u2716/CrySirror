@@ -9,12 +9,19 @@ const SOURCE: &str = "UnityEngine.AudioSource";
 #[derive(Clone, Copy)]
 enum Call {
     Play,
+    PlayTimed,
+    ScheduleStart,
+    ScheduleEnd,
     Stop,
     Playing,
+    PlayingPrimary,
+    Registered,
     Pause,
     Resume,
     ReadTime,
     ReadSamples,
+    SeekTime,
+    SeekSamples,
     ReadPitch,
     AssignPitch,
 }
@@ -28,15 +35,47 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, asm: usize, source: &TypeHan
             TypeSig::Void,
         ),
         (
+            "Play_Injected",
+            Call::PlayTimed,
+            Some((TypeSig::R8, "System.Double")),
+            TypeSig::Void,
+        ),
+        (
+            "SetScheduledStartTime_Injected",
+            Call::ScheduleStart,
+            Some((TypeSig::R8, "System.Double")),
+            TypeSig::Void,
+        ),
+        (
+            "SetScheduledEndTime_Injected",
+            Call::ScheduleEnd,
+            Some((TypeSig::R8, "System.Double")),
+            TypeSig::Void,
+        ),
+        (
             "Stop_Injected",
             Call::Stop,
             Some((TypeSig::Bool, "System.Boolean")),
             TypeSig::Void,
         ),
         ("get_isPlaying_Injected", Call::Playing, None, TypeSig::Bool),
+        ("get_isPlayingExcludingOneShots_Injected", Call::PlayingPrimary, None, TypeSig::Bool),
+        ("get_isRegisteredWithAudioManager_Injected", Call::Registered, None, TypeSig::Bool),
         ("Pause_Injected", Call::Pause, None, TypeSig::Void),
         ("UnPause_Injected", Call::Resume, None, TypeSig::Void),
         ("get_time_Injected", Call::ReadTime, None, TypeSig::R4),
+        (
+            "set_time_Injected",
+            Call::SeekTime,
+            Some((TypeSig::R4, "System.Single")),
+            TypeSig::Void,
+        ),
+        (
+            "set_timeSamples_Injected",
+            Call::SeekSamples,
+            Some((TypeSig::I4, "System.Int32")),
+            TypeSig::Void,
+        ),
         (
             "get_timeSamples_Injected",
             Call::ReadSamples,
@@ -90,11 +129,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, asm: usize, source: &TypeHan
                         super::play(&e, vm, id, frames as f64 / 44100.0)?;
                         Ok(None)
                     }
+                    Call::PlayTimed | Call::ScheduleStart | Call::ScheduleEnd => {
+                        let Value::F64(time) = args[1] else {
+                            return Err(host("AudioSource DSP time must be Double"));
+                        };
+                        if matches!(call, Call::PlayTimed) {
+                            super::play_timed(&e, vm, id, time)?;
+                        } else {
+                            super::reschedule(&e, id, matches!(call, Call::ScheduleStart), time)?;
+                        }
+                        Ok(None)
+                    }
                     Call::Stop => {
                         super::stop(&e, id, bool_arg(&args[1])?)?;
                         Ok(None)
                     }
                     Call::Playing => Ok(boolean(super::is_playing(&e, id)?)),
+                    Call::PlayingPrimary => Ok(boolean(super::playing(&e, id, false)?)),
+                    Call::Registered => Ok(boolean(e.audio()?.active_sources.contains(&id))),
                     Call::Pause | Call::Resume => {
                         super::set_paused(&e, id, matches!(call, Call::Pause))?;
                         Ok(None)
@@ -105,6 +157,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, asm: usize, source: &TypeHan
                             id,
                             matches!(call, Call::ReadSamples),
                         )?))
+                    }
+                    Call::SeekTime | Call::SeekSamples => {
+                        super::seek(&e, vm, id, &args[1], matches!(call, Call::SeekSamples))?;
+                        Ok(None)
                     }
                     Call::ReadPitch => Ok(Some(Value::F32(
                         props::get_num(&e, id, "m_Pitch", 1.0)? as f32,

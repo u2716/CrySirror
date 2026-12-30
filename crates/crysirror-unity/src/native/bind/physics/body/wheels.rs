@@ -8,6 +8,7 @@ use crate::{
     native::bind::props,
 };
 use glam::Quat;
+mod sprung;
 const TYPE: &str = "UnityEngine.WheelCollider";
 fn number(f: &Fields, name: &str, default: f32) -> f32 {
     props::num(props::field(f, name)).map_or(default, |v| v as f32)
@@ -33,8 +34,9 @@ fn drive(omega: f32, torque: f32, brake: f32, damp: f32, inertia: f32, h: f32) -
     v.signum() * (v.abs() - brake.max(0.) * h / inertia).max(0.) / (1. + damp.max(0.) * h / inertia)
 }
 fn friction(f: &Fields, axis: &str, slip: f32) -> f32 {
-    let params = f.fields(axis);
-    let read = |k: &str, d: f32| params.map_or(d, |p| number(p, k, d));
+    // Serialized WheelFrictionCurve stores m_ExtremumSlip etc. Composite
+    // setters use normalized field names when creating a new curve.
+    let read = |k: &str, d: f32| joints::part(f, axis.trim_start_matches("m_"), k, d);
     let side = axis == "m_SidewaysFriction";
     let peak = read("extremumSlip", if side { 0.2 } else { 0.4 }).max(1e-5);
     let end = read("asymptoteSlip", 2. * peak);
@@ -100,20 +102,24 @@ pub(super) fn step(e: &Engine, vm: &mut Runtime, sim: &mut Dynamics, dt: f32) ->
         let inertia = (0.5 * number(&f, "m_Mass", 20.) * radius * radius).max(1e-5);
         let mut hit = Fields::default();
         if let Some((other, s)) = ground {
-            let mut speed = v + state
-                .angular_velocity
-                .cross(s.point - state.pose.translation);
+            // Both bodies can rotate about an offset centre of mass.
+            let mut speed = sim
+                .world
+                .point_velocity(body.handle, s.point)
+                .map_err(anyhow_err)?;
             let target = body_of(e, other)?;
             if let Some(target) = target.and_then(|k| sim.bodies.get(&k)) {
-                let t = sim.world.state(target.handle).map_err(anyhow_err)?;
-                speed -= t.linear_velocity + t.angular_velocity.cross(s.point - t.pose.translation);
+                speed -= sim
+                    .world
+                    .point_velocity(target.handle, s.point)
+                    .map_err(anyhow_err)?;
             }
             let side = s.normal.cross(rot * Vec3::Z).normalize_or_zero();
             let front = side.cross(s.normal);
             let load = ((compression
-                - travel * (1. - number(&f, "m_SuspensionSpring.targetPosition", 0.5)))
-                * number(&f, "m_SuspensionSpring.spring", 35000.)
-                - speed.dot(up) * number(&f, "m_SuspensionSpring.damper", 4500.))
+                - travel * (1. - joints::part(&f, "suspensionSpring", "targetPosition", 0.5)))
+                * joints::part(&f, "suspensionSpring", "spring", 35000.)
+                - speed.dot(up) * joints::part(&f, "suspensionSpring", "damper", 4500.))
             .max(0.);
             let along = speed.dot(front);
             let denom = along.abs().max(1.);
@@ -182,6 +188,7 @@ pub(super) fn step(e: &Engine, vm: &mut Runtime, sim: &mut Dynamics, dt: f32) ->
     Ok(())
 }
 pub(in crate::native::bind::physics) fn install(vm: &mut Runtime, e: &Shared) {
+    sprung::install(vm, e);
     on(
         vm,
         e,
@@ -260,4 +267,20 @@ fn torque_braking_and_peak_slip() {
     assert_eq!(drive(0., -10., 0., 0., 1., 0.1), -1.);
     assert_eq!(friction(&f, "m_ForwardFriction", -0.4), -1.);
     assert_eq!(friction(&f, "m_SidewaysFriction", 1.), 0.5);
+}
+
+#[test]
+fn friction_uses_serialized_and_script_curve_fields() {
+    for (slip, peak, stiffness) in [
+        ("m_ExtremumSlip", "m_ExtremumValue", "m_Stiffness"),
+        ("extremumslip", "extremumvalue", "stiffness"),
+    ] {
+        let curve = Fields(vec![
+            (slip.into(), Field::Float(0.75)),
+            (peak.into(), Field::Float(1.5)),
+            (stiffness.into(), Field::Float(2.)),
+        ]);
+        let fields = Fields(vec![("m_ForwardFriction".into(), Field::Struct(curve))]);
+        assert_eq!(friction(&fields, "m_ForwardFriction", -0.75), -3.);
+    }
 }

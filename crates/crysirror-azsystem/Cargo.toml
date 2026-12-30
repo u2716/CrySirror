@@ -1,0 +1,23 @@
+[package]
+name = "crysirror-azsystem"
+description = "AZ System ASB interpreter and host adapter"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+crysirror-core.workspace = true
+crysirror-formats-arc.workspace = true
+crysirror-image.workspace = true
+crysirror-resource.workspace = true
+crysirror-runtime.workspace = true
+crysirror-squirrel.workspace = true
+crysirror-tasks.workspace = true
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+log = "0.4"
+serde.workspace = true
+serde_json.workspace = true

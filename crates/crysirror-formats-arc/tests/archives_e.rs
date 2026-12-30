@@ -493,9 +493,10 @@ fn glib_caller_mapping_and_lpk_filename_keys() {
     t.extend([1, b'a', 0, 0, 1, 0, 0, 0]);
     t.push(0);
     t.extend(36u32.to_le_bytes());
-    t.extend(3u32.to_le_bytes());
+    t.extend(4u32.to_le_bytes());
     assert_eq!(t.len(), 28);
-    let key2 = (b'x' as u32).rotate_left(7);
+    // The key comes from the name in upper case.
+    let key2 = (b'X' as u32).rotate_left(7);
     for p in t.chunks_exact_mut(4) {
         let n = u32::from_le_bytes(p.try_into().unwrap()) ^ key2;
         p.copy_from_slice(&n.to_le_bytes());
@@ -666,6 +667,17 @@ fn noa_raw_and_pe_resource_tree() {
     b.extend(b"filedata");
     b.extend(3u64.to_le_bytes());
     b.extend(b"ABC");
+    let mut small = cx();
+    small.limits.max_entry_size = 2;
+    let archive = crysirror_formats_arc::legacy_archive("entis/noa")
+        .unwrap()
+        .open(mem(b.clone()), &small)
+        .unwrap();
+    let stream = archive.open(0, &small).unwrap();
+    let mut part = [0; 2];
+    assert_eq!(stream.read_at(1, &mut part).unwrap(), 2);
+    assert_eq!(&part, b"BC");
+    assert_eq!(small.resident_bytes(), 0);
     assert_eq!(body("entis/noa", b), b"ABC");
     let mut b = vec![0; 1024];
     b[..2].copy_from_slice(b"MZ");
@@ -1185,4 +1197,384 @@ fn psb_embedded_png_resources() {
     let out = extract("yuzusoft/psb", b, &c);
     assert_eq!(out[0].0, "fixture_a.png");
     assert_eq!(png_pixel(&out[0].1), [10, 20, 30, 40]);
+}
+
+fn cyber_table(table: &[u8], digits: usize) -> Vec<u8> {
+    let packed = literals(table);
+    let mut out = decimal(table.len())[8 - digits..].to_vec();
+    out.extend_from_slice(&decimal(packed.len())[8 - digits..]);
+    out.extend(packed);
+    out
+}
+
+fn cyber_context(parts: Vec<(&str, Vec<u8>)>) -> DecodeContext {
+    let mut context = cx();
+    let paths: Vec<_> = parts.iter().map(|(name, _)| *name).collect();
+    context.parameters.insert(
+        "cyberworks/dat".into(),
+        serde_json::json!({"data_files": paths}),
+    );
+    deps(&mut context, "Arc01.dat", parts);
+    context
+}
+
+fn cyber_record(width: u32, id: u32, off: u32, kind: &[u8]) -> Vec<u8> {
+    let mut row: Vec<u8> = [width, id, 3, 3, off]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    row.extend(kind);
+    row.resize(width as usize + 4, 0xff);
+    row
+}
+
+#[test]
+fn cyberworks_mixed_short_and_split_records() {
+    let context = cyber_context(vec![
+        ("Arc04.dat", b"ABC".to_vec()),
+        ("Arc04a.dat", b"DEF".to_vec()),
+        ("Arc04b.dat", b"otherGHI".to_vec()),
+    ]);
+    let mut table = Vec::new();
+    for width in 18..=22 {
+        table.extend(cyber_record(width, width, 0, b"a0"));
+    }
+    table.extend(cyber_record(18, 25, 0, b"a\0"));
+    let mut split = cyber_record(23, 35, 5, b"a0");
+    *split.last_mut().unwrap() = 2;
+    table.extend(split);
+    let format = crysirror_formats_arc::legacy_archive("cyberworks/dat").unwrap();
+    let archive = format.open(mem(cyber_table(&table, 8)), &context).unwrap();
+    assert_eq!(archive.entries().len(), 7);
+    for (i, e) in archive.entries().iter().enumerate() {
+        assert_eq!(e.metadata["native_type"], if i == 5 { "a" } else { "a0" });
+        let file = archive.open(e.id, &context).unwrap();
+        assert_eq!(
+            read_all(file.as_ref(), 3).unwrap(),
+            if i == 6 { b"GHI" } else { b"ABC" }
+        );
+    }
+}
+
+#[test]
+fn cyberworks_four_digit_single_type_binary_and_csv() {
+    let mut data = b"--ABC".to_vec();
+    data.extend(literals(b"DEF"));
+    let context = cyber_context(vec![("Arc03.dat", data)]);
+    let table = cyber_record(17, 5, 2, b"a");
+    assert_eq!(
+        extract("cyberworks/dat", cyber_table(&table, 4), &context),
+        [("5.dat".to_owned(), b"ABC".to_vec())]
+    );
+    let text = b"\xef\xbb\xbf000005,3,3,2,a\r\nmenu.src,3,4,5,txt\r\n";
+    assert_eq!(
+        extract("cyberworks/dat", cyber_table(text, 4), &context),
+        [
+            ("5.dat".to_owned(), b"ABC".to_vec()),
+            ("menu.txt".to_owned(), b"DEF".to_vec())
+        ]
+    );
+}
+
+#[test]
+fn cyberworks_rejects_damaged_or_ambiguous_directories() {
+    let mut context = cyber_context(vec![("Arc04.dat", b"ABC".to_vec())]);
+    let format = crysirror_formats_arc::legacy_archive("cyberworks/dat").unwrap();
+    let single = cyber_record(17, 7, 0, b"a");
+    let double = cyber_record(18, 7, 0, b"a0");
+    let mut truncated = cyber_record(23, 3, 0, b"a0");
+    truncated.pop();
+    let mut wrong_length = cyber_table(&single, 4);
+    wrong_length.push(0);
+    for bad in [
+        wrong_length,
+        cyber_table(&single, 8),
+        cyber_table(&double, 4),
+        cyber_table(&truncated, 8),
+        cyber_table(&cyber_record(23, 3, 0, b"a0"), 8), // absent volume 255
+        cyber_table(&cyber_record(24, 1, 0, b"a0"), 8),
+        cyber_table(&cyber_record(18, 1, 1, b"a0"), 8),
+        cyber_table(&cyber_record(17, 1, u32::MAX, b"a"), 4),
+        cyber_table(b"../escape,3,3,0,a", 4),
+        cyber_table(b"row,3,3,0,a,x", 4),
+        cyber_table(b"row,3,3,0", 4),
+        cyber_table(b"row,-1,3,0,a", 4),
+        cyber_table(b"row,3,3,1,a", 4),
+    ] {
+        assert!(format.open(mem(bad), &context).is_err());
+    }
+    context.limits.max_entries = 1;
+    let two = cyber_table(b"0,3,3,0,a\n1,3,3,0,a", 4);
+    assert!(format.open(mem(two), &context).is_err());
+    context.limits.max_entry_size = 3;
+    let large = cyber_table(b"0,4,3,0,a", 4);
+    assert!(format.open(mem(large), &context).is_err());
+}
+
+#[test]
+fn cyberworks_path_table_preserves_id_width_order_and_volume_without_payloads() {
+    use crysirror_formats_arc::{CyberworksPathEntry, cyberworks_path_entries};
+    let mut table = cyber_record(22, 354, 0, b"h0");
+    table.extend(cyber_record(22, 364, 3, b"x0"));
+    let mut split = cyber_record(23, 12, 9, b"i0");
+    *split.last_mut().unwrap() = 2;
+    put(&mut split, 8, 6);
+    table.extend(split);
+    // Neither the media volume nor a resolver is available to this call.
+    let source = mem(cyber_table(&table, 8));
+    let paths = cyberworks_path_entries(source.as_ref(), &cx()).unwrap();
+    assert_eq!(
+        paths,
+        [
+            CyberworksPathEntry {
+                width: 22,
+                file_id: 354,
+                kind: *b"h0",
+                volume: 0,
+                offset: 0,
+                size: 3,
+                stored_size: 3
+            },
+            CyberworksPathEntry {
+                width: 23,
+                file_id: 12,
+                kind: *b"i0",
+                volume: 2,
+                offset: 9,
+                size: 6,
+                stored_size: 3
+            },
+        ]
+    );
+    let mut limits = cx();
+    limits.limits.max_entries = 2;
+    assert!(cyberworks_path_entries(source.as_ref(), &limits).is_err());
+    limits = cx();
+    limits.limits.max_entry_size = 5;
+    assert!(cyberworks_path_entries(source.as_ref(), &limits).is_err());
+    limits = cx();
+    limits.limits.max_index_size = 12;
+    assert!(cyberworks_path_entries(source.as_ref(), &limits).is_err());
+}
+
+#[test]
+fn cyberworks_path_table_rejects_truncated_volume_and_unsupported_header() {
+    use crysirror_formats_arc::cyberworks_path_entries;
+    let mut row = cyber_record(23, 1, 0, b"h0");
+    *row.last_mut().unwrap() = 0;
+    let mut broken = cyber_table(&row, 8);
+    // The extent is consistent but the last LZSS literal is absent. A
+    // decoder accepting padding would silently invent volume number zero.
+    broken.pop();
+    let packed = decimal(broken.len() - 16);
+    broken[8..16].copy_from_slice(&packed);
+    let context = cyber_context(vec![("Arc06.dat", b"ABC".to_vec())]);
+    let source = mem(broken);
+    assert!(cyberworks_path_entries(source.as_ref(), &context).is_err());
+    let format = crysirror_formats_arc::legacy_archive("cyberworks/dat").unwrap();
+    assert!(format.open(source, &context).is_err());
+    let old = mem(cyber_table(b"5,3,3,0,a", 4));
+    assert!(cyberworks_path_entries(old.as_ref(), &context).is_err());
+}
+
+#[test]
+fn cyberworks_plain_b_images_are_typed_and_pixels_survive_lzss() {
+    use crysirror_image::bmp_encode::{BmpDepth, encode_bmp};
+    let rgba = [17, 76, 224, 255];
+    let png = crysirror_image::encode_png_uncompressed(&crysirror_image::ImageSurface {
+        width: 1,
+        height: 1,
+        rgba: rgba.to_vec(),
+    })
+    .unwrap();
+    let bmp = encode_bmp(1, 1, &rgba, BmpDepth::Bgr24).unwrap();
+    for (width, kind, pixels, compressed) in [
+        (17, b"b".as_slice(), &bmp, false),
+        (22, b"b\0".as_slice(), &png, false),
+        (22, b"b\0".as_slice(), &bmp, true),
+        (23, b"b\0".as_slice(), &png, true),
+        (22, b"b0".as_slice(), &png, false),
+        (22, b"n0".as_slice(), &bmp, false),
+        (22, b"o0".as_slice(), &png, false),
+    ] {
+        let data = if compressed {
+            literals(pixels)
+        } else {
+            pixels.to_vec()
+        };
+        let mut entry = cyber_record(width, 2, 0, kind);
+        put(&mut entry, 8, pixels.len() as u32);
+        put(&mut entry, 12, data.len() as u32);
+        if width == 23 {
+            *entry.last_mut().unwrap() = 0;
+        }
+        let table = cyber_table(&entry, if width == 17 { 4 } else { 8 });
+        let context = cyber_context(vec![("Arc05.dat", data)]);
+        let files = extract("cyberworks/dat", table, &context);
+        assert_eq!(files[0].0, "2.png");
+        assert_eq!(png_pixel(&files[0].1), rgba);
+    }
+    let context = cyber_context(vec![("Arc05.dat", png.clone())]);
+    let csv = format!("title.src,{0},{0},0,b", png.len());
+    let files = extract("cyberworks/dat", cyber_table(csv.as_bytes(), 4), &context);
+    assert_eq!(files, [("title.png".to_owned(), png)]);
+}
+
+#[test]
+fn cyberworks_ordinary_media_keeps_unknown_bank_slots_and_reads_their_neighbors() {
+    let png = crysirror_image::encode_png_uncompressed(&crysirror_image::ImageSurface {
+        width: 1,
+        height: 1,
+        rgba: vec![13, 71, 19, 255],
+    })
+    .unwrap();
+    // Mono, 8 kHz, one 16-bit PCM impulse.
+    let mut wave = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    wave.extend(8000u32.to_le_bytes());
+    wave.extend(16000u32.to_le_bytes());
+    wave.extend(b"\x02\0\x10\0data\x02\0\0\0\xff\x7f");
+    // The first picture precedes the k0 marker that identifies a mixed table.
+    // Native IDs are deliberately sparse and out of order within each bank.
+    let members = [
+        (37, "b0", "37.png", b"unknown image".as_slice()),
+        (92, "k0", "92.dat", b"unknown sound".as_slice()),
+        (11, "b0", "11.png", png.as_slice()),
+        (18, "k0", "18.dat", wave.as_slice()),
+    ];
+    for (width, compress) in [(22, false), (23, true)] {
+        let mut table = Vec::new();
+        let mut volume = vec![0; 7];
+        for (id, kind, _, data) in members {
+            let stored = if compress {
+                literals(data)
+            } else {
+                data.to_vec()
+            };
+            let mut row = cyber_record(width, id, volume.len() as u32, kind.as_bytes());
+            put(&mut row, 8, data.len() as u32);
+            put(&mut row, 12, stored.len() as u32);
+            if width == 23 {
+                *row.last_mut().unwrap() = 0;
+            }
+            table.extend(row);
+            volume.extend(stored);
+        }
+        let mut context = cyber_context(vec![("Arc06.dat", volume)]);
+        context.parameters.get_mut("cyberworks/dat").unwrap()["ordinary_media"] = true.into();
+        let format = crysirror_formats_arc::legacy_archive("cyberworks/dat").unwrap();
+        let archive = format.open(mem(cyber_table(&table, 8)), &context).unwrap();
+        assert_eq!(archive.entries().len(), members.len());
+        for (ordinal, (id, kind, path, data)) in members.into_iter().enumerate() {
+            let entry = &archive.entries()[ordinal];
+            assert_eq!(entry.id, ordinal as u32);
+            assert_eq!(entry.metadata["file_id"], id);
+            assert_eq!(entry.metadata["native_type"], kind);
+            assert_eq!(entry.path, path);
+            assert_eq!(entry.size, data.len() as u64);
+            assert_eq!(entry.metadata["unsupported_audio"] == true, id == 92);
+            let opened = archive.open(entry.id, &context);
+            if ordinal < 2 {
+                let error = opened.err().expect("unknown member must fail on open");
+                let category = if kind == "b0" { "image" } else { "audio" };
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("Cyberworks {category} member"))
+                );
+            } else {
+                let reader = opened.unwrap();
+                assert_eq!(read_all(reader.as_ref(), entry.size).unwrap(), data);
+            }
+        }
+        assert_eq!(context.resident_bytes(), 0);
+    }
+}
+
+#[test]
+fn cyberworks_plain_b_rejects_unknown_payload_without_retyping_other_members() {
+    let context = cyber_context(vec![("Arc05.dat", b"XYZ".to_vec())]);
+    let format = crysirror_formats_arc::legacy_archive("cyberworks/dat").unwrap();
+    let table = cyber_table(&cyber_record(22, 0, 0, b"b\0"), 8);
+    let error = format.open(mem(table), &context).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported Cyberworks b image format")
+    );
+    let table = cyber_table(&cyber_record(22, 0, 0, b"c0"), 8);
+    let files = extract("cyberworks/dat", table, &context);
+    assert_eq!(files, [("0.dat".to_owned(), b"XYZ".to_vec())]);
+}
+
+#[test]
+#[ignore = "requires CYBERWORKS_2005_GAME pointing to the original 2005 installation"]
+fn cyberworks_installed_2005_directory_and_scenario_boundaries() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use crysirror_formats_arc::cyberworks_path_entries;
+    use std::io::Read;
+
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CYBERWORKS_2005_GAME").context("CYBERWORKS_2005_GAME")?,
+    );
+    let read = |name: &str| -> anyhow::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        let limit = 4 << 20;
+        std::fs::File::open(root.join(name))?
+            .take(limit + 1)
+            .read_to_end(&mut data)?;
+        ensure!(data.len() as u64 <= limit, "unexpected 2005 volume size");
+        Ok(data)
+    };
+    // No media volume is opened. Only ordinary path directory metadata
+    // and counts of script record kinds are checked.
+    let entries = cyberworks_path_entries(mem(read("Arc03.dat")?).as_ref(), &cx())?;
+    assert_eq!(entries.len(), 23);
+    for (i, entry) in entries.iter().enumerate() {
+        assert_eq!((entry.width, entry.volume), (22, 0));
+        assert_eq!(entry.file_id, 354 + i as u32);
+        assert_eq!(entry.kind, if i < 22 { *b"h0" } else { *b"i0" });
+        assert_eq!(entry.offset, 11 * i as u64);
+        assert_eq!(entry.size, if i < 22 { 11 } else { 12 });
+        assert_eq!(entry.stored_size, entry.size);
+    }
+    assert!(cyberworks_path_entries(mem(read("Arc02.dat")?).as_ref(), &cx())?.is_empty());
+    let context = cyber_context(vec![("Arc04.dat", read("Arc04.dat")?)]);
+    let format = crysirror_formats_arc::legacy_archive("cyberworks/dat").unwrap();
+    let archive = format.open(mem(read("Arc01.dat")?), &context)?;
+    assert_eq!(archive.entries().len(), 359);
+    let mut ids = std::collections::BTreeSet::new();
+    let mut counts = [0u32; 4];
+    for entry in archive
+        .entries()
+        .iter()
+        .filter(|e| e.metadata["native_type"] == "a0")
+    {
+        let id = entry.metadata["file_id"].as_u64().context("scenario ID")?;
+        assert!(ids.insert(id));
+        let scene = archive.open(entry.id, &context)?;
+        let data = read_all(scene.as_ref(), 128 << 10)?;
+        let mut rest = data.as_slice();
+        while !rest.is_empty() {
+            let (size, body) = rest
+                .split_first_chunk::<4>()
+                .context("short scenario header")?;
+            let length = u32::from_le_bytes(*size) as usize;
+            ensure!((1..=1024).contains(&length), "invalid scenario record size");
+            let (record, tail) = body
+                .split_at_checked(length)
+                .context("truncated scenario record")?;
+            let tag = match record {
+                [b'M', b'#', b'N', ..] => 0,
+                [b'M', b'$', b'N', ..] => 1,
+                [b'M', b'L', b'N', ..] => 2,
+                [b'S', ..] => 3,
+                _ => anyhow::bail!("unexpected scenario record kind"),
+            };
+            counts[tag] += 1;
+            rest = tail;
+        }
+    }
+    assert!(ids.into_iter().eq(0u64..126));
+    assert_eq!(counts, [42202, 6330, 935, 41000]);
+    Ok(())
 }

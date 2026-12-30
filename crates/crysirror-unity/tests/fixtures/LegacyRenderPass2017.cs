@@ -9,6 +9,9 @@ public static class CryLegacyPassFixture {
     public static float[] Data;
     public static RenderTexture Target, Previous;
     public static int Mode;
+    public static int DepthBits=24;
+    public static float ClearDepth=.625f;
+    public static void SetDepth(int bits,float clear) {DepthBits=bits;ClearDepth=clear;}
     public static void Configure() {
         GraphicsSettings.renderPipelineAsset=ScriptableObject.CreateInstance<CryLegacyPassAsset>();
     }
@@ -19,8 +22,8 @@ public static class CryLegacyPassFixture {
 public class CryLegacyPassPipeline : RenderPipeline {
     public override void Render(ScriptableRenderContext ctx,Camera[] cams) {
         base.Render(ctx,cams);
-        var t=new RenderTexture(32,16,24,RenderTextureFormat.ARGB32);
-        var prior=new RenderTexture(32,16,24,RenderTextureFormat.ARGB32);
+        var t=new RenderTexture(32,16,CryLegacyPassFixture.DepthBits,RenderTextureFormat.ARGB32);
+        var prior=new RenderTexture(32,16,CryLegacyPassFixture.DepthBits,RenderTextureFormat.ARGB32);
         CryLegacyPassFixture.Target=t;
         CryLegacyPassFixture.Previous=prior;
         if(!t.Create()||!prior.Create())throw new Exception("target not created");
@@ -33,7 +36,7 @@ public class CryLegacyPassPipeline : RenderPipeline {
         var dep=new RenderPassAttachment(RenderTextureFormat.Depth);
         var mode=CryLegacyPassFixture.Mode;
         dep.BindSurface(new RenderTargetIdentifier(mode==3?prior.depthBuffer:t.depthBuffer),false,mode!=1);
-        dep.Clear(Color.clear,.625f,0);
+        dep.Clear(Color.clear,CryLegacyPassFixture.ClearDepth,0);
         int key=Shader.PropertyToID("_Legacy2017PassMarker");
         Shader.SetGlobalFloat(key,3);
         var pass=new RenderPass(ctx,mode==2?31:32,16,1,new[]{col},dep);

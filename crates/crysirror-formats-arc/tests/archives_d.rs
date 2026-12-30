@@ -425,3 +425,110 @@ fn upstream_d_archive_corpus() {
         );
     }
 }
+fn nexas_pac(width: usize, method: u32, body: &[u8], orig: u32, footer: bool) -> Vec<u8> {
+    let mut archive = b"PAC\0".to_vec();
+    archive.extend(le(1));
+    archive.extend(le(method));
+    let mut record = fixed(b"test.bin", width);
+    record.extend(le(if footer { 12 } else { 24 + width as u32 }));
+    record.extend(le(orig));
+    record.extend(le(body.len() as u32));
+    if footer {
+        let packed = huffman_table(&record);
+        archive.extend(body);
+        archive.extend(&packed);
+        archive.extend(le(packed.len() as u32));
+    } else {
+        archive.extend(record);
+        archive.extend(body);
+    }
+    archive
+}
+
+fn nexas_read(data: Vec<u8>, cx: &DecodeContext) -> anyhow::Result<Vec<u8>> {
+    let mut registry = FormatRegistry::default();
+    crysirror_formats_arc::register(&mut registry)?;
+    let (id, archive) = registry.open(Arc::new(MemoryAssetReader(data.into())), None, cx)?;
+    assert_eq!(id, "nexas/pac");
+    assert_eq!(archive.entries()[0].path, "test.bin");
+    read_all(archive.open(0, cx)?.as_ref(), cx.limits.max_entry_size)
+}
+
+#[test]
+fn nexas_pac_index_variants_and_compression_methods() {
+    let cx = DecodeContext::new(ClientId(12));
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(b"abc").unwrap();
+    let compressed = z.finish().unwrap();
+    // Single segment with a raw three-byte block.
+    let zstd = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 3, 25, 0, 0, b'a', b'b', b'c'];
+    let huffman: Vec<u8> = huffman_table(b"abc").into_iter().map(|b| !b).collect();
+    for (method, bytes) in [
+        (0, b"abc".as_slice()),
+        (1, b"\x07abc"),
+        (2, huffman.as_slice()),
+        (3, &compressed),
+        (4, &compressed),
+        (4, b"abc"),
+        (7, &zstd),
+        (7, b"abc"),
+    ] {
+        for (width, footer) in [(32, false), (64, false), (64, true)] {
+            let data = nexas_pac(width, method, bytes, 3, footer);
+            assert_eq!(nexas_read(data, &cx).unwrap(), b"abc");
+            assert_eq!(cx.resident_bytes(), 0);
+        }
+    }
+    for pad in [1, 8, 15, 16] {
+        let mut padded = b"\x07abc".to_vec();
+        padded.extend(vec![0xbd; pad]);
+        let decoded = nexas_read(nexas_pac(64, 1, &padded, 3, true), &cx);
+        if pad == 16 {
+            assert!(decoded.is_err());
+        } else {
+            assert_eq!(decoded.unwrap(), b"abc");
+        }
+    }
+    // Equal sizes only signal stored data in the mixed compression modes.
+    let same = nexas_pac(64, 2, &[0x20, 0x80], 2, true);
+    assert_eq!(nexas_read(same, &cx).unwrap(), b"AA");
+}
+
+#[test]
+fn nexas_pac_rejects_invalid_ranges_streams_and_limits() {
+    let mut cx = DecodeContext::new(ClientId(12));
+    for method in [1, 2, 3, 5, 6, 7] {
+        let corrupt = nexas_pac(64, method, &[0xff; 40], 3, true);
+        assert!(nexas_read(corrupt, &cx).is_err(), "method {method}");
+        assert_eq!(cx.resident_bytes(), 0);
+    }
+    let mut overlap = nexas_pac(32, 0, b"abc", 3, false);
+    set(&mut overlap, 44, 40);
+    assert!(nexas_read(overlap, &cx).is_err());
+    let mut truncated = nexas_pac(64, 0, b"abc", 3, true);
+    truncated.pop();
+    assert!(nexas_read(truncated, &cx).is_err());
+    cx.limits.max_index_size = 75;
+    assert!(nexas_read(nexas_pac(64, 0, b"abc", 3, true), &cx).is_err());
+}
+
+#[test]
+fn nexas_duplicate_names_preserve_both_payloads() {
+    let mut bytes = b"PAC\0".to_vec();
+    bytes.extend(le(2));
+    bytes.extend(le(0));
+    for (i, name) in [b"Tile.bmp", b"tile.bmp"].iter().enumerate() {
+        bytes.extend(fixed(*name, 32));
+        bytes.extend(le(100 + i as u32));
+        bytes.extend(le(1));
+        bytes.extend(le(1));
+    }
+    bytes.extend([11, 22]);
+    assert_eq!(
+        extract("nexas/pac", bytes),
+        vec![
+            ("Tile.bmp".to_owned(), vec![11]),
+            ("__pac_duplicates/1/tile.bmp".to_owned(), vec![22])
+        ]
+    );
+}

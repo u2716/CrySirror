@@ -416,6 +416,14 @@ impl QlieVm {
             .map(|(i, s)| {
                 if is_native_label_arg(&kind, ins.op.as_str(), i) {
                     m.eval_label(s).map(Value::Text)
+                } else if kind == "misc"
+                    && ins.op == "fsha"
+                    && i == 0
+                    && s.trim().eq_ignore_ascii_case("self")
+                {
+                    // Native 6F04DC compares the raw argument against "self"
+                    // before expression evaluation so bare `self` denotes ParamStr(0).
+                    Ok(Value::Text("self".into()))
                 } else {
                     m.eval(s)
                 }
@@ -3631,6 +3639,7 @@ pub(super) mod cfg_query_tests {
             parameters: Vec::new(),
             executable: None,
             loose_overrides: Vec::new(),
+            pc_system_data_path: None,
         };
         let mut vm = QlieVm::new(ClientId(1), config).unwrap();
         let program = Program::parse_text(script, "").unwrap();
@@ -4020,6 +4029,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -4113,6 +4123,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -4209,6 +4220,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -4313,6 +4325,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -4453,6 +4466,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -4544,6 +4558,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -4785,6 +4800,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -4904,6 +4920,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -5101,6 +5118,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -5214,6 +5232,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -5367,6 +5386,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -5623,6 +5643,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -5959,6 +5980,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -6056,6 +6078,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -6180,6 +6203,7 @@ mod mix_group_tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap();
@@ -6285,6 +6309,7 @@ mod optional_argument_tests {
             parameters: Vec::new(),
             executable: None,
             loose_overrides: Vec::new(),
+            pc_system_data_path: None,
         };
         let mut vm = QlieVm::new(ClientId(1), config).unwrap();
         let mut host = Host;
@@ -6340,6 +6365,7 @@ mod optional_argument_tests {
             parameters: Vec::new(),
             executable: None,
             loose_overrides: Vec::new(),
+            pc_system_data_path: None,
         };
         let mut vm = QlieVm::new(ClientId(1), config).unwrap();
         let mut host = Host;
@@ -6385,6 +6411,7 @@ mod optional_argument_tests {
             parameters: Vec::new(),
             executable: None,
             loose_overrides: Vec::new(),
+            pc_system_data_path: None,
         };
         let mut vm = QlieVm::new(ClientId(1), config).unwrap();
         let mut host = Host;
@@ -6501,6 +6528,7 @@ mod optional_argument_tests {
             parameters: Vec::new(),
             executable: None,
             loose_overrides: Vec::new(),
+            pc_system_data_path: None,
         };
         let mut vm = QlieVm::new(ClientId(1), config).unwrap();
         vm.objects.insert(

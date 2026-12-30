@@ -6,7 +6,7 @@ use crysirror_dotnet::clr::{MethodHandle, value::ManagedByRef};
 use std::{env, fs, path::PathBuf};
 
 #[test]
-#[ignore = "requires the exact original modern Linux Mono CoreModule and companions"]
+#[ignore = "requires original modern Linux or Windows Mono CoreModule and companions"]
 fn original_mesh_submesh_index_queries_reuse_typed_lists_and_apply_base_vertex()
 -> anyhow::Result<()> {
     let v = env::var("UNITY_FRAMEWORK_VERSION")?;
@@ -23,7 +23,7 @@ fn original_mesh_submesh_index_queries_reuse_typed_lists_and_apply_base_vertex()
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let engine = session::empty_engine_for_target(&v, [640, 480], Some(24));
+    let engine = session::empty_engine_for_target(&v, [640, 480], Some(super::super::modern_mono::test_target()?));
     bind::install(&mut vm, &engine);
     let mesh_ty = vm.find_type(asm, MESH)?;
     let desc = vm.find_type(asm, "UnityEngine.Rendering.SubMeshDescriptor")?;
@@ -175,7 +175,7 @@ fn original_mesh_submesh_index_queries_reuse_typed_lists_and_apply_base_vertex()
     }
     let triangles = vm.find_method(asm, MESH, "get_triangles", 0)?;
     let full = vm
-        .invoke(triangles, &[sample.clone()])?
+        .invoke(triangles.clone(), &[sample.clone()])?
         .context("original aggregate triangles")?;
     assert_eq!(
         vm.array_values(&full)?,
@@ -184,6 +184,32 @@ fn original_mesh_submesh_index_queries_reuse_typed_lists_and_apply_base_vertex()
             .map(Value::I32)
             .collect::<Vec<_>>()
     );
+    // Four disjoint ranges in nine indices. Counting all descriptors as
+    // triangles would incorrectly cap this at three submeshes.
+    let mut descriptors = Vec::new();
+    for (start, count, kind) in [(0, 1, 5), (1, 2, 3), (3, 2, 4), (5, 4, 2)] {
+        let blank = vm.default_value(&desc)?;
+        let cell = vm.new_array(desc.clone(), vec![blank])?;
+        let _cell = vm.root(cell)?;
+        let r = ManagedByRef::ArrayElement { array: cell, index: 0 };
+        vm.invoke(init.clone(), &[Value::ByRef(r.clone()), Value::I32(start),
+            Value::I32(count), Value::I32(kind)])?;
+        descriptors.push(vm.read_byref(&r)?);
+    }
+    let array_type = vm.sz_array_type(&desc)?;
+    let flags = vm.find_type(asm, "UnityEngine.Rendering.MeshUpdateFlags")?;
+    let bulk = vm.find_method_by_signature(&mesh_ty, "SetSubMeshes",
+        &[array_type, i32t.clone(), i32t.clone(), flags])?;
+    let array = Value::Object(vm.new_array(desc, descriptors)?);
+    vm.invoke(bulk, &[sample.clone(), array, Value::I32(0), Value::I32(4), Value::I32(0)])?;
+    let get = vm.find_method_by_signature(&mesh_ty, "GetIndices", &[i32t.clone(), bt])?;
+    for (i, raw) in [&[7][..], &[0, 2], &[1, 7], &[2, 1, 0, 7]].into_iter().enumerate() {
+        let values = vm.invoke(get.clone(), &[sample.clone(), Value::I32(i as i32), Value::I32(1)])?
+            .context("original mixed index range")?;
+        assert_eq!(vm.array_values(&values)?, raw.iter().copied().map(Value::I32).collect::<Vec<_>>());
+    }
+    let faces = vm.invoke(triangles, &[sample])?.context("aggregate mixed topology")?;
+    assert_eq!(vm.array_values(&faces)?, [2, 1, 0, 2, 0, 7].map(Value::I32));
     println!(
         "{v}: original per-submesh index and triangle arrays plus Int32/UInt16 lists use correct base vertex and reuse caller backing"
     );

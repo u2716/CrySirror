@@ -88,6 +88,16 @@ fn transform_vertex(v: VertexIn) -> VertexOut {
     o.world = world.xyz;
     o.normal = (object.normal * vec4<f32>(v.normal, 0.0)).xyz;
     o.tangent = vec4<f32>((object.model * vec4<f32>(v.tangent.xyz, 0.0)).xyz, v.tangent.w);
+    // A reflected model reverses cross(N,T) relative to the transformed
+    // bitangent. Account for it once, after any mesh-space conversion.
+    // Standard lit surfaces (including surface hooks), irradiance atlases
+    // and vertex blends share this frame. Native VP conventions stay intact.
+    let effect = material.surface.y;
+    let standard_tbn = effect <= 3.0 || effect == 6.0 || effect == 7.0 || effect == 12.0;
+    if standard_tbn && material.alpha.z == 0.0 && material.indirect.w == 0.0 {
+        let orientation = dot(cross(object.model[0].xyz, object.model[1].xyz), object.model[2].xyz);
+        o.tangent.w = select(v.tangent.w, -v.tangent.w, orientation < 0.0);
+    }
     if material.surface.y == 11.0 {
         // The matched VP maps v2 (N) and v3 (T) through the same three
         // inverse-transpose rows, and normalises each before interpolation.
@@ -153,11 +163,15 @@ fn d_ggx(nh: f32, a: f32) -> f32 {
     let d = nh * nh * (a2 - 1.0) + 1.0;
     return a2 / (PI * d * d);
 }
-fn v_smith_ggx_correlated(nv: f32, nl: f32, a: f32) -> f32 {
-    let a2 = a * a;
-    let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
-    let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
+fn v_smith_ggx_split(nv: f32, nl: f32, view_a: f32, light_a: f32) -> f32 {
+    let av2 = view_a * view_a;
+    let al2 = light_a * light_a;
+    let gv = nl * sqrt(nv * nv * (1.0 - av2) + av2);
+    let gl = nv * sqrt(nl * nl * (1.0 - al2) + al2);
     return 0.5 / max(gv + gl, 1e-5);
+}
+fn v_smith_ggx_correlated(nv: f32, nl: f32, a: f32) -> f32 {
+    return v_smith_ggx_split(nv, nl, a, a);
 }
 fn f_schlick(c: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - c, 5.0);
@@ -172,12 +186,44 @@ struct Light {
     direction_kind: vec4<f32>,
     intensity: vec4<f32>,
     cone: vec4<f32>,
-    right: vec4<f32>,
-    up: vec4<f32>,
+    right: vec3<f32>,
+    object_mask: u32,
+    up: vec3<f32>,
+    rendering_mask: u32,
+    shadow_strength: f32,
+    radius_sq: f32,
+    projection: u32,
+    shadow_bias: f32,
 };
 @group(0) @binding(9) var<storage, read> lights: array<Light>;
 @group(0) @binding(10) var<storage, read> light_grid: array<vec2<u32>>;
 @group(0) @binding(11) var<storage, read> light_indices: array<u32>;
+fn masked_atlas() -> bool {
+    return material.surface.y == 6.0 && material.effect_params[1].z > 0.5 && material.effect_params[1].w > 0.5;
+}
+fn irradiance_uv(i: VertexOut, dimensions: vec2<u32>) -> vec2<f32> {
+    let st = material.effect_params[0];
+    let source = select(i.uv, i.aux.xy, material.effect_params[1].x > 0.5);
+    let half_texel = vec2<f32>(0.5) / vec2<f32>(dimensions);
+    return clamp(source * st.xy + st.zw, half_texel, vec2<f32>(1.0) - half_texel);
+}
+// Low three selector bits: 0 disabled, 1..4 RGBA. Static receivers read
+// the sampled atlas instead of the optional per-object probe mask.
+fn baked_visibility(selector: u32, atlas_mask: vec4<f32>) -> f32 {
+    let channel = selector & 7u;
+    if channel == 0u || channel > 4u { return 1.0; }
+    if masked_atlas() { return atlas_mask[channel - 1u]; }
+    let address = object.draw_probe.w >> 7u;
+    if address == 0u { return 1.0; }
+    let start = light_indices[arrayLength(&light_indices)-2u] + address - 1u;
+    return bitcast<f32>(light_indices[start + channel - 1u]);
+}
+// HDRP LightEvaluation: if the map contains only non-lightmapped casters
+// keep the darker shadow. Otherwise fade from the mask to the full map.
+fn mixed_visibility(selector: u32, baked: f32, realtime: f32, dimmer: f32) -> f32 {
+    let combined = select(realtime, min(baked, realtime), (selector & 8u) != 0u);
+    return mix(baked, combined, dimmer);
+}
 // Legacy drawables can sample their authored incident-light field by the
 // final shading normal. No additional fragment-storage binding is needed.
 // Native irradiance cubes already contain diffuse cosine convolution. The
@@ -219,8 +265,8 @@ fn drawable_mask(uv:vec2<f32>)->f32{
         mix(drawable_mask_byte(ij+vec2<i32>(0,1)),drawable_mask_byte(ij+vec2<i32>(1,1)),f.x),f.y);
 }
 @group(0) @binding(13) var shadow_atlas: texture_depth_2d;
-// Mirrors lights::SHADOW_TILES_PER_ROW / SHADOW_ATLAS / SHADOW_TILE; the
-// atlas is 8192×4096: local tiles left, virtual shadow pages right (vsm.rs).
+// Local tiles always occupy the first 4096². Only the shared layout
+// includes the virtual shadow pages to their right (vsm.rs).
 const ATLAS_TILES: u32 = 8u;
 const ATLAS_DIMS: vec2<f32> = vec2<f32>(8192.0, 4096.0);
 const ATLAS_TILE: f32 = 512.0;
@@ -231,7 +277,7 @@ const VSM_WINDOW: i32 = 64;
 
 // PCF visibility from the local shadow atlas; point lights pick the cube face
 // by the major axis (faces +X, -X, +Y, -Y, +Z, -Z as in lights::CUBE_FACES).
-fn local_shadow(slot: f32, kind: f32, world: vec3<f32>, light_pos: vec3<f32>, ng: vec3<f32>) -> f32 {
+fn local_shadow(slot: f32, kind: f32, world: vec3<f32>, light_pos: vec3<f32>, ng: vec3<f32>, bias: f32) -> f32 {
     if slot < 0.0 {
         return 1.0;
     }
@@ -250,12 +296,28 @@ fn local_shadow(slot: f32, kind: f32, world: vec3<f32>, light_pos: vec3<f32>, ng
         tile = tile + face;
     }
     // Normal offset of ~1.5 shadow texels at this distance (90° frustum).
-    let offset = length(d) * 2.0 / ATLAS_TILE * 1.5;
+    var offset = length(d) * 2.0 / ATLAS_TILE * 1.5;
+    if bias >= 0. {
+        offset = length(d) * bias;
+    } else if kind > 1.5 {
+        // Default area projection uses a virtual eye and a 120 degree frustum.
+        let eye_depth = (shadow_data.tiles[tile] * vec4<f32>(world, 1.)).w;
+        offset = max(eye_depth, 0.) * 3.4641016 / ATLAS_TILE * 1.5;
+    }
     let p = shadow_data.tiles[tile] * vec4<f32>(world + ng * offset, 1.0);
     if p.w <= 0.0 {
         return 1.0;
     }
     let ndc = p.xyz / p.w;
+    // Outside a projected area shadow, clamping to the tile would extrude
+    // the last row of blockers across unbounded surfaces.
+    let edge = select(1., 1. - 1. / ATLAS_TILE, bias >= 0.);
+    if (kind > 1.5 || bias >= 0.) && (any(abs(ndc.xy) > vec2<f32>(edge)) || ndc.z < 0. || ndc.z > 1.) {
+        return 1.;
+    }
+    // Keep tile math in the shared atlas grid. When only the local bank is
+    // allocated, its pixel centers have exactly twice the normalized X.
+    let x_scale = select(1.0, 2.0, textureDimensions(shadow_atlas).x == 4096u);
     let origin = vec2<f32>(f32(tile % ATLAS_TILES), f32(tile / ATLAS_TILES)) * ATLAS_TILE / ATLAS_DIMS;
     let texel = 1.0 / ATLAS_DIMS;
     let lo = origin + 1.5 * texel;
@@ -265,7 +327,7 @@ fn local_shadow(slot: f32, kind: f32, world: vec3<f32>, light_pos: vec3<f32>, ng
     for (var y = -1; y <= 1; y = y + 1) {
         for (var x = -1; x <= 1; x = x + 1) {
             let q = clamp(uv + vec2<f32>(f32(x), f32(y)) * texel, lo, hi);
-            sum = sum + textureSampleCompareLevel(shadow_atlas, shadow_sampler, q, ndc.z - 1e-5);
+            sum = sum + textureSampleCompareLevel(shadow_atlas, shadow_sampler, vec2<f32>(q.x * x_scale, q.y), ndc.z - 1e-5);
         }
     }
     return sum / 9.0;
@@ -286,6 +348,15 @@ fn cluster_of(frag: vec2<f32>, view_depth: f32) -> u32 {
 
 // Dielectric specular weight (KHR_materials_specular); 1 for metals.
 var<private> spec_weight: f32 = 1.0;
+// Keep visibility out of Fresnel when computing the energy split.
+var<private> direct_spec_visibility: vec3<f32> = vec3<f32>(1.);
+
+// Jimenez et al., Practical Real-Time Strategies for Accurate Indirect Occlusion.
+fn bounced_visibility(v: f32, reflectance: vec3<f32>) -> vec3<f32> {
+    let bounce = reflectance * (2.0404*v*v - 4.7951*v + 2.7552)
+        + vec3<f32>(-0.3324*v*v + 0.6417*v + 0.6903);
+    return max(vec3<f32>(v), v*bounce);
+}
 
 // Cook-Torrance response to unit illuminance from direction l (times n·l).
 // Materials that are not tone mapped (`raster.w`): the colour the view's
@@ -355,7 +426,7 @@ fn material_cube(r: vec3<f32>) -> vec3<f32> {
     let texel = 1.5 / f32(textureDimensions(t_emissive).x);
     let face_uv = clamp(st * 0.5 + 0.5, vec2<f32>(texel), vec2<f32>(1.0-texel));
     let tile = vec2<f32>(f32(face % 3u), f32(face / 3u));
-    return textureSampleLevel(t_emissive, s_material,(tile+face_uv)/vec2<f32>(3.0,2.0),0.0).rgb;
+    return material_sample(4u, textureSampleLevel(t_emissive, s_material,(tile+face_uv)/vec2<f32>(3.0,2.0),0.0)).rgb;
 }
 var<private> strand_one: vec3<f32>;
 var<private> strand_two: vec3<f32>;
@@ -378,12 +449,12 @@ fn probe_gloss(nh: f32) -> f32 {
     let cosine = clamp(nh, 0.0, 1.0);
     return probe_mask.x * (a.x * pow(cosine, e.x) + b.x * pow(cosine, e.y));
 }
-fn probe_brdf(n:vec3<f32>, v:vec3<f32>, l:vec3<f32>, base:vec3<f32>) -> vec3<f32> {
+fn probe_brdf(n:vec3<f32>, v:vec3<f32>, l:vec3<f32>, base:vec3<f32>, specular:f32) -> vec3<f32> {
     let nl = dot(n,l);
     let wrap = material.effect_params[0].rgb;
     let diffuse = max((vec3<f32>(nl) + wrap) / (vec3<f32>(1.0) + wrap), vec3<f32>(0.0));
     let nh = dot(n, v+l) / max(length(v+l), 1e-6);
-    return base * diffuse / PI + vec3<f32>(probe_gloss(nh) * max(nl,0.0));
+    return base * diffuse / PI + vec3<f32>(specular * probe_gloss(nh) * max(nl,0.0));
 }
 var<private> local_gloss_mask: f32;
 fn masked_local_gloss(nh: f32) -> vec3<f32> {
@@ -391,9 +462,9 @@ fn masked_local_gloss(nh: f32) -> vec3<f32> {
     return p[0].rgb * local_gloss_mask * (p[0].w * pow(nh, p[1].x) + p[1].y * pow(nh, p[1].z));
 }
 
-fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, metallic: f32, f0: vec3<f32>, a: f32, nv: f32) -> vec3<f32> {
+fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, metallic: f32, f0: vec3<f32>, a: f32, nv: f32, specular: f32, min_alpha: f32) -> vec3<f32> {
     if material.surface.y == 26.0 {
-        return probe_brdf(n, v, l, base);
+        return probe_brdf(n, v, l, base, specular);
     }
     if material.surface.y == 14.0 {
         return base * (1.0 - metallic) / PI * toon_step(dot(n, l));
@@ -404,13 +475,15 @@ fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, base: vec3<f32>, metallic: f32
     }
     let h = normalize(v + l);
     if material.surface.y == 17.0 {
-        return (base / PI + masked_local_gloss(max(dot(n,h),0.0))) * nl;
+        return (base / PI + specular * masked_local_gloss(max(dot(n,h),0.0))) * nl;
     }
     if material.surface.y == 18.0 {
-        return (base/PI + strand_highlights(h)) * nl;
+        return (base/PI + specular * strand_highlights(h)) * nl;
     }
     let f = f_schlick(max(dot(v, h), 0.0), f0) * spec_weight;
-    let spec = d_ggx(max(dot(n, h), 0.0), a) * v_smith_ggx_correlated(nv, nl, a) * f;
+    // The view-dependent Smith term is evaluated before each light's clamp.
+    let light_a = max(a, min_alpha);
+    let spec = d_ggx(max(dot(n, h), 0.0), light_a) * v_smith_ggx_split(nv, nl, a, light_a) * f * specular * direct_spec_visibility;
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     if (material.surface.y==8.0 || material.surface.y==9.0) && material.effect_params[0].w==1.0 {
         // Angular rock/snow FP114 0x4c0/0x4d0: add T13.rgb before the
@@ -439,7 +512,7 @@ fn range_window(d2: f32, r: f32) -> f32 {
 // represented by the host. Shadowed, spot, rect and directional volumes
 // keep their existing route; the retail T5 radial texture is not assumed.
 fn shared_point(light:Light)->bool {
-    return light.direction_kind.w<0.5 && light.intensity.w<0.0 && !(frame.rt_shadow.y>0.5 && light.cone.w>0.5);
+    return (light.projection & 65535u)==0u && light.direction_kind.w<0.5 && light.intensity.w<0.0 && !(frame.rt_shadow.y>0.5 && light.cone.w>0.5);
 }
 // Original RSX half destinations round the signed normalized radius and
 // LUT sample. Implement binary16 round-to-even without requiring Metal
@@ -555,7 +628,7 @@ fn fs_screen_light(@builtin(position) clip:vec4<f32>)->@location(0) vec4<f32> {
 
 fn temple_stone_point_normal(uv:vec2<f32>,mask:f32,ng:vec3<f32>,tangent:vec4<f32>)->vec3<f32>{
     let softness=material.indirect.w;
-    let h=textureSample(t_opacity,s_material,uv).g;
+    let h=material_sample(5u, textureSample(t_opacity,s_material,uv)).g;
     let a=textureSample(t_normal,s_material,uv).ag;
     let b=textureSample(t_mr,s_material,uv*material.liquid_tiling.z).ag;
     // Native normal FP51 +0x020..+0x250: it mixes the two encoded AG
@@ -567,23 +640,115 @@ fn temple_stone_point_normal(uv:vec2<f32>,mask:f32,ng:vec3<f32>,tangent:vec4<f32
     // post sphere reads them back as-is; no final GLSL normalize().
     return 2.*round(clamp(0.5*n+0.5,vec3<f32>(0.),vec3<f32>(1.))*255.)/255.-1.;
 }
-fn local_lights(world: vec3<f32>, clip: vec2<f32>, ng: vec3<f32>, n: vec3<f32>, legacy_n: vec3<f32>, v: vec3<f32>, base: vec3<f32>, metallic: f32, f0: vec3<f32>, a: f32, nv: f32) -> vec3<f32> {
+// Cosine-weighted solid angle of a one-sided rectangle. Clip the polygon
+// against the receiver horizon before integrating the spherical edges.
+// At large distances this converges to area * cos(emitter) * cos(receiver) / d².
+fn rect_edge(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let c = cross(a, b);
+    let s = length(c);
+    // Compare angular separation, independent of the scene's length unit.
+    if s * s <= 1e-14 * dot(a, a) * dot(b, b) { return vec3<f32>(0.0); }
+    return c * (atan2(s, dot(a, b)) / s);
+}
+
+fn rect_irradiance(center: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let corners = array<vec3<f32>, 4>(center-dx-dy, center+dx-dy, center+dx+dy, center-dx+dy);
+    var edges = vec3<f32>(0.);
+    var first = vec3<f32>(0.);
+    var prev = vec3<f32>(0.);
+    var count = 0u;
+    for (var j=0u; j<4u; j+=1u) {
+        let a = corners[j];
+        let b = corners[(j+1u)%4u];
+        let da = dot(a, n);
+        let db = dot(b, n);
+        if da <= 0. && db <= 0. { continue; }
+        var p = a;
+        var q = b;
+        if da <= 0. { p = mix(a, b, da/(da-db)); }
+        if db <= 0. { q = mix(a, b, da/(da-db)); }
+        if count == 0u { first = p; }
+        else if da <= 0. { edges += rect_edge(prev, p); }
+        edges += rect_edge(p, q);
+        prev = q;
+        count += 1u;
+    }
+    if count == 0u { return vec3<f32>(0.); }
+    return 0.5 * (edges + rect_edge(prev, first));
+}
+
+// Inverse linear transform for a normalized cosine approximation to GGX.
+// Reflection doubles small half-vector slopes. Near the mirror ray their
+// two angular widths are 2*alpha and 2*alpha*N.V. Let the width w approach
+// one for rough surfaces, where the transform becomes the identity.
+// In the incidence frame with t=(s,0,0) and c²=1-s², the rows are
+// [c²,0,c*s], [0,1,0], [0,0,w]. Thus the mirror ray (-s,0,c) maps to
+// the pole, and the receiver hemisphere maps onto itself.
+fn rect_lobe_ray(p: vec3<f32>, n: vec3<f32>, t: vec3<f32>, c: f32, w: f32) -> vec3<f32> {
+    let z = dot(n, p);
+    return p + n * ((w - 1.) * z) + t * (c * z - dot(t, p));
+}
+
+fn rect_specular_coverage(center: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
+                          n: vec3<f32>, v: vec3<f32>, a: f32) -> f32 {
+    let w = min(1., 2. * a * inverseSqrt(1. + 3. * a * a));
+    let t = (v - n * dot(v, n)) * sqrt(max(0., 1. - w * w));
+    let c = sqrt(max(w * w, 1. - dot(t, t)));
+    let integral = rect_irradiance(rect_lobe_ray(center, n, t, c, w),
+        rect_lobe_ray(dx, n, t, c, w), rect_lobe_ray(dy, n, t, c, w), n);
+    return clamp(dot(n, integral) / PI, 0., 1.);
+}
+
+// Local axes store the aperture half-extents. Squared length after
+// mapping the unit cube to a sphere is 1 - product(1 - coordinate^2).
+fn rect_distance_sq(delta:vec3<f32>, right:vec3<f32>, up:vec3<f32>, axial:f32, r:f32)->f32 {
+    let half_size=max(vec2<f32>(length(right),length(up)),vec2<f32>(1e-6));
+    let lateral=vec2<f32>(dot(delta,right),dot(delta,up))/half_size;
+    let unit=vec3<f32>(lateral/(half_size+vec2<f32>(r)),axial/r);
+    let tail=max(vec3<f32>(1.)-unit*unit,vec3<f32>(0.));
+    return 1.-tail.x*tail.y*tail.z;
+}
+
+fn local_lights(world: vec3<f32>, clip: vec2<f32>, ng: vec3<f32>, n: vec3<f32>, legacy_n: vec3<f32>, v: vec3<f32>, base: vec3<f32>, metallic: f32, f0: vec3<f32>, a: f32, nv: f32, dfg: vec2<f32>, atlas_mask: vec4<f32>) -> vec3<f32> {
     if frame.clusters.z < 0.5 {
         return vec3<f32>(0.0);
     }
     let depth = -(frame.view * vec4<f32>(world, 1.0)).z;
     let cell = light_grid[cluster_of(clip, depth)];
     let use_screen_points=has_screen_light() && (material.surface.y==25. || ((material.surface.y==8. || material.surface.y==9.) && material.effect_params[0].w==1.));
+    var receiver: ContactOrigin;
+    if frame.contact[0].x > 0. && frame.misc.w == 0. && cell.y > 0u {
+        receiver = contact_origin(clip);
+    }
     var sum=vec3<f32>(0.);
     if use_screen_points {sum=base*light_at_pixel(clip).rgb;}
     for (var k = 0u; k < cell.y; k = k + 1u) {
         let li = lights[light_indices[cell.x + k]];
+        if (li.object_mask & object.draw_probe.y) == 0u || (li.rendering_mask & object.draw_probe.z) == 0u {
+            continue;
+        }
         let kind = li.direction_kind.w;
         let r = li.position_range.w;
         var p = li.position_range.xyz;
         let center = world - p;
         let dc2 = dot(center, center);
-        if dc2 >= r * r {
+        let projection = li.projection & 3u;
+        let parallel = projection == 2u;
+        let albedo = select(base, vec3<f32>(0.), (li.projection & 4u) != 0u);
+        let specular_gain = select(1., 0., (li.projection & 8u) != 0u);
+        let hard_range = (li.projection & 16u) != 0u;
+        let box_range = (li.projection & 32u) != 0u && kind == 2.;
+        let selector = (li.projection >> 6u) & 15u;
+        let axial = dot(center, li.direction_kind.xyz);
+        if projection != 0u {
+            // The right and up axes carry aperture half-extents. A pyramid
+            // grows with depth, an orthographic projector has parallel rays.
+            let extent = select(axial, 1., parallel);
+            if axial <= 0. || axial >= r
+                || abs(dot(center, li.right)) > extent * dot(li.right, li.right)
+                || abs(dot(center, li.up)) > extent * dot(li.up, li.up) { continue; }
+        }
+        if !parallel && !box_range && dc2 >= r * r {
             continue;
         }
         let exponent = li.cone.z;
@@ -597,13 +762,53 @@ fn local_lights(world: vec3<f32>, clip: vec2<f32>, ng: vec3<f32>, n: vec3<f32>, 
             }
             let e = li.intensity.rgb * shape;
             if kind > 3.5 {
-                sum = sum + base * (1.0 - metallic) * e / PI;
+                sum = sum + albedo * (1.0 - metallic) * e / PI;
             } else {
-                sum = sum + brdf(n, v, -li.direction_kind.xyz, base, metallic, f0, a, nv) * e;
+                sum = sum + brdf(n, v, -li.direction_kind.xyz, albedo, metallic, f0, a, nv, specular_gain, 0.) * e;
             }
             continue;
         }
         if kind > 1.5 {
+            if li.cone.x > 0.5 {
+                if dot(center, li.direction_kind.xyz) <= 0. { continue; }
+                var q = dc2 / (r*r);
+                if box_range {
+                    q = rect_distance_sq(center, li.right, li.up, axial, r);
+                    if q >= 1. { continue; }
+                }
+                let fade = select(1. - q*q, 1., hard_range);
+                let omega = rect_irradiance(-center, li.right, li.up, n);
+                let weight = length(omega);
+                if weight > 0. && dot(n, omega) > 0. {
+                    let area = max(4. * length(cross(li.right, li.up)), 1e-6);
+                    var lobe: vec3<f32>;
+                    let mode = material.surface.y;
+                    if mode == 14. || mode == 17. || mode == 18. || mode == 25. || mode == 26.
+                       || ((mode == 8. || mode == 9.) && material.effect_params[0].w == 1.) {
+                        // These surfaces supply a custom, non-GGX light response.
+                        lobe = brdf(n, v, omega / weight, albedo, metallic, f0, a, nv, specular_gain, 0.) * weight;
+                    } else {
+                        let h = normalize(v + omega / weight);
+                        let f = f_schlick(clamp(dot(v, h), 0., 1.), f0) * spec_weight;
+                        let kd = (vec3<f32>(1.) - f) * (1. - metallic);
+                        let diffuse = kd * albedo * (dot(n, omega) / PI);
+                        // The split-sum LUT gives energy for the full hemisphere.
+                        // Only the fraction covered by the emitter contributes.
+                        let reflectance = (f0 * dfg.x + dfg.y) * spec_weight * specular_gain * direct_spec_visibility;
+                        var specular = vec3<f32>(0.);
+                        if any(reflectance > vec3<f32>(0.)) {
+                            specular = reflectance * rect_specular_coverage(-center, li.right, li.up, n, v, a);
+                        }
+                        lobe = diffuse + specular;
+                    }
+                    let raw_visibility = local_shadow(li.intensity.w, kind, world, li.position_range.xyz, ng, li.shadow_bias);
+                    let baked = baked_visibility(selector, atlas_mask);
+                    let visibility = mixed_visibility(selector, baked, raw_visibility,
+                        select(0.0, li.shadow_strength, li.intensity.w >= 0.0));
+                    sum += lobe * li.intensity.rgb * (fade * fade * visibility / area);
+                }
+                continue;
+            }
             // Rect: closest point on the emitter, Lambertian (one-sided) emission.
             let hx = max(length(li.right.xyz), 1e-5);
             let hy = max(length(li.up.xyz), 1e-5);
@@ -613,18 +818,26 @@ fn local_lights(world: vec3<f32>, clip: vec2<f32>, ng: vec3<f32>, n: vec3<f32>, 
         }
         let to = p - world;
         let d2 = max(dot(to, to), 1e-4);
-        let l = to * inverseSqrt(d2);
+        let l = select(to * inverseSqrt(d2), -li.direction_kind.xyz, parallel);
+        // For the standard BRDF both terms vanish on back faces. The
+        // stepped, probe and legacy lobes have separate normal responses.
+        if dot(n, l) <= 0. && material.surface.y != 14. && material.surface.y != 26.
+            && exponent != -100. { continue; }
+        let falloff_d2 = max(dot(to, to) + li.radius_sq, 1e-4);
         var emit = 1.0;
         if kind > 1.5 {
             emit = max(dot(li.direction_kind.xyz, -l), 0.0);
-        } else if kind > 0.5 {
-            let t = clamp((dot(li.direction_kind.xyz, -l) - li.cone.x) * li.cone.y, 0.0, 1.0);
+        } else if kind > 0.5 && projection == 0u {
+            let angle = select(dot(li.direction_kind.xyz, -l), axial * inverseSqrt(falloff_d2), li.radius_sq > 0.);
+            let t = clamp((angle - li.cone.x) * li.cone.y, 0.0, 1.0);
             emit = t * t;
         }
         if emit <= 0.0 {
             continue;
         }
-        var atten = range_window(d2, r) / d2;
+        var atten = select(range_window(d2, r) / falloff_d2,
+            range_window(axial * axial, r), parallel);
+        if hard_range { atten = select(1. / falloff_d2, 1., parallel); }
         if exponent > 0.0 {
             atten = pow(clamp(1.0 - d2 / (r * r), 0.0, 1.0), exponent);
         } else if exponent == -100. {
@@ -632,26 +845,38 @@ fn local_lights(world: vec3<f32>, clip: vec2<f32>, ng: vec3<f32>, n: vec3<f32>, 
         } else if exponent < 0.0 {
             atten = pow(clamp(1.0 - sqrt(d2) / r, 0.0, 1.0), -exponent - 1.0);
         }
-        var vis = 1.0;
+        var baked = 1.0;
+        if kind > 1.5 || dot(n, l) > 0.0 { baked = baked_visibility(selector, atlas_mask); }
+        var vis = baked;
         if kind < 1.5 {
             if frame.rt_shadow.y > 0.5 && li.cone.w > 0.5 {
                 // Ray-traced visibility of this light at this pixel (ADR 0057).
                 let traced = textureLoad(ao_texture, vec2<i32>(clip), 0);
-                vis = select(traced.a, traced.b, li.cone.w < 1.5);
-            } else {
-                vis = local_shadow(li.intensity.w, kind, world, li.position_range.xyz, ng);
+                vis = mixed_visibility(selector, baked, select(traced.a, traced.b, li.cone.w < 1.5), li.shadow_strength);
+            } else if li.intensity.w >= 0.0 {
+                let raw = local_shadow(li.intensity.w, kind, world, li.position_range.xyz, ng, li.shadow_bias);
+                vis = mixed_visibility(selector, baked, raw, li.shadow_strength);
+            }
+            // Even a full hit cannot darken an already deeper shadow.
+            if (li.projection & 1024u) != 0u && vis > 1. - receiver.strength && dot(ng, l) > 0. {
+                let delta = li.position_range.xyz - receiver.world;
+                let distance2 = dot(delta, delta);
+                if distance2 > 1e-12 {
+                    vis = min(vis, contact_trace(receiver, delta * inverseSqrt(distance2)));
+                }
             }
         }
         let lambert=base*max(dot(n,l),0.);
-        var lobe=brdf(n,v,l,base,metallic,f0,a,nv);
-        if exponent == -100. {lobe=base*max(dot(legacy_n,l),0.);}
+        let min_alpha = f32(li.projection >> 16u) / 65535.;
+        var lobe=brdf(n,v,l,albedo,metallic,f0,a,nv,specular_gain,min_alpha);
+        if exponent == -100. {lobe=albedo*max(dot(legacy_n,l),0.);}
         if use_screen_points && shared_point(li) {lobe-=lambert;}
         sum+=lobe*li.intensity.rgb*(emit*atten*vis);
     }
     return sum;
 }
 
-fn cascade_shadow(world: vec3<f32>, nl: f32, cascade: u32) -> f32 {
+fn cascade_shadow(world: vec3<f32>, nl: f32, cascade: u32, fallback: f32) -> f32 {
     let p = frame.cascades[cascade] * vec4<f32>(world, 1.0);
     let ndc = p.xyz / p.w;
     let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
@@ -665,7 +890,7 @@ fn cascade_shadow(world: vec3<f32>, nl: f32, cascade: u32) -> f32 {
         }
     }
     let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)) && ndc.z <= 1.0;
-    return select(1.0, sum / 9.0, inside);
+    return select(fallback, sum / 9.0, inside);
 }
 
 fn vsm_pack(a: vec2<i32>) -> u32 {
@@ -673,7 +898,7 @@ fn vsm_pack(a: vec2<i32>) -> u32 {
 }
 // Virtual shadow map lookup (ADR 0027): finest level whose texel covers the
 // pixel footprint, falling back to coarser levels for missing pages.
-fn vsm_shadow(world: vec3<f32>, nl: f32) -> f32 {
+fn vsm_shadow(world: vec3<f32>, nl: f32, fallback: f32) -> f32 {
     let texel0 = frame.vsm.x;
     let levels = u32(frame.vsm.y);
     let footprint = length(world - frame.camera_pos.xyz) * frame.vsm2.y;
@@ -705,7 +930,7 @@ fn vsm_shadow(world: vec3<f32>, nl: f32) -> f32 {
         }
         return sum / 9.0;
     }
-    return 1.0;
+    return fallback;
 }
 
 // Diffuse irradiance from the GI volume (ADR 0028): trilinear over valid
@@ -828,14 +1053,120 @@ fn baked_sun_resolve(world: vec3<f32>, baked: f32, dynamic: f32) -> f32 {
 }
 
 // Cascaded sun shadows selected by view depth, blended across cascade seams.
+// Forward-Z contact shadows start at the opaque prepass pixel centre,
+// even on MSAA edges. All clustered lights see the same receiver.
+struct ContactOrigin {
+    start: vec4<f32>,
+    world: vec3<f32>,
+    strength: f32,
+    ndc: vec3<f32>,
+    tolerance: f32,
+    phase: f32,
+    distance_ws: f32,
+}
+
+fn contact_origin(pixel: vec2<f32>) -> ContactOrigin {
+    var ray: ContactOrigin;
+    let desc = frame.contact[0];
+    let range = frame.contact[1];
+    let trace = frame.contact[2];
+    let coord = floor(pixel);
+    let size = vec2<f32>(textureDimensions(opaque_depth));
+    let z = textureLoad(opaque_depth, vec2<i32>(coord), 0);
+    if z >= 1.0 { return ray; }
+    let uv = (coord + 0.5) / size;
+    let ndc = (uv - 0.5) * vec2<f32>(2., -2.);
+    // The prepass writes jittered raster depth. Match its projection
+    // before tracing back into the same depth texture, also under TAA.
+    let p = frame.raster_inverse * vec4<f32>(ndc, z, 1.);
+    let world = p.xyz / p.w;
+    let depth = -(frame.view * vec4<f32>(world, 1.)).z;
+    let fade = saturate((depth - range.x) * range.w) * saturate((range.y - depth) * range.z);
+    if fade <= 0. { return ray; }
+
+    let distance_ws = desc.x * max(0.5, depth * desc.z);
+    let start = frame.view_proj * vec4<f32>(mix(world, frame.camera_pos.xyz, trace.x), 1.);
+    let towards_eye = vec3<f32>(frame.view[0].z, frame.view[1].z, frame.view[2].z);
+    let axial = start + frame.view_proj * vec4<f32>(distance_ws * towards_eye, 0.);
+    if min(start.w, axial.w) <= 0. { return ray; }
+    let a = start.xyz / start.w;
+    let step_size = 1. / desc.w;
+    let tolerance = 2. * abs(axial.z / axial.w - a.z) * trace.y * max(0.07, step_size);
+    let phase = fract(52.9829189 * fract(dot(coord + 5.588238 * trace.z, vec2<f32>(0.06711056, 0.00583715))));
+    return ContactOrigin(start, world, desc.y * fade, a, tolerance, phase, distance_ws);
+}
+
+fn contact_trace(ray: ContactOrigin, light: vec3<f32>) -> f32 {
+    let desc = frame.contact[0];
+    let size = vec2<f32>(textureDimensions(opaque_depth));
+    let end = ray.start + frame.view_proj * vec4<f32>(ray.distance_ws * light, 0.);
+    if end.w <= 0. { return 1.; }
+    let a = ray.ndc;
+    let b = end.xyz / end.w;
+    let phase = ray.phase;
+    let tolerance = ray.tolerance;
+    let step_size = 1. / desc.w;
+    // In the unfaded interior every hit has the same strength. Test the
+    // last actual sample (jitter can move it past b) and use convexity to
+    // avoid per-sample clipping and first-hit selection. Keep a margin for
+    // rounding at each plane, and use the same NDC interpolation below.
+    let count = u32(desc.w);
+    if count >= 4u && (count & 3u) == 0u {
+        let last = mix(a, b, (f32(count - 1u) + 0.5 + phase) * step_size);
+        if all(max(abs(a.xy), abs(last.xy)) < vec2<f32>(0.833))
+            && min(a.z, last.z) > 0.00001 && max(a.z, last.z) < 0.99999 {
+            for (var k = 0u; k < count; k += 4u) {
+                let t = (vec4<f32>(f32(k)) + vec4<f32>(0., 1., 2., 3.) + 0.5 + phase) * step_size;
+                let q0 = mix(a, b, t.x);
+                let q1 = mix(a, b, t.y);
+                let q2 = mix(a, b, t.z);
+                let q3 = mix(a, b, t.w);
+                let scale = vec2<f32>(0.5, -0.5);
+                let d = vec4<f32>(q0.z, q1.z, q2.z, q3.z) - vec4<f32>(
+                    textureLoad(opaque_depth, vec2<i32>((scale * q0.xy + 0.5) * size), 0),
+                    textureLoad(opaque_depth, vec2<i32>((scale * q1.xy + 0.5) * size), 0),
+                    textureLoad(opaque_depth, vec2<i32>((scale * q2.xy + 0.5) * size), 0),
+                    textureLoad(opaque_depth, vec2<i32>((scale * q3.xy + 0.5) * size), 0));
+                if any((d > vec4<f32>(0.)) & (d < vec4<f32>(tolerance))) {
+                    return 1. - ray.strength;
+                }
+            }
+            return 1.;
+        }
+    }
+    // Issue independent reads together. Select the earliest valid hit,
+    // including the final unpaired sample when the count is odd.
+    for (var k = 0u; k < u32(desc.w); k += 2u) {
+        let q = mix(a, b, (f32(k) + 0.5 + phase) * step_size);
+        if any(abs(q.xy) >= vec2<f32>(1.)) || q.z <= 0. || q.z >= 1. { break; }
+        let next = mix(a, b, (f32(k + 1u) + 0.5 + phase) * step_size);
+        let valid = k + 1u < u32(desc.w) && all(abs(next.xy) < vec2<f32>(1.)) && next.z > 0. && next.z < 1.;
+        let xy = (vec2<f32>(0.5, -0.5) * q.xy + 0.5) * size;
+        let xy2 = (vec2<f32>(0.5, -0.5) * select(q.xy, next.xy, valid) + 0.5) * size;
+        let d0 = q.z - textureLoad(opaque_depth, vec2<i32>(xy), 0);
+        let d1 = next.z - textureLoad(opaque_depth, vec2<i32>(xy2), 0);
+        let first = d0 > 0. && d0 < tolerance;
+        if first || (valid && d1 > 0. && d1 < tolerance) {
+            let hit = select(next.xy, q.xy, first);
+            let edge = max(6. * abs(hit) - 5., vec2<f32>(0.));
+            return 1. - ray.strength * saturate(1. - dot(edge, edge));
+        }
+        if !valid { break; }
+    }
+    return 1.;
+}
+
 fn sun_shadow(world: vec3<f32>, nl: f32, pixel:vec2<f32>) -> f32 {
+    return sun_shadow_or(world, nl, pixel, 1.0);
+}
+fn sun_shadow_or(world: vec3<f32>, nl: f32, pixel:vec2<f32>, fallback: f32) -> f32 {
     if frame.rt_shadow.x>0.5 {return textureLoad(ao_texture,vec2<i32>(pixel),0).g;}
     if frame.vsm2.x > 0.5 {
-        return vsm_shadow(world, nl);
+        return vsm_shadow(world, nl, fallback);
     }
     let depth = -(frame.view * vec4<f32>(world, 1.0)).z;
     if depth > frame.splits.w {
-        return 1.0;
+        return fallback;
     }
     var c = 0u;
     for (var i = 0u; i < CASCADES - 1u; i = i + 1u) {
@@ -843,33 +1174,60 @@ fn sun_shadow(world: vec3<f32>, nl: f32, pixel:vec2<f32>) -> f32 {
             c = i + 1u;
         }
     }
-    let s = cascade_shadow(world, nl, c);
+    let s = cascade_shadow(world, nl, c, fallback);
     let end = frame.splits[c];
     let blend = clamp((end - depth) / (end * 0.1), 0.0, 1.0);
     if c < CASCADES - 1u && blend < 1.0 {
-        return mix(cascade_shadow(world, nl, c + 1u), s, blend);
+        return mix(cascade_shadow(world, nl, c + 1u, fallback), s, blend);
     }
     return s;
 }
 
-// Box-projected reflection captures (ADR 0024): weights fade in over the
-// blend distance inside each box; uncovered weight keeps `fallback`.
+// Box-projected reflection captures and spheres (ADR 0024). Test the influence in probe
+// space, then project toward the world-space capture point. Uncovered
+// weight keeps the global sky.
+fn probe_inverse_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) - q.w * v);
+}
+
 fn probe_specular(p: vec3<f32>, r: vec3<f32>, roughness: f32, fallback: vec3<f32>) -> vec3<f32> {
     var acc = vec3<f32>(0.0);
     var wsum = 0.0;
     for (var k = 0u; k < 8u; k = k + 1u) {
-        let a = frame.probes[3u * k];
-        let b = frame.probes[3u * k + 1u];
-        let parallax = frame.probes[3u * k + 2u].x > 0.5;
-        let rel = p - a.xyz;
-        let inside = b.xyz - abs(rel);
-        if any(inside <= vec3<f32>(0.0)) {
-            continue;
+        let j = 6u * k;
+        let capture = frame.probes[j + 2u];
+        if capture.w <= 0.0 { continue; }
+        let positive = frame.probes[j + 4u];
+        let negative = frame.probes[j + 5u];
+        let flags = u32(positive.w);
+        let mask = (flags & 65535u) | (u32(negative.w) << 16u);
+        if (mask & object.draw_probe.z) == 0u { continue; }
+        let a = frame.probes[j];
+        let b = frame.probes[j + 1u];
+        let delta = p - a.xyz;
+        var w = capture.w;
+        var distance_to_face = 0.0;
+        if (flags & 65536u) != 0u {
+            let radius = b.x;
+            let d2 = dot(delta, delta);
+            if d2 >= radius * radius { continue; }
+            w *= saturate((radius - sqrt(d2)) / max(positive.x, 1e-4));
+            let along = dot(delta, r);
+            distance_to_face = sqrt(max(0.0, along * along + radius * radius - d2)) - along;
+        } else {
+            let q = frame.probes[j + 3u];
+            let rel = probe_inverse_rotate(q, delta);
+            if any(abs(rel) >= b.xyz) { continue; }
+            let fade = min((b.xyz - rel) / max(positive.xyz, vec3<f32>(1e-4)),
+                           (b.xyz + rel) / max(negative.xyz, vec3<f32>(1e-4)));
+            w *= saturate(min(fade.x, min(fade.y, fade.z)));
+            let local_ray = probe_inverse_rotate(q, r);
+            let rr = select(local_ray, vec3<f32>(1e-6), abs(local_ray) < vec3<f32>(1e-6));
+            let far = max((b.xyz - rel) / rr, (-b.xyz - rel) / rr);
+            distance_to_face = min(far.x, min(far.y, far.z));
         }
-        let w = clamp(min(inside.x, min(inside.y, inside.z)) / max(b.w, 1e-4), 0.0, 1.0);
-        let rr = select(r, vec3<f32>(1e-6), abs(r) < vec3<f32>(1e-6));
-        let far = max((b.xyz - rel) / rr, (-b.xyz - rel) / rr);
-        let dir = select(r, normalize(rel + r * min(far.x, min(far.y, far.z))), parallax);
+        let projected = delta + r * distance_to_face - capture.xyz;
+        let dir = select(r, normalize(projected), b.w > 0.5 && dot(projected, projected) > 1e-12);
         let uv = vec2<f32>(atan2(dir.z, dir.x) / (2.0 * PI) + 0.5, acos(clamp(dir.y, -1.0, 1.0)) / PI);
         acc = acc + textureSampleLevel(probe_maps, env_sampler, uv, k, roughness * frame.env.z).rgb * a.w * w;
         wsum = wsum + w;
@@ -899,7 +1257,7 @@ fn toon_decode(c: vec3<f32>) -> vec3<f32> {
 }
 // Rows of the 256x3 toon lookup texture (material slot 1).
 fn toon_lookup(row: f32, u: f32) -> vec4<f32> {
-    return textureSampleLevel(t_mr, s_material, vec2<f32>(clamp(u, 0.0, 1.0), (row + 0.5) / 3.0), 0.0);
+    return material_sample(1u, textureSampleLevel(t_mr, s_material, vec2<f32>(clamp(u, 0.0, 1.0), (row + 0.5) / 3.0), 0.0));
 }
 // The toon key light (display-referred colour × intensity), bounded per
 // channel by the material's light limit (params.y) when positive.
@@ -1010,7 +1368,7 @@ fn fs_outline(i: VertexOut) -> @location(0) vec4<f32> {
     let ambient = toon_encode(sh_irradiance(n) * frame.env.x / PI);
     let p = material.effect_params;
     if material.raster.y > 0.5 {
-        let edge = textureSample(t_normal, s_material, material_uv(i.uv)).rgb;
+        let edge = material_sample(2u, textureSample(t_normal, s_material, material_uv(i.uv))).rgb;
         let edge_ramp = toon_lookup(2.0, dot(n, l) * 0.495 + 0.5).rgb;
         var attenuation = 1.0;
         if frame.sun_color.w > 0.0 {
@@ -1062,11 +1420,11 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
     // Sample everything first: derivatives stay in uniform control flow.
     if object.uv.w > 0.0 && !bayer_visible(1.0 - object.uv.w, vec2<u32>(vec2<f32>(i.clip.x, frame.screen.y - i.clip.y))) { discard; }
     let uv=material_uv(i.uv);
-    let sampled_tn=decode_normal(textureSample(t_normal,s_material,uv));
+    let sampled_tn=decode_normal(material_sample(2u, textureSample(t_normal,s_material,uv)));
     var surface=sample_surface(uv,i.world,i.normal,frame.camera_pos.xyz,frame.misc.z);
     // Vertex layer blend (effect 7): the emissive slot holds the second
     // layer, mixed in by 1 − aux.x; the slot then contributes no emission.
-    let layer_b = textureSample(t_emissive, s_material, uv);
+    let layer_b = material_sample(4u, textureSample(t_emissive, s_material, uv));
     if material.surface.y == 12.0 {
         surface.color = surface.color * i.aux;
     }
@@ -1083,7 +1441,7 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
     let mask_layer = (material.surface.y == 8.0 && material.effect_params[1].w > 1.5) || dual_blinn;
     let painted_mask = mask_layer && !dual_blinn && material.effect_params[3].w > 0.0;
     let mask_scale=select(1.0,material.effect_params[3].w,painted_mask);
-    let layer_mask = textureSample(t_occlusion, s_material, uv*mask_scale).g;
+    let layer_mask = material_sample(3u, textureSample(t_occlusion, s_material, uv*mask_scale)).g;
     var layer_weight = 1.0;
     if material.surface.y == 9.0 || (material.surface.y == 8.0 && material.effect_params[1].w > 0.5) || dual_blinn {
         var w = clamp(1.0 - normalize(i.normal).y, 0.0, 1.0);
@@ -1128,7 +1486,7 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
     let lm_dy = dpdy(lm_uv);
     if material.surface.y == 10.0 {
         if (material.alpha.x == 1.0 && base.a < material.alpha.y) || base.a < material.raster.z { discard; }
-        let baked = textureSampleGrad(t_emissive, s_material, lm_uv, lm_dx, lm_dy).rgb;
+        let baked = material_sample(4u, textureSampleGrad(t_emissive, s_material, lm_uv, lm_dx, lm_dy)).rgb;
         var attenuation = 1.0;
         if frame.sun_color.w > 0.0 {
             let nl = max(dot(normalize(i.normal), normalize(-frame.sun_dir.xyz)), 0.0);
@@ -1140,26 +1498,39 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         return vec4<f32>(mix(color, fog.rgb, fog.a), 1.0);
     }
     let tn=sampled_tn;
-    let specular_color = textureSample(t_specular, s_material, uv).rgb * material.surface.w;
-    let occ_sample = textureSample(t_occlusion, s_material, uv);
-    let occ_tex = select(occ_sample.r, 1.0, material.surface.y == 6.0 || mask_layer);
+    let surface_atlas = material.surface.y == 6.0 && material.effect_params[1].z > 0.5;
+    let specular_color = select(material_sample(6u, textureSample(t_specular, s_material, uv)).rgb, vec3<f32>(1.),
+        surface_atlas && material.effect_params[1].y < 0.5) * material.surface.w;
+    // A masked surface atlas uses the entire linear RGBA sample for direct
+    // lights. The mask need not have the same dimensions as the radiance.
+    var occ_uv = uv;
+    if masked_atlas() { occ_uv = irradiance_uv(i, textureDimensions(t_occlusion)); }
+    let occ_sample = material_sample(3u, textureSample(t_occlusion, s_material, occ_uv));
+    var occ_tex = select(occ_sample.r, 1.0, (material.surface.y == 6.0 && !surface_atlas) || mask_layer);
+    if masked_atlas() {
+        occ_tex = 1.0;
+        if material.effect_params[1].w == 2.0 {
+            // Packed AO stays on the material UV, alongside roughness and metal.
+            occ_tex = material_sample(1u, textureSample(t_mr, s_material, uv)).r;
+        }
+    }
     // Toon: raw base, shadow (slot 3) and highlight (slot 6) samples.
-    var toon_base = textureSample(t_base, s_material, uv);
-    let toon_blend = textureSample(t_emissive, s_material, uv);
+    var toon_base = material_sample(0u, textureSample(t_base, s_material, uv));
+    let toon_blend = material_sample(4u, textureSample(t_emissive, s_material, uv));
     if material.alpha.z > 1.5 && material.params.w > 0.5 {
         toon_base = mix(toon_base, toon_blend, clamp(object.uv.z, 0.0, 1.0));
     }
     // Liquid layer: per-region coverage min(max(sat(l - 1)·A, l·B), region).
     // (Blobs bound in the opacity slot, regions in the highlight slot.)
-    let liquid_blob = textureSample(t_opacity, s_material, uv * material.liquid_tiling.xy + material.liquid_tiling.zw).rg;
-    let liquid_region = textureSample(t_specular, s_material, uv);
+    let liquid_blob = material_sample(5u, textureSample(t_opacity, s_material, uv * material.liquid_tiling.xy + material.liquid_tiling.zw)).rg;
+    let liquid_region = material_sample(6u, textureSample(t_specular, s_material, uv));
     if material.alpha.z > 1.5 && material.liquid_color.a > 0.5 {
         let l = object.liquid;
         let cover = min(max(clamp(l - 1.0, vec4<f32>(0.0), vec4<f32>(1.0)) * liquid_blob.r, l * liquid_blob.g), liquid_region);
         let c = clamp(cover.r + cover.g + cover.b + cover.a, 0.0, 1.0);
         toon_base = vec4<f32>(mix(toon_base.rgb, material.liquid_color.rgb, c), toon_base.a);
     }
-    let toon_hi = textureSample(t_specular, s_material, uv);
+    let toon_hi = material_sample(6u, textureSample(t_specular, s_material, uv));
     var alpha=select(1.0,clamp(base.a,0.0,1.0),material.alpha.x>=2.0);
     if material.line_params[0].x == 2.0 {
         let cloth = cloth_coverage(uv, frame.camera_pos.xyz, object.model[3].xyz, vec2<u32>(vec2<f32>(i.clip.x, frame.screen.y - i.clip.y)));
@@ -1337,7 +1708,7 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         let fog_t = height_fog(i.world);
         var line_surface = toon_decode(shaded);
         if material.line_color.a >= 0.0 {
-            let mask = textureSample(t_normal, s_material, uv);
+            let mask = material_sample(2u, textureSample(t_normal, s_material, uv));
             let line = material.line_params[0];
             if line.x == 1.0 {
                 let nose = material.line_params[1];
@@ -1418,7 +1789,7 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         // Signed green noise shifts the two longitudinal tangents against
         // the normal. V is the strand axis on the cast cards. Meshes lacking
         // authored tangents currently supply the UV-derived basis.
-        let shift=(textureSample(t_specular,s_material,uv*p[3].x).g-0.5)*p[3].y;
+        let shift=(material_sample(6u, textureSample(t_specular,s_material,uv*p[3].x)).g-0.5)*p[3].y;
         strand_one=normalize(b+n*(shift+p[2].x)); strand_two=normalize(b+n*(shift+p[2].y));
         let gray=dot(toon_base.rgb,vec3<f32>(1.0/3.0));
         strand_albedo=mix(vec3<f32>(gray),toon_base.rgb,p[3].w);
@@ -1432,7 +1803,7 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         let eye_uv = uv - height * vec2<f32>(dot(t, veye), dot(b, veye));
         let pupil = material.effect_params[1].x;
         let iris_uv = vec2<f32>(0.5) + (eye_uv - vec2<f32>(0.5)) * (1.0 - 10.0 * height * pupil);
-        let iris = textureSample(t_base, s_material, iris_uv).rgb;
+        let iris = material_sample(0u, textureSample(t_base, s_material, iris_uv)).rgb;
         base = vec4<f32>(iris * material.base_color.rgb * material.effect_params[0].w, base.a);
         n = normalize(ng + (t * q.x + b * q.y) * (1.25 * toon_base.a));
         eye_gate = 0.3999 + 0.6001 * clamp(height * 100.0, 0.0, 1.0);
@@ -1454,7 +1825,7 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         let half_sun=i.blinn_view+l0;let half_amb=i.blinn_view+i.normal;
         let sun_lobe=pow(clamp(dot(n0,half_sun/max(length(half_sun),1e-7)),0.,1.),p1.x);
         let ambient_lobe=pow(clamp(dot(n0,half_amb/max(length(half_amb),1e-7)),0.,1.),p1.x);
-        let mask=textureSample(t_mr,s_material,uv).g;let alb=base.rgb;
+        let mask=material_sample(1u, textureSample(t_mr,s_material,uv)).g;let alb=base.rgb;
         // FP +0x130 has literal 2 (not RGBM); RGBM encodes only the
         // post-lighting output, unnecessary on our floating point scene target.
         let refl=material_cube(reflect(-vf,n0))*p1.z*inc;
@@ -1473,8 +1844,8 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         let sun_dot = clamp(dot(n, sun_half / max(length(sun_half), 1e-8)), 0.0, 1.0);
         let ambient_dot = clamp(dot(n, ambient_half / max(length(ambient_half), 1e-8)), 0.0, 1.0);
         let parameters = material.effect_params[0];
-        let side_mask = textureSample(t_mr, s_material, uv).g;
-        let top_mask = textureSample(t_opacity, s_material, uv).g;
+        let side_mask = material_sample(1u, textureSample(t_mr, s_material, uv)).g;
+        let top_mask = material_sample(5u, textureSample(t_opacity, s_material, uv)).g;
         let strength = mix(top_mask, side_mask, layer_weight) * parameters.z;
         let sun_spec = strength * pow(sun_dot, parameters.w);
         let ambient_spec = strength * pow(ambient_dot, parameters.w);
@@ -1516,6 +1887,21 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
     let a = roughness * roughness;
     spec_weight = select(mix(material.surface.w, 1.0, metallic), 0.0, material.surface.y == 17.0);
 
+    var occlusion = select(mix(1.0, occ_tex, material.params.w), 1.0, material.surface.y == 26.0);
+    var direct_diffuse_visibility = vec3<f32>(1.);
+    var indirect_diffuse_visibility = vec3<f32>(occlusion);
+    var indirect_spec_visibility = vec3<f32>(occlusion);
+    let use_lobes = frame.ao_lobes.x > 0.5 && frame.misc.x > 0. && material.alpha.x < 2.;
+    if use_lobes {
+        let ao = textureLoad(ao_texture, vec2<i32>(i.clip.xy), 0).r;
+        let spec_ao = saturate(pow(nv + ao, exp2(-16. * a - 1.)) + ao - 1.);
+        let albedo = base.rgb * (1. - metallic);
+        let strength = frame.ao_lobes.y;
+        direct_diffuse_visibility = bounced_visibility(mix(1., ao, strength), albedo);
+        direct_spec_visibility = bounced_visibility(mix(1., spec_ao, strength), f0);
+        indirect_diffuse_visibility = bounced_visibility(min(occlusion, ao), albedo);
+        indirect_spec_visibility = bounced_visibility(min(occlusion, spec_ao), f0);
+    }
     // Direct sun.
     let l = normalize(-frame.sun_dir.xyz);
     let h = normalize(v + l);
@@ -1523,11 +1909,25 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
     let nh = max(dot(n, h), 0.0);
     let vh = max(dot(v, h), 0.0);
     let f = f_schlick(vh, f0) * spec_weight;
-    let spec = d_ggx(nh, a) * v_smith_ggx_correlated(nv, nl, a) * f;
+    // HDRP evaluates the view-side Smith term before clamping roughness
+    // for each light. Indirect reflections keep the material alpha too.
+    let sun_a = max(a, frame.baked_lighting.w);
+    let spec = d_ggx(nh, sun_a) * v_smith_ggx_split(nv, nl, a, sun_a) * f;
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     var visibility = 1.0;
-    if frame.sun_color.w > 0.0 && nl > 0.0 {
-        visibility = mix(1.0, sun_shadow(i.world, max(dot(ng, l), 0.0),i.clip.xy), frame.sun_color.w);
+    if nl > 0.0 {
+        let selector = (object.draw_probe.w >> 3u) & 15u;
+        visibility = baked_visibility(selector, occ_sample);
+        if frame.sun_color.w > 0.0 {
+            let raw = sun_shadow_or(i.world, max(dot(ng, l), 0.0), i.clip.xy, visibility);
+            visibility = mixed_visibility(selector, visibility, raw, frame.sun_color.w);
+        }
+        if frame.contact[2].w > 0. && frame.misc.w == 0. && dot(ng, l) > 0. {
+            let receiver = contact_origin(i.clip.xy);
+            if visibility > 1. - receiver.strength {
+                visibility = min(visibility, contact_trace(receiver, l));
+            }
+        }
     }
     if material.surface.y == 26.0 {
         probe_mask = toon_hi.rb;
@@ -1543,19 +1943,23 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         // FP111 0x1e0/0x290 mixes dynamic and baked visibility by radial LOD.
         visibility=baked_sun_resolve(i.world,i.baked_sun,visibility);
     }
-    var direct = (kd * base.rgb / PI + spec) * frame.sun_color.rgb * frame.sun_dir.w * nl * visibility;
+    // Per-draw exclusions only affect the incident directional light.
+    let sun_diffuse = select(1., 0., (object.draw_probe.w & 1u) != 0u);
+    let sun_specular = select(1., 0., (object.draw_probe.w & 2u) != 0u);
+    let sun_base = base.rgb * sun_diffuse * direct_diffuse_visibility;
+    var direct = (kd * sun_base / PI + spec * sun_specular * direct_spec_visibility) * frame.sun_color.rgb * frame.sun_dir.w * nl * visibility;
     if material.surface.y == 26.0 {
-        direct = probe_brdf(n, v, l, base.rgb) * frame.sun_color.rgb * frame.sun_dir.w * visibility;
+        direct = probe_brdf(n, v, l, sun_base, sun_specular) * frame.sun_color.rgb * frame.sun_dir.w * visibility;
     }
     if material.surface.y == 18.0 {
-        direct=(base.rgb/PI + strand_highlights(h)) * frame.sun_color.rgb * frame.sun_dir.w * nl * visibility;
+        direct=(sun_base/PI + strand_highlights(h) * sun_specular) * frame.sun_color.rgb * frame.sun_dir.w * nl * visibility;
     }
     if material.surface.y == 17.0 {
         local_gloss_mask = toon_hi.g;
-        direct = (base.rgb / PI + masked_local_gloss(nh)) * frame.sun_color.rgb * frame.sun_dir.w * nl * visibility;
+        direct = (sun_base / PI + masked_local_gloss(nh) * sun_specular) * frame.sun_color.rgb * frame.sun_dir.w * nl * visibility;
     }
     if material.surface.y == 14.0 {
-        direct = base.rgb * (1.0 - metallic) / PI * toon_step(dot(n, l)) * frame.sun_color.rgb * frame.sun_dir.w * visibility;
+        direct = sun_base * (1.0 - metallic) / PI * toon_step(dot(n, l)) * frame.sun_color.rgb * frame.sun_dir.w * visibility;
     }
 
     // Image-based lighting (split sum + SH9).
@@ -1582,10 +1986,9 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         // texels rather than borrowing an arbitrarily bright level probe.
         let eye = material.effect_params[0].xyz;
         specular_ibl = material_cube(r) * eye.x;
-        direct += frame.sun_color.rgb * frame.sun_dir.w * visibility * nl * eye.y * pow(nh, eye.z) * eye_gate;
+        direct += frame.sun_color.rgb * frame.sun_dir.w * visibility * nl * sun_specular * eye.y * pow(nh, eye.z) * eye_gate;
     }
-    var occlusion = select(mix(1.0, occ_tex, material.params.w), 1.0, material.surface.y == 26.0);
-    if frame.misc.x > 0.0 && material.alpha.x<2.0 {
+    if !use_lobes && frame.misc.x > 0.0 && material.alpha.x<2.0 {
         let ssao = textureLoad(ao_texture, vec2<i32>(i.clip.xy), 0).r;
         occlusion = occlusion * mix(1.0, ssao, min(frame.misc.x, 1.0));
     }
@@ -1691,12 +2094,17 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         return vec4<f32>(c,1.);
     }
     if material.surface.y == 6.0 {
-        let st = material.effect_params[0];
-        let half_texel = vec2<f32>(0.5) / vec2<f32>(textureDimensions(t_occlusion));
-        let atlas_source = select(i.uv, i.aux.xy, material.effect_params[1].x > 0.5);
-        let atlas_uv = clamp(atlas_source * st.xy + st.zw, half_texel, vec2<f32>(1.0) - half_texel);
-        let radiance = textureSample(t_occlusion, s_material, atlas_uv).rgb;
-        let direction = textureSample(t_mr, s_material, atlas_uv);
+        let dimensions = select(textureDimensions(t_occlusion), textureDimensions(t_opacity), surface_atlas);
+        let atlas_uv = irradiance_uv(i, dimensions);
+        var radiance: vec3<f32>;
+        var direction: vec4<f32>;
+        if surface_atlas {
+            radiance = material_sample(5u, textureSample(t_opacity, s_material, atlas_uv)).rgb;
+            direction = material_sample(6u, textureSample(t_specular, s_material, atlas_uv));
+        } else {
+            radiance = material_sample(3u, textureSample(t_occlusion, s_material, atlas_uv)).rgb;
+            direction = material_sample(1u, textureSample(t_mr, s_material, atlas_uv));
+        }
         let half_lambert = dot(n, direction.rgb - vec3<f32>(0.5)) + 0.5;
         let weight = select(half_lambert / max(direction.a, 0.0001), 1.0, material.effect_params[1].y > 0.5);
         diffuse_irr = PI * radiance * weight;
@@ -1742,6 +2150,11 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         specular_ibl *= incident * eye_gate;
     }
     var base_ambient=kd_ibl*base.rgb*diffuse_irr/PI;
+    // Plain PBR instances may carry their own interpolated baked probe.
+    // It replaces the scene irradiance, without a second Lambert factor.
+    if object.skin.w!=0u && material.surface.y==0.0 {
+        base_ambient=kd_ibl*base.rgb*instance_diffuse_light(n,diffuse_irr);
+    }
     if material.surface.y == 26.0 {
         // A low-frequency approximation of subsurface transport. Incoming
         // light is already convolved, so do not apply Lambert a second time.
@@ -1759,13 +2172,22 @@ fn fs_main(i: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec
         // The native injured base is multiplied by this full lobe at +a10.
         base_ambient=base.rgb*instance_diffuse_light(n,diffuse_irr);
     }
-    let ambient = (base_ambient + specular_ibl) * occlusion * material.indirect.x;
+    var ambient = (base_ambient + specular_ibl) * occlusion * material.indirect.x;
+    if use_lobes {
+        ambient = (base_ambient * indirect_diffuse_visibility + specular_ibl * indirect_spec_visibility) * material.indirect.x;
+    }
     var legacy_n=n;
     if material.indirect.w>0. {
         legacy_n=temple_stone_point_normal(uv,i.aux.w,ng,i.tangent);
     }
-    let local = local_lights(i.world, i.clip.xy, ng, n, legacy_n, v, base.rgb, metallic, f0, max(a, 0.002), nv);
+    let local = local_lights(i.world, i.clip.xy, ng, n, legacy_n, v, base.rgb * direct_diffuse_visibility, metallic, f0, max(a, 0.002), nv, lut, occ_sample);
     let fog = height_fog(i.world);
+    if frame.planar_mode.z == 15.0 {
+        // Diagnostic linear luminance, before exposure, grading, emission
+        // and fog. Keep direct sun, local direct and indirect separate.
+        let y = vec3<f32>(0.2126, 0.7152, 0.0722);
+        return vec4<f32>(dot(direct, y), dot(local, y), dot(ambient, y), alpha);
+    }
     let color=mix(direct+local+ambient+emissive, fog.rgb, fog.a);
     if frame.misc.w > 0.5 {
         return gi_capture(color, i.world, front);

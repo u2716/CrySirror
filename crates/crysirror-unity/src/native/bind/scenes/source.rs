@@ -27,6 +27,14 @@ impl SceneSource {
     }
     pub(super) fn named(e: &Engine, name: &str) -> R<Option<Self>> {
         let name = name.replace('\\', "/");
+        // Preserve BuildSettings full-path precedence and project-relative
+        // lookup before considering the additional load-only spellings.
+        if name.contains('/') {
+            let index = crate::scene_utility::index_of(&e.build_scenes, &name);
+            if index >= 0 {
+                return Ok(Some(Self::Build(index)));
+            }
+        }
         let lower = name.to_ascii_lowercase();
         if let Some(i) = e
             .build_scenes

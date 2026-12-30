@@ -77,8 +77,8 @@ pub(crate) struct State {
     keyboard_direction: i32,
     keyboard_script: i32,
     current_script: i32,
-    mouse_used: bool,
     text_input: bool,
+    text_cursor: Vec2,
     /// The clip rect awaiting its 2.x pixel matrix.
     rect: [f32; 4],
 }
@@ -90,6 +90,27 @@ struct ClipState {
     scroll: Vec2,
     render: Vec2,
     global: Vec2,
+}
+
+impl State {
+    pub(super) fn script_ids(&self) -> impl Iterator<Item = i32> + '_ {
+        self.lists.keys().copied().chain([self.keyboard_script, self.current_script])
+    }
+
+    pub(super) fn owns_list(&self, id: i32) -> bool {
+        self.lists.contains_key(&id)
+    }
+
+    pub(super) fn retain_lists(&mut self, live: impl Fn(i32) -> bool) {
+        self.lists.retain(|&id, _| live(id));
+        if !live(self.keyboard_script) {
+            self.keyboard_script = 0;
+            self.keyboard_direction = 0;
+        }
+        if !live(self.current_script) {
+            self.current_script = 0;
+        }
+    }
 }
 
 fn call(vm: &Runtime, owner: &str, name: &str) -> Option<Call> {
@@ -173,7 +194,7 @@ impl Passes {
             ("m_MousePosition", at),
             ("m_Delta", delta),
             ("m_Button", Value::I32(d.button)),
-            ("m_Modifiers", Value::I32(0)),
+            ("m_Modifiers", Value::I32(d.modifiers(e)?)),
             ("m_ClickCount", Value::I32(i32::from(matches!(d.raw_type, 0 | 1)))),
             ("m_Character", Value::I32(i32::from(d.character))),
             ("m_KeyCode", Value::I32(i32::from(d.key as i16))),
@@ -549,7 +570,8 @@ fn install_styles(vm: &mut Runtime, e: &Shared) {
         let mut values = Vec::new();
         for (field, name) in [
             ("m_Font", "font"), ("m_FontSize", "fontSize"), ("m_FontStyle", "fontStyle"), ("m_WordWrap", "wordWrap"), ("m_Alignment", "alignment"),
-            ("m_TextClipping", "clipping"), ("m_ContentOffset", "contentOffset"), ("m_ImagePosition", "imagePosition"),
+            ("m_TextClipping", "clipping"), ("m_ContentOffset", "contentOffset"), ("m_ClipOffset", "Internal_clipOffset"),
+            ("m_ImagePosition", "imagePosition"),
             ("m_FixedWidth", "fixedWidth"), ("m_FixedHeight", "fixedHeight"),
         ] {
             // 3.0 introduced dynamic font sizes.
@@ -567,7 +589,7 @@ fn install_styles(vm: &mut Runtime, e: &Shared) {
     for arity in [21usize, 22] {
         on(vm, e, STYLE, &["Internal_ApplyToCache"], arity, true, move |e, vm, a| {
             let tail = arity - 3;
-            let c = Cached {
+            let mut c = Cached {
                 style: a[0].as_native_int()?,
                 states: std::array::from_fn(|i| a[2 + i].clone()),
                 offsets: std::array::from_fn(|i| a[10 + i].clone()),
@@ -576,6 +598,9 @@ fn install_styles(vm: &mut Runtime, e: &Shared) {
                     ("contentOffset", a[17].clone()), ("imagePosition", a[tail].clone()), ("fixedWidth", a[tail + 1].clone()), ("fixedHeight", a[tail + 2].clone()),
                 ],
             };
+            if tail == 19 {
+                c.values.push(("Internal_clipOffset", a[18].clone()));
+            }
             cache(e, vm, c)?;
             Ok(None)
         });
@@ -640,40 +665,39 @@ fn install_styles(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    on(vm, e, STYLE, &["Internal_DrawCursor", "INTERNAL_CALL_Internal_DrawCursor"], 6, true, |e, vm, a| {
-        let color = e.layouts.color(vm, &a[5])?;
-        let rect = e.layouts.rect(vm, &a[1])?;
-        font::draw_cursor(e, vm, a[0].as_native_int()?, rect, &a[2], a[4].as_i32()?.max(0) as usize, color)?;
-        Ok(None)
-    });
-    // Measuring calls carry the content as text and image. Only the text is
-    // measured, as with GUIContent in later releases.
-    let text_only = |a: &[Value]| -> Vec<Value> {
-        let image = a.len().min(4) - 1;
-        a.iter().enumerate().filter(|(i, _)| *i != image).map(|(_, v)| v.clone()).collect()
-    };
-    let measured = |a: &[Value]| -> Vec<Value> { a.iter().enumerate().filter(|(i, _)| *i != 2).map(|(_, v)| v.clone()).collect() };
-    for (old, new, arity, positioned) in [
-        ("INTERNAL_CALL_Internal_GetCursorPixelPosition", "INTERNAL_CALL_Internal_GetCursorPixelPosition", 6, true),
-        ("Internal_GetCursorPixelPosition", "INTERNAL_CALL_Internal_GetCursorPixelPosition", 6, true),
-        ("INTERNAL_CALL_Internal_GetCursorStringIndex", "INTERNAL_CALL_Internal_GetCursorStringIndex", 5, true),
-        ("Internal_GetCursorStringIndex", "INTERNAL_CALL_Internal_GetCursorStringIndex", 5, true),
-        ("Internal_CalcSize", "Internal_CalcSize", 4, false),
-        ("Internal_CalcHeight", "Internal_CalcHeight", 4, false),
-        ("Internal_CalcMinMaxWidth", "Internal_CalcMinMaxWidth", 5, false),
-    ] {
-        let Some(call) = vm.named_callback(STYLE, new, arity - 1, true) else { continue };
-        on(vm, e, STYLE, &[old], arity, true, move |_, vm, a| {
-            let args = if positioned { text_only(a) } else { measured(a) };
-            call(vm, &args)
-        });
-    }
+    font::install_split_content(vm, e);
 }
 
 // ---- control ids and keyboard ----
 
 fn install_ids(vm: &mut Runtime, e: &Shared) {
+    on(vm, e, UTILITY, &["INTERNAL_set_textFieldCursorPos"], 1, true, |e, vm, a| {
+        let p = e.layouts.vec2(vm, &a[0])?;
+        gui(e)?.legacy.text_cursor = p;
+        Ok(None)
+    });
+    on(vm, e, UTILITY, &["INTERNAL_get_textFieldCursorPos"], 1, true, |e, vm, a| {
+        let p = gui(e)?.legacy.text_cursor;
+        e.layouts.put_vec2(vm, &a[0], p)?;
+        Ok(None)
+    });
+    on(vm, e, CLIP, &["INTERNAL_CALL_SetAbsoluteGUIScroll"], 1, true, |e, vm, a| {
+        let scroll = e.layouts.vec2(vm, &a[0])?;
+        let mut g = gui(e)?;
+        let top = g.legacy.clips.last_mut().ok_or_else(|| host("GUI scroll outside GUI pass"))?;
+        top.global = scroll;
+        Ok(None)
+    });
     for list in ["UnityEngine.IDList", "UnityEngine.GUIUtility+IDList"] {
+        on(vm, e, list, &["GetContentsSize"], 1, true, |e, _, a| {
+            let owner = list_owner(&a[0])?;
+            Ok(Some(Value::I32(gui(e)?.containers56.contents_size(owner) as i32)))
+        });
+        on(vm, e, list, &["Internal_SkipToControlID"], 2, true, |e, _, a| {
+            let owner = list_owner(&a[0])?;
+            gui(e)?.containers56.skip_to(owner, a[1].as_i32()?);
+            Ok(None)
+        });
         on(vm, e, list, &["ResetIdx"], 1, true, |e, _, a| {
             let owner = list_owner(&a[0])?;
             gui(e)?.containers56.rewind(owner);
@@ -708,11 +732,6 @@ fn install_ids(vm: &mut Runtime, e: &Shared) {
     // Tells the player window whether typed text belongs to the GUI. Input
     // here always reaches both, so nothing consumes the notification.
     on(vm, e, UTILITY, &["SetHasKeyboardControl"], 1, true, |_, _, _| Ok(None));
-    on(vm, e, UTILITY, &["GetMouseUsed", "get_mouseUsed"], 0, true, |e, _, _| Ok(boolean(gui(e)?.legacy.mouse_used)));
-    on(vm, e, UTILITY, &["SetMouseUsed", "set_mouseUsed"], 1, true, |e, _, a| {
-        gui(e)?.legacy.mouse_used = bool_arg(&a[0])?;
-        Ok(None)
-    });
     on(vm, e, UTILITY, &["get_textFieldInput"], 0, true, |e, _, _| Ok(boolean(gui(e)?.legacy.text_input)));
     on(vm, e, UTILITY, &["set_textFieldInput"], 1, true, |e, _, a| {
         gui(e)?.legacy.text_input = bool_arg(&a[0])?;
@@ -811,5 +830,35 @@ mod tests {
             assert_eq!(list_owner(&Value::NativeInt(list_handle(id))).unwrap(), id);
         }
         assert!(list_owner(&Value::NativeInt(0)).is_err());
+    }
+
+    #[test]
+    fn dead_script_drops_its_list_root_without_retiring_the_window_list() -> anyhow::Result<()> {
+        let e = crate::native::session::empty_engine("", [120, 80]);
+        let mut vm = Runtime::with_game_config(Default::default());
+        let element = vm.builtin("System.Int32");
+        let window = vm.new_array(element.clone(), vec![Value::I32(1)])?;
+        let dead = vm.new_array(element, vec![Value::I32(2)])?;
+        {
+            let mut g = gui(&e)?;
+            g.legacy.lists.insert(0, vm.root(window)?);
+            g.legacy.lists.insert(-9, vm.root(dead)?);
+            g.depths.insert(-9, 4);
+            g.hot = g.containers56.allocate_for(-9, 20)?;
+            g.keyboard = g.containers56.allocate_for(0, 20)?;
+        }
+        vm.collect_garbage()?;
+        assert!(vm.array_values(&Value::Object(dead)).is_ok());
+        super::super::state::retire_scripts(&e)?;
+        vm.collect_garbage()?;
+        assert!(vm.array_values(&Value::Object(dead)).is_err());
+        assert_eq!(vm.array_values(&Value::Object(window))?, [Value::I32(1)]);
+        let g = gui(&e)?;
+        assert!(!g.depths.contains_key(&-9));
+        assert_eq!(g.containers56.contents_size(-9), 0);
+        assert_eq!(g.containers56.contents_size(0), 1);
+        assert_eq!(g.hot, 0);
+        assert_ne!(g.keyboard, 0);
+        Ok(())
     }
 }

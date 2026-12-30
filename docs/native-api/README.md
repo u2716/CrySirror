@@ -5,7 +5,11 @@ Each reference contains the native ABI, dispatch/return and wait contracts, shar
 | Engine | Reference | Opcode / API entries | Selector / conditional rules |
 | --- | --- | ---: | ---: |
 | Circus | [circus](circus.md) | 753 | 1357 |
+| PROTOTYPE LUCA System | [luca](luca.md) | — | — |
 | AliceSoft System 4 | [system4](system4.md) | 616 | 471 |
+| AliceSoft System 3.5 to 3.9 | [system35](system35.md) | — | — |
+| AliceSoft System 1 to 3.0 | [system3](system3.md) | — | — |
+| elf AI5WIN and AI6WIN | [ai5win](ai5win.md) | — | — |
 | RealLive | [reallive](reallive.md) | 1504 | 318 |
 | AVG32 | [avg32](avg32.md) | 297 | 167 |
 | CatSystem2 | [catsystem2](catsystem2.md) | 732 | 868 |
@@ -16,7 +20,7 @@ Each reference contains the native ABI, dispatch/return and wait contracts, shar
 | SugarPot | [sugarpot](sugarpot.md) | 184 | 451 |
 | WillPlus / AdvHD | [willplus](willplus.md) | 519 | 74 |
 | Aoi / AGS | [aoi](aoi.md) | 47 | 63 |
-| KiriKiri / TJS2 / KAG | [krkr](krkr.md) | 1025 | 479 |
+| KiriKiri / TJS2 / KAG | [krkr](krkr.md) | 1459 | 1310 |
 | N-System | [nsystem](nsystem.md) | 134 | 128 |
 | CMVS | [cmvs](cmvs.md) | 1547 | 1415 |
 | SRPG Studio | [srpgstudio](srpgstudio.md) | 157 | 0 |
@@ -24,6 +28,10 @@ Each reference contains the native ABI, dispatch/return and wait contracts, shar
 | Artemis / pf8 | [artemis](artemis.md) | 218 | 6 |
 | Bishop / BSXX | [bishop](bishop.md) | 638 | — |
 | Pasture (Prison / cabi) | [pasture](pasture.md) | — | — |
+| Interactive Comic Maker | [comicmaker](comicmaker.md) | 17 (1 and 2), 25 (3) | — |
+| ShiinaRio | [shiinario](shiinario.md) | 543 (2.34), 704 (2.47), 1658 (2.49), 1587 (2.50) | — |
+| Macromedia Director | [director](director.md) | D4–D10 Score and Lingo subset | — |
+| Yuuki!Novel | [yuuki](yuuki.md) | 22 (v7), 23 (v8), 27 (v9) | — |
 | YU-RIS / ERIS | [yuris](yuris.md) | Unknown | — |
 
 The Artemis row is hand-synced: `tools/native_api_inventory.py` fails at the

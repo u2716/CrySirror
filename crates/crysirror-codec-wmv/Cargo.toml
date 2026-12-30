@@ -18,6 +18,10 @@ crate-type = ["rlib"]
 test = false
 doctest = false
 
+[[test]]
+name = "wmv1"
+path = "tests/wmv1.rs"
+
 [dependencies]
 byteorder = "1.5"
 thiserror = "1.0"

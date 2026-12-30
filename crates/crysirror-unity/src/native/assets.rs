@@ -36,6 +36,7 @@ pub(crate) struct LoadedBundle {
     pub path: String,
     pub files: Vec<usize>,
     pub unloaded: bool,
+    cache: crate::bundle::CacheHandle,
 }
 
 /// Intern exact layouts across live CABs. A serialized class id or Unity
@@ -79,6 +80,27 @@ pub(crate) fn retain_serialized() -> bool {
 pub(super) fn release_decoded_payload(class: i32, fields: &mut Fields) {
     use crate::managed::Value;
     match class {
+        // Mecanim sampling reads the original clip through Files::decode.
+        // Do not also keep a boxed field for every key and binding in each
+        // wrapper. Time bounds, motion properties and mutable events stay live.
+        74 if fields.bool("m_Legacy") == Some(false)
+            && fields.fields("m_ClipBindingConstant").is_some()
+            && fields.fields("m_MuscleClip").and_then(|m| m.fields("m_Clip")).is_some() =>
+        {
+            if let Some((_, Value::Struct(muscle))) = fields.0.iter_mut().find(|(n, _)| n == "m_MuscleClip") {
+                muscle.0.retain_mut(|(name, value)| {
+                    if name == "m_IndexArray"
+                        && let Some(bits) = crate::animator::index_flags(value)
+                    {
+                        *name = crate::animator::INDEX_FLAGS.into();
+                        *value = Value::Int(bits);
+                        return true;
+                    }
+                    !crate::animator::curve_payload(name)
+                });
+                fields.0.retain(|(name, _)| name != "m_ClipBindingConstant");
+            }
+        }
         super::bind::material::CLASS_SHADER => {
             fields.0.retain(|(n, v)| n != "m_ParsedForm" || !matches!(v, Value::Struct(_)));
         }
@@ -90,6 +112,7 @@ pub(super) fn release_decoded_payload(class: i32, fields: &mut Fields) {
 }
 
 mod sources;
+mod shader_index;
 mod particle_source;
 pub(crate) use particle_source::ParticleSource;
 
@@ -97,6 +120,7 @@ pub(crate) struct Files {
     pub(super) sources: Arc<sources::Sources>,
     data_dir: String,
     historical_main_data: Option<String>,
+    pub(super) script_aliases: HashMap<String,String>,
     stock_mesh_writer: Option<crate::player::legacy5::StockMeshProfile>,
     pub files: Vec<LoadedFile>,
     pub(super) unavailable_after_patch: std::collections::HashSet<Source>,
@@ -106,6 +130,11 @@ pub(crate) struct Files {
     scene_instances: HashMap<usize, Vec<usize>>,
     type_trees: TypeTrees,
     shader_catalog: Option<(usize, HashMap<String, crate::PPtr>)>,
+    // Cache only the decoded name, never the shader blob or an instance ID.
+    fallback_shader_names: HashMap<usize, shader_index::ShaderIndex>,
+    /// Objects that animation clips assign to properties.
+    pub animated: super::bind::animation::ObjectTable,
+    pub(super) sampled_clips: super::bind::animation::Samples,
 }
 
 pub(crate) fn key(name: &str) -> String {
@@ -135,6 +164,7 @@ impl Files {
             sources: Arc::new(sources::Sources::new(storage)),
             data_dir: data_dir.to_owned(),
             historical_main_data: None,
+            script_aliases: HashMap::new(),
             stock_mesh_writer: None,
             files: Vec::new(),
             unavailable_after_patch: std::collections::HashSet::new(),
@@ -143,6 +173,9 @@ impl Files {
             scene_instances: HashMap::new(),
             type_trees: TypeTrees::default(),
             shader_catalog: None,
+            fallback_shader_names: HashMap::new(),
+            animated: Default::default(),
+            sampled_clips: Default::default(),
             registry,
         }
     }
@@ -194,6 +227,48 @@ impl Files {
         Ok(self.shader_catalog.as_ref().and_then(|(file, entries)| entries.get(name).map(|p| (*file, *p))))
     }
 
+    /// Search lazily in file order. Cache only path IDs and decoded names.
+    pub(super) fn fallback_shader(&mut self, file: usize, name: &str) -> Option<i64> {
+        use crate::typetree::ShaderName;
+        let mut layouts = HashMap::new();
+        let data = &self.files[file].file;
+        let mut index = self.fallback_shader_names.remove(&file).unwrap_or_default();
+        let found = index.find(name, data.objects.len(), |i| {
+            let info = &data.objects[i];
+            if info.class_id != super::bind::material::CLASS_SHADER {
+                return Ok(None);
+            }
+            let src = Source { file, path_id: info.path_id };
+            let projected = self.tree(src)
+                .filter(|_| data.format >= 17 && !data.big_endian)
+                .and_then(|tree| layouts.entry(std::ptr::from_ref(tree))
+                    .or_insert_with(|| ShaderName::compile(tree)).as_ref())
+                .and_then(|layout| layout.read(&data.bytes(info).ok()?).ok());
+            let decoded = match projected {
+                Some(name) => name,
+                None => {
+                    let fields = self.decode(src).map_err(|_| ())?;
+                    super::bind::material::shader_field_name(&fields)
+                }
+            };
+            Ok(Some((decoded, info.path_id)))
+        });
+        self.fallback_shader_names.insert(file, index);
+        found
+    }
+
+    #[cfg(test)]
+    pub(crate) fn indexed_shader_count(&self) -> usize {
+        self.fallback_shader_names.values().map(shader_index::ShaderIndex::len).sum()
+    }
+
+    /// No player behind these files: every built-in lookup finds nothing.
+    #[cfg(test)]
+    pub(crate) fn without_player(&mut self) {
+        self.data_dir = "Data".to_owned();
+        self.shader_catalog = Some((0, HashMap::new()));
+    }
+
     fn data_path(&self, name: &str) -> Result<VfsPath> {
         Ok(VfsPath::new(Mount::Asset, &format!("{}/{}", self.data_dir, name))?)
     }
@@ -217,7 +292,12 @@ impl Files {
             "resources/unity_builtin_extra" => "Resources/unity_builtin_extra".to_owned(),
             other => other.to_owned(),
         };
-        let path = self.data_path(&relative)?;
+        let path = if k == "library/unity default resources"
+            && self.historical_main_data.as_deref().is_some_and(|v| v.starts_with("1.") || v.starts_with("2."))
+            && let Some(contents) = self.data_dir.strip_suffix("/Data")
+        {
+            VfsPath::new(Mount::Asset, &format!("{contents}/{relative}"))?
+        } else { self.data_path(&relative)? };
         let source = self.reader(&path)?;
         let file = SerializedFile::open(source).with_context(|| format!("Unity file {name}"))?;
         if let Some(expected) = &self.historical_main_data
@@ -226,7 +306,8 @@ impl Files {
             }))
         {
             anyhow::ensure!(
-                crate::player::legacy3::matches_main_data(&file, expected)
+                crate::player::legacy12::matches(&file, expected)
+                    || crate::player::legacy3::matches_main_data(&file, expected)
                     || crate::player::legacy5::matches_main_data(&file, expected),
                 "Unity scene release mismatch in {name}"
             );
@@ -265,6 +346,38 @@ impl Files {
         self.by_name.insert(name.clone(), i);
         self.files.push(LoadedFile { name, file: Arc::new(file), externals, bundle, streams });
         i
+    }
+
+    /// ContentLoadInterface has a private ordered external table. A null
+    /// entry is GlobalTableDependency and follows the player resolver.
+    /// Neither a bare filename nor an archive alias becomes a global CAB.
+    pub(super) fn register_content(
+        &mut self, name: String, file: SerializedFile, externals: Vec<Option<usize>>,
+        streams: HashMap<String, Arc<dyn AssetReader>>,
+    ) -> usize {
+        let index = self.files.len();
+        self.files.push(LoadedFile { name, file: Arc::new(file), externals, bundle: None, streams });
+        index
+    }
+
+    /// Keep file indices stable for all other sources, but release the
+    /// readers, metadata and trees of a retired content file.
+    pub(super) fn release_content(&mut self, index: usize) {
+        let slot = &mut self.files[index];
+        slot.streams = HashMap::new();
+        slot.externals = Vec::new();
+        slot.name = String::new();
+        self.sampled_clips.retire(index);
+        self.fallback_shader_names.remove(&index);
+        if let Some(file) = Arc::get_mut(&mut slot.file) {
+            file.source = Arc::new(crysirror_core::service::MemoryAssetReader(Arc::from([])));
+            file.objects = Vec::new();
+            file.types = Vec::new();
+            file.ref_types = Vec::new();
+            file.externals = Vec::new();
+            file.external_guids = Vec::new();
+            file.by_path = HashMap::new();
+        }
     }
 
     /// Allocate a fresh source namespace only while earlier scene objects are
@@ -314,7 +427,10 @@ impl Files {
         for (name,file) in parsed {
             files.push(self.push(name,file,Some(index),streams.clone()));
         }
-        self.bundles.push(LoadedBundle { path: path.relative().to_owned(), files, unloaded: false });
+        self.bundles.push(LoadedBundle {
+            path: path.relative().to_owned(), files, unloaded: false,
+            cache: bundle.cache_handle(),
+        });
         Ok(index)
     }
 
@@ -340,13 +456,16 @@ impl Files {
         (self.files.len(),self.bundles.len(),self.by_name.clone(),self.registry.snapshot())
     }
     pub(super) fn restore_patch(&mut self, checkpoint:(usize,usize,HashMap<String,usize>,TreeRegistry), old:&[usize]) {
+        self.sampled_clips = Default::default();
         self.files.truncate(checkpoint.0);
+        self.fallback_shader_names.retain(|&file, _| file < checkpoint.0);
         self.bundles.truncate(checkpoint.1);
         self.by_name=checkpoint.2;
         self.registry=checkpoint.3;
         for &index in old{self.bundles[index].unloaded=false;}
     }
     pub(super) fn invalidate_external_targets(&mut self,old:&[usize]){
+        self.sampled_clips = Default::default();
         let retired=old.iter().flat_map(|&b|self.bundles[b].files.iter().copied()).collect::<std::collections::HashSet<_>>();
         for file in &mut self.files{
             for target in &mut file.externals{
@@ -357,7 +476,9 @@ impl Files {
     pub fn unload_bundle(&mut self, index: usize) {
         if let Some(b) = self.bundles.get_mut(index) {
             b.unloaded = true;
-            for &f in &b.files.clone() {
+            b.cache.retire();
+            for &f in &b.files {
+                self.sampled_clips.retire(f);
                 let name = self.files[f].name.clone();
                 if self.by_name.get(&name) == Some(&f) {
                     self.by_name.remove(&name);
@@ -452,6 +573,32 @@ impl Files {
         Ok(String::from_utf8(buf).ok())
     }
 
+    /// Inspect only the count in a verified Mesh prefix. Limit every read to
+    /// the serialized object, including when the CAB source is a subrange.
+    pub(super) fn submesh_count(&self, src: Source) -> Result<Option<usize>> {
+        let info = self.info(src)?;
+        let file = &self.files[src.file].file;
+        if info.class_id != crate::class_id::MESH || file.format < 14 || file.big_endian || info.size < 8 {
+            return Ok(None);
+        }
+        let Some(stride) = file.tree(&info).and_then(TypeTree::leading_submesh_stride) else {
+            return Ok(None);
+        };
+        let mut buf = [0; 4];
+        crate::read_exact(file.source.as_ref(), info.offset, &mut buf)?;
+        let name = u32::from_le_bytes(buf) as usize;
+        if name > 4096 || name.next_multiple_of(4) > info.size as usize - 8 {
+            return Ok(None);
+        }
+        let off = 4 + name.next_multiple_of(4);
+        let pos = info.offset.checked_add(off as u64).context("Mesh submesh offset")?;
+        crate::read_exact(file.source.as_ref(), pos, &mut buf)?;
+        let count = u32::from_le_bytes(buf) as usize;
+        anyhow::ensure!(count <= (info.size as usize - off - 4) / stride && count <= 1 << 28,
+            "Mesh submesh array exceeds the object");
+        Ok(Some(count))
+    }
+
     fn original_stock_mesh35(&self, src: Source) -> bool {
         let source = &self.files[src.file];
         self.historical_main_data.as_deref() == Some(crate::player::legacy3::UNITY_35)
@@ -542,6 +689,15 @@ impl Files {
     /// inline images in every live texture. The usual mip and raw-data
     /// readers validate ranges against this image, never the enclosing CAB.
     pub fn decode_live(&mut self, src: Source, info: &crate::ObjectInfo) -> Result<Fields> {
+        if info.class_id == 74 && !retain_serialized() {
+            let file = &self.files[src.file].file;
+            if file.format >= 14 && !file.big_endian
+                && let Some(tree) = file.tree(info)
+                && let Ok(Some(header)) = tree.clip_header(&file.bytes(info)?, &file.ref_types)
+            {
+                return Ok(header);
+            }
+        }
         if crate::builtin28::matches(&self.files[src.file].file, info) {
             return self.decode(src);
         }
@@ -572,6 +728,31 @@ impl Files {
             self.files[src.file].streams.insert(key, reader);
         }
         Ok(fields)
+    }
+
+    /// Rehydrate only immutable curve storage. In particular, the caller's
+    /// edited animation events, wrap mode and bounds must survive this read.
+    pub(super) fn restore_clip_payload(&self, src: Source, live: &mut Fields) -> Result<()> {
+        use crate::managed::Value;
+        let original = self.decode(src)?;
+        for (index, (name, value)) in original.0.into_iter().enumerate() {
+            match (name.as_str(), value) {
+                ("m_ClipBindingConstant", bindings) => live.0.insert(index.min(live.0.len()), (name, bindings)),
+                ("m_MuscleClip", Value::Struct(source)) => {
+                    let Some((_, Value::Struct(muscle))) = live.0.iter_mut().find(|(n, _)| n == "m_MuscleClip") else {
+                        bail!("AnimationClip lost its motion header");
+                    };
+                    muscle.0.retain(|(n,_)| n != crate::animator::INDEX_FLAGS);
+                    for (i, (n, v)) in source.0.into_iter().enumerate() {
+                        if crate::animator::curve_payload(&n) {
+                            muscle.0.insert(i.min(muscle.0.len()), (n, v));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn decode(&self, src: Source) -> Result<Fields> {
@@ -624,13 +805,13 @@ impl Files {
             )
         })?;
         let bytes = f.file.bytes(&info)?;
-        let mut result = tree.decode_with(&bytes, &f.file.ref_types);
+        let mut result = tree.decode_with(&bytes, self.registry.reference_types(&f.file));
         if result.is_err()
             && f.file.tree(&info).is_none()
             && let Some(script) = self.script_id(src)
         {
             for alt in self.registry.alternates(script) {
-                if let Ok(fields) = alt.decode_with(&bytes, &f.file.ref_types) {
+                if let Ok(fields) = alt.decode_with(&bytes, self.registry.reference_types(&f.file)) {
                     result = Ok(fields);
                     break;
                 }
@@ -708,6 +889,55 @@ mod memory_tests {
     }
 
     #[test]
+    fn mesh_count_validates_layout_padding_and_object_end() -> Result<()> {
+        use crate::{ObjectInfo, SerializedType, typetree::TypeNode};
+        let engine = super::super::session::empty_engine("2019.4.9f1", [640, 480]);
+        let mut files = engine.files()?;
+        let node = |ty: &str, name: &str, level, byte_size| TypeNode {
+            type_name: ty.into(), name: name.into(), level, byte_size,
+            is_array: ty == "Array", meta_flag: 0,
+        };
+        let mut tree = TypeTree { nodes: vec![
+            node("Mesh", "Base", 0, -1),
+            node("string", "m_Name", 1, -1),
+            node("vector", "m_SubMeshes", 1, -1),
+            node("Array", "Array", 2, -1),
+            node("int", "size", 3, 4),
+            node("SubMesh", "data", 3, 48),
+        ] };
+        assert_eq!(tree.leading_submesh_stride(), Some(48));
+        tree.nodes[5].byte_size = -1;
+        assert_eq!(tree.leading_submesh_stride(), None);
+        tree.nodes[5].byte_size = 48;
+        tree.nodes.swap(1, 2);
+        assert_eq!(tree.leading_submesh_stride(), None);
+        tree.nodes.swap(1, 2);
+        let mut encoded = vec![0xff; 8];
+        encoded.extend(3u32.to_le_bytes());
+        encoded.extend([b'a', b'b', b'c', 0]);
+        encoded.extend(2u32.to_le_bytes());
+        encoded.resize(256, 0);
+        let object = ObjectInfo { path_id: 7, offset: 8, size: 12 + 96,
+            type_id: 43, class_id: 43, type_index: Some(0) };
+        let file = SerializedFile {
+            unity_version: "2019.4.9f1".into(), platform: 0, format: 21, big_endian: false,
+            types: vec![SerializedType { class_id: 43, script_type_index: -1, script_id: None, type_hash: [0; 16],
+                tree: Some(Arc::new(tree)) }],
+            ref_types: Vec::new(), objects: vec![object], externals: Vec::new(),
+            by_path: HashMap::from([(object.path_id, 0)]), external_guids: Vec::new(),
+            source: crysirror_resource::io::memory(encoded),
+        };
+        let file = files.push("mesh-count".into(), file, None, HashMap::new());
+        let src = Source { file, path_id: object.path_id };
+        assert_eq!(files.submesh_count(src)?, Some(2));
+        Arc::get_mut(&mut files.files[file].file).unwrap().objects[0].size -= 1;
+        assert!(files.submesh_count(src).is_err());
+        Arc::get_mut(&mut files.files[file].file).unwrap().big_endian = true;
+        assert_eq!(files.submesh_count(src)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn released_payload_can_be_read_from_an_unloaded_bundles_original_source() -> Result<()> {
         use crate::{ObjectInfo, SerializedType, managed::Value, typetree::TypeNode};
         let engine = super::super::session::empty_engine("2018.2.21f1", [640, 480]);
@@ -735,7 +965,7 @@ mod memory_tests {
             source: crysirror_resource::io::memory(encoded),
         };
         let file = files.push("cab-fixture".into(), file, Some(0), HashMap::new());
-        files.bundles.push(LoadedBundle { path: "font.bundle".into(), files: vec![file], unloaded: false });
+        files.bundles.push(LoadedBundle { path: "font.bundle".into(), files: vec![file], unloaded: false, cache: Default::default() });
         let src = Source { file, path_id: object.path_id };
         let mut live = files.decode_live(src, &object)?;
         release_decoded_payload(128, &mut live);
@@ -743,6 +973,95 @@ mod memory_tests {
         assert_eq!(live.get("m_FontData"), None);
         files.unload_bundle(0); // AssetBundle.Unload(false) retains existing instances.
         assert_eq!(files.decode(src)?.get("m_FontData"), Some(&Value::Bytes(payload)));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_and_incomplete_motion_headers_keep_their_curves() {
+        use crate::managed::Value;
+        let mut f = Fields(vec![
+            ("m_Legacy".into(), Value::Bool(true)),
+            ("m_MuscleClip".into(), Value::Struct(Fields(vec![
+                ("m_Clip".into(), Value::Struct(Fields::default())),
+                ("m_StopTime".into(), Value::Float(3.)),
+            ]))),
+            ("m_ClipBindingConstant".into(), Value::Struct(Fields::default())),
+        ]);
+        let initial = f.clone();
+        release_decoded_payload(74, &mut f);
+        assert_eq!(f, initial);
+        f.set("m_Legacy", Value::Bool(false));
+        let mut missing = f.clone();
+        missing.0.pop();
+        let intact = missing.clone();
+        release_decoded_payload(74, &mut missing);
+        assert_eq!(missing, intact);
+        release_decoded_payload(74, &mut f);
+        assert!(f.get("m_ClipBindingConstant").is_none());
+        let m = f.fields("m_MuscleClip").unwrap();
+        assert!(m.get("m_Clip").is_none());
+        assert_eq!(m.float("m_StopTime"), Some(3.));
+    }
+
+    #[test]
+    #[ignore = "UNITY_ANIMATION_BUNDLE with serialized non-legacy AnimationClips"]
+    fn installed_cold_clip_samples_and_descriptors_survive_unload() -> Result<()> {
+        use crate::{animator::Clip, managed::Value};
+        let file = std::env::var_os("UNITY_ANIMATION_BUNDLE").context("UNITY_ANIMATION_BUNDLE")?;
+        let bundle = Bundle::open(crysirror_resource::io::memory(std::fs::read(file)?))?;
+        let engine = super::super::session::empty_engine(&bundle.engine_version, [320, 180]);
+        let mut files = engine.files()?;
+        let index = files.open_bundle(&VfsPath::new(Mount::Asset, "clips.unity3d")?, bundle)?;
+        let mut sources = vec![];
+        for &file in &files.bundles[index].files {
+            for obj in &files.files[file].file.objects {
+                if obj.class_id == 74 {
+                    sources.push(Source { file, path_id: obj.path_id });
+                }
+            }
+        }
+        let mut checked = 0;
+        let mut lanes = 0;
+        for src in sources {
+            let original = files.decode(src)?;
+            if original.bool("m_Legacy") != Some(false) { continue }
+            let full = Clip::decode(&original)?;
+            let info = files.info(src)?;
+            let mut header = original.clone();
+            release_decoded_payload(74, &mut header);
+            let file = &files.files[src.file].file;
+            let bytes = file.bytes(&info)?;
+            let tree = file.tree(&info).context("embedded clip layout")?;
+            let read = tree.clip_header(&bytes, &file.ref_types)?.context("recognized clip header")?;
+            assert_eq!(read, header);
+            let expected_flags = crate::animator::motion_flags(&original).context("clip index flags")?;
+            assert_eq!(crate::animator::motion_flags(&header), Some(expected_flags));
+            assert!(tree.clip_header(&bytes[..bytes.len()-1], &file.ref_types).is_err());
+            assert_eq!(files.decode_live(src, &info)?, header);
+            let motion = header.fields("m_MuscleClip").unwrap();
+            assert!(motion.get("m_Clip").is_none());
+            assert!(header.get("m_ClipBindingConstant").is_none());
+            assert_eq!(motion.float("m_StopTime"), original.fields("m_MuscleClip").unwrap().float("m_StopTime"));
+            if checked == 0 { files.unload_bundle(index); }
+            assert!(header.set("m_WrapMode", Value::Int(2)));
+            files.restore_clip_payload(src, &mut header)?;
+            assert_eq!(header.int("m_WrapMode"), Some(2));
+            assert_eq!(header.get("m_MuscleClip"), original.get("m_MuscleClip"));
+            assert_eq!(header.get("m_ClipBindingConstant"), original.get("m_ClipBindingConstant"));
+            let read = Clip::decode(&header)?;
+            assert_eq!(read.bindings, full.bindings);
+            assert_eq!(read.objects, full.objects);
+            assert_eq!(read.looping, full.looping);
+            for t in [0., 0.37 * full.duration(), full.duration()] {
+                let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                let expected = bits(full.sample(t));
+                assert_eq!(bits(read.sample(t)), expected);
+                lanes += expected.len();
+            }
+            checked += 1;
+        }
+        eprintln!("AnimationClip: {checked} clips, {lanes} sampled lanes");
+        assert!(checked > 0 && lanes > 0);
         Ok(())
     }
 
@@ -775,7 +1094,7 @@ mod memory_tests {
             source: crysirror_resource::io::memory(encoded),
         };
         let file = files.push("cab-array".into(), file, Some(0), HashMap::new());
-        files.bundles.push(LoadedBundle { path: "array.bundle".into(), files: vec![file], unloaded: false });
+        files.bundles.push(LoadedBundle { path: "array.bundle".into(), files: vec![file], unloaded: false, cache: Default::default() });
         let live = files.decode_live(Source { file, path_id: object.path_id }, &object)?;
         assert_eq!(live.get("image data"), Some(&Value::Bytes(Vec::new())));
         assert_eq!(live.int("tail"), Some(17));

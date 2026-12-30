@@ -8,6 +8,9 @@ mod event;
 mod font;
 pub(crate) mod legacy;
 mod style;
+#[cfg(feature = "il2cpp-guest")]
+pub(crate) use style::destroy as destroy_style;
+pub(crate) use event::destroy_event;
 mod support;
 pub(crate) mod state;
 
@@ -28,6 +31,7 @@ pub(crate) struct Bags {
     offsets: HashMap<(isize, i32), isize>,
     states: HashMap<(isize, i32), isize>,
     events: HashMap<isize, event::EventData>,
+    queued_events: std::collections::VecDeque<event::EventData>,
     next: isize,
     default_font: Option<RootedObject>,
     /// The native current event (Event.Internal_SetNativeEvent).
@@ -52,6 +56,12 @@ impl Engine {
     }
 }
 
+#[cfg(all(test, feature = "il2cpp-guest"))]
+pub(crate) fn event_status(e: &Engine, ptr: isize) -> R<(bool, bool)> {
+    let b = e.bags()?;
+    Ok((b.events.contains_key(&ptr), b.current_event == ptr))
+}
+
 fn new_ptr(e: &Engine) -> R<isize> {
     Ok(e.bags()?.allocate())
 }
@@ -71,7 +81,10 @@ fn bag(vm: &mut Runtime, e: &Shared, type_name: &'static str) {
     let mut accessors = Vec::new();
     for &t in &def.methods {
         let Ok(m) = asm.method(t) else { continue };
-        if m.body.is_some() || !m.signature.has_this {
+        // 2023.1 and later generate a body around the InternalCall.
+        let generated = super::generated_wrappers::applies(&e.unity_version)
+            && super::generated_wrappers::injected(asm, &def.methods, m).is_some();
+        if (m.body.is_some() && !generated) || !m.signature.has_this {
             continue;
         }
         let name = m.name.clone();
@@ -101,6 +114,8 @@ fn bag(vm: &mut Runtime, e: &Shared, type_name: &'static str) {
                 let stored = e.bags()?.values.get(&(p, prop2.clone())).map(|(v, _)| v.clone());
                 let v = match (stored, &value_type) {
                     (Some(v), _) => v,
+                    // GUIStyle::Internal_Create initializes contentSpacing to one pixel.
+                    (None, _) if type_name == "UnityEngine.GUIStyle" && prop2 == "contentSpacing" => Value::F32(1.0),
                     (None, Some(t)) => vm.default_value(t)?,
                     (None, None) => Value::Null,
                 };

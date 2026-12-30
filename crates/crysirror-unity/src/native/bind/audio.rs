@@ -6,14 +6,18 @@ mod clip;
 mod readback;
 mod modern_clip;
 mod modern_transport;
+mod control_context;
 mod mixer;
+mod settings;
 pub(crate) mod provider;
 pub(crate) mod loading;
 pub(crate) mod output;
 pub(crate) mod remaining;
 pub(crate) mod clip_provider;
+pub(crate) mod random_container;
 mod legacy3;
 mod lowpass_2019;
+mod listener;
 use super::{
     on,
     props::{self, P, table},
@@ -33,13 +37,23 @@ pub(crate) const CLASS_AUDIO_CLIP: i32 = 83;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Voice {
+    container: Option<random_container::Modulation>,
     pub clip: Option<i32>,
     route: Option<(i32, usize)>,
     /// DSP time corresponding to the stored source cursor.
     pub started: f64,
     pub paused_at: Option<f64>,
+    listener_held_at: Option<f64>,
     pub cursor: f64,
     observed_source_frame: Option<(u64, u32)>,
+    observed_transport_frames: u64,
+    history: Option<std::sync::Arc<output::history::History>>,
+    // Earliest clip position actually played in this transport revision.
+    // Unlike cursor, this does not move when pitch changes rebase time.
+    tap_origin: f64,
+    // First requested output/spectrum position for this source. No owned
+    // sample history: taps reconstruct the available suffix from the clip.
+    tap_from: [Option<f64>; 2],
     pub scheduled_end: Option<f64>,
     pub one_shots: Vec<(i32, f64, f32)>,
     pub outstanding_shots: usize,
@@ -60,6 +74,24 @@ pub(crate) struct Voice {
 }
 
 impl Voice {
+    fn restart_taps(&mut self) {
+        self.observed_transport_frames = 0;
+        if let Some(history) = &mut self.history {
+            std::sync::Arc::make_mut(history).reset();
+        }
+        self.tap_origin = self.cursor;
+        for t in self.tap_from.iter_mut().flatten() {
+            *t = self.cursor;
+        }
+    }
+
+    fn gain(&self) -> f32 {
+        self.container.map_or(1., |m| m.gain)
+    }
+    fn rate(&self, source: f32) -> f32 {
+        self.container.map_or(source, |m| (source * m.pitch).clamp(0., 3.))
+    }
+
     fn clear_legacy3_transport(&mut self) {
         self.legacy3_start_frame = None;
         self.legacy3_pcm_frame = None;
@@ -76,23 +108,31 @@ impl Voice {
 
 #[derive(Default)]
 pub(crate) struct Audio {
+    config: settings::Config,
+    contexts: control_context::Contexts,
+    pub(crate) listener_velocity: HashMap<i32, i32>,
     providers: provider::Providers,
     capture: Option<output::capture::Capture>,
     pub voices: HashMap<i32, Voice>,
+    taps: HashMap<i32, output::Tap>,
     pub(crate) active_sources: HashSet<i32>,
     mixers: HashMap<i32, mixer::State>,
     pub listener_volume: f32,
     pub listener_paused: bool,
+    listener_held_at: Option<f64>,
+    listener_hold_total: f64,
     pub runtime_clips: HashMap<i32, clip::Resident>,
     imported_frame_counts: HashMap<i32, i32>,
     pub(super) vorbis_setups: std::sync::Arc<std::sync::Mutex<HashMap<u32, Vec<u8>>>>,
     imported: HashMap<i32, loading::State>,
     retired_samples: Vec<crysirror_tasks::Task<loading::Data>>,
     sample_workers: Option<crysirror_tasks::TaskPool>,
+    pub(crate) preload_stats: loading::PreloadStats,
     /// AudioClip sample providers by provider id.
     clip_feeders: HashMap<i32, clip_provider::Feeder>,
-    /// Providers playing through an AudioSource: provider id → source.
-    pub(crate) provider_sources: HashMap<i32, i32>,
+    /// Host-routed providers. Some selects an AudioSource, None routes
+    /// directly to the output. Software-only providers have no entry.
+    pub(crate) provider_sources: HashMap<i32, Option<i32>>,
 }
 
 impl Engine {
@@ -104,9 +144,23 @@ impl Engine {
 }
 
 impl Audio {
-    pub(crate) fn forget_mixer(&mut self, id: i32) { self.mixers.remove(&id); }
+    pub(crate) fn forget_mixer(&mut self, id: i32) {
+        if self.mixers.remove(&id).is_some() {
+            for state in self.mixers.values_mut() {
+                if state.output.is_some_and(|(target, _)| target == id) {
+                    state.output = None;
+                }
+            }
+            for v in self.voices.values_mut() {
+                if v.route.is_some_and(|(owner, _)| owner == id) {
+                    v.route = None;
+                }
+            }
+        }
+    }
     pub(crate) fn forget_clip(&mut self, id: i32) {
         self.runtime_clips.remove(&id);
+        self.taps.remove(&id);
         self.imported_frame_counts.remove(&id);
         if let Some(loading::State::Loading(job)) = self.imported.remove(&id) {
             job.cancel();
@@ -115,6 +169,11 @@ impl Audio {
     }
     pub(crate) fn new() -> Self {
         Self { listener_volume: 1., ..Self::default() }
+    }
+
+    pub(crate) fn load_settings(&mut self, files: &crate::native::assets::Files, index: usize) -> anyhow::Result<()> {
+        self.config = settings::Config::load(files, index)?;
+        Ok(())
     }
 }
 
@@ -159,20 +218,24 @@ fn now(e: &Engine) -> R<f64> {
 
 /// Whether a source is audible now (looping clips play until stopped).
 pub(crate) fn is_playing(e: &Engine, id: i32) -> R<bool> {
+    playing(e, id, true)
+}
+
+fn playing(e: &Engine, id: i32, include_one_shots: bool) -> R<bool> {
     let Some(v) = e.audio()?.voices.get(&id).cloned() else {
         return Ok(false);
     };
     if v.paused_at.is_some() {
         return Ok(false);
     }
-    if v.outstanding_shots != 0 {
+    if include_one_shots && v.outstanding_shots != 0 {
         return Ok(true);
     }
     if !v.playing {
         return Ok(false);
     }
     let Some(clip) = v.clip else { return Ok(false) };
-    let now = now(e)?;
+    let now = v.clock(now(e)?);
     if v.scheduled_end.is_some_and(|end| now >= end) {
         return Ok(false);
     }
@@ -182,11 +245,11 @@ pub(crate) fn is_playing(e: &Engine, id: i32) -> R<bool> {
 
 fn cursor(e: &Engine, id: i32, v: &Voice) -> R<f64> {
     let elapsed = if v.playing {
-        (v.paused_at.unwrap_or(now(e)?) - v.started).max(0.)
+        (v.paused_at.unwrap_or(v.clock(now(e)?)) - v.started).max(0.)
     } else {
         0.
     };
-    let pos = v.cursor + elapsed * props::get_num(e, id, "m_Pitch", 1.)?;
+    let pos = v.cursor + elapsed * f64::from(v.rate(props::get_num(e, id, "m_Pitch", 1.)? as f32));
     if let Some(clip) = v.clip {
         let len = f64::from(clip_length(e, clip)?);
         if len > 0. {
@@ -203,6 +266,7 @@ fn set_paused(e: &Engine, id: i32, paused: bool) -> R<()> {
     let t = now(e)?;
     let mut audio = e.audio()?;
     if let Some(v) = audio.voices.get_mut(&id) {
+        let t = v.clock(t);
         if paused {
             v.paused_at.get_or_insert(t);
         } else if let Some(p) = v.paused_at.take() {
@@ -219,7 +283,7 @@ fn playback_position(e: &Engine, id: i32, frames: bool) -> R<Value> {
         return Ok(Value::F32(t as f32));
     }
     let rate = match v.clip {
-        Some(c) => props::get_num(e, c, "m_Frequency", 0.)?,
+        Some(c) => playback_frequency(e, c)?,
         None => 0.,
     };
     Ok(Value::I32((t * rate).round() as i32))
@@ -237,10 +301,10 @@ fn observed_playback_position(e: &Engine, id: i32, frames: bool) -> R<Value> {
     playback_position(e, id, frames)
 }
 
-fn set_pitch(e: &Engine, id: i32, pitch: f32, prefer_observed: bool) -> R<()> {
+fn rebase_cursor(e: &Engine, id: i32, prefer_observed: bool) -> R<()> {
     let state = e.audio()?.voices.get(&id).cloned();
     if let Some(voice) = state {
-        let now = now(e)?;
+        let now = voice.clock(now(e)?);
         if now >= voice.started {
             let observed = prefer_observed.then_some(voice.observed_source_frame).flatten();
             let pos = match observed {
@@ -253,43 +317,111 @@ fn set_pitch(e: &Engine, id: i32, pitch: f32, prefer_observed: bool) -> R<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn set_pitch(e: &Engine, id: i32, pitch: f32, prefer_observed: bool) -> R<()> {
+    rebase_cursor(e, id, prefer_observed)?;
     props::update_fields(e, id, |f| {
         props::set_field(f, "m_Pitch", managed::Value::Float(f64::from(pitch)))
     })
 }
 
-fn seek(e: &Engine, vm: &mut Runtime, id: i32, seconds: f64) -> R<()> {
+// Runtime PCM (including clips supplied by a provider) need not have a
+// serialized m_Frequency. The decoder and AudioClip.frequency use its rate.
+fn playback_frequency(e: &Engine, clip: i32) -> R<f64> {
+    if let Some(pcm) = e.audio()?.runtime_clips.get(&clip) {
+        return Ok(f64::from(pcm.rate));
+    }
+    props::get_num(e, clip, "m_Frequency", 0.)
+}
+
+fn seek(e: &Engine, vm: &mut Runtime, id: i32, value: &Value, frames: bool) -> R<()> {
     let clip = props::object_id(e, vm, id, "m_audioClip")?;
+    let Some(clip) = clip else { return Ok(()) };
+    let seconds = if frames {
+        let rate = playback_frequency(e, clip)?;
+        if !rate.is_finite() || rate <= 0. {
+            return Err(host("AudioSource.timeSamples needs a valid clip rate"));
+        }
+        f64::from(value.as_i32()?) / rate
+    } else {
+        f64::from(f32_arg(value)?)
+    };
+    if !seconds.is_finite() {
+        return Err(host("nonfinite AudioSource time"));
+    }
     let now = now(e)?;
     let mut audio = e.audio()?;
     let v = audio.voices.entry(id).or_default();
-    v.clip = clip;
+    v.clip = Some(clip);
     v.cursor = seconds.max(0.);
+    v.restart_taps();
     v.observed_source_frame = None;
-    v.started = now;
-    if v.paused_at.is_some() {
-        v.paused_at = Some(now);
+    // A seek changes the source offset, not the pending DSP deadline.
+    // While paused the source clock stays at paused_at until UnPause.
+    let source_now = v.paused_at.unwrap_or(v.clock(now));
+    if !v.playing || v.started <= source_now {
+        v.started = source_now;
     }
     v.revision = v.revision.wrapping_add(1);
     Ok(())
 }
+
+// PlayDelayed and PlayScheduled share the private Play(double) entry:
+// the original managed wrappers negate relative delays and clamp to zero.
+fn play_timed(e: &Engine, vm: &mut Runtime, id: i32, time: f64) -> R<()> {
+    if !time.is_finite() {
+        return Err(host("nonfinite AudioSource DSP start time"));
+    }
+    let delay = if time <= 0. { -time } else { (time - listener::dsp_time(e)?).max(0.) };
+    play(e, vm, id, delay)
+}
+
+fn reschedule(e: &Engine, id: i32, start: bool, time: f64) -> R<()> {
+    if !time.is_finite() {
+        return Err(host("nonfinite AudioSource DSP deadline"));
+    }
+    let now = now(e)?;
+    let remaining = time - listener::dsp_time(e)?;
+    if let Some(v) = e.audio()?.voices.get_mut(&id).filter(|v| v.playing) {
+        let now = v.clock(now);
+        let time = now + remaining;
+        if start {
+            // SetScheduledStartTime can only move an outstanding launch.
+            // Rewriting an active voice's anchor would rewind its cursor.
+            if v.started > v.paused_at.unwrap_or(now) {
+                v.started = time;
+            }
+        } else {
+            v.scheduled_end = Some(time);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn play(e: &Engine, vm: &mut Runtime, id: i32, delay: f64) -> R<()> {
     if legacy3::transport_available(vm, e) {
         return legacy3::play(e, vm, id, delay);
     }
+    let container = if e.since(2023, 2) { random_container::prepare(e, vm, id)? } else { None };
     let clip = props::object_id(e, vm, id, "m_audioClip")?;
     let route = mixer::route(e, vm, id)?;
-    let t = now(e)? + delay;
+    let wall = now(e)?;
+    let held = listener::held(e, id)?;
     let mut a = e.audio()?;
     let v = a.voices.entry(id).or_default();
     v.revision = v.revision.wrapping_add(1);
     v.route = route;
+    v.container = container;
     if v.playing || v.clip != clip {
         v.cursor = 0.;
     }
+    v.restart_taps();
     v.clip = clip;
     v.scheduled_end = None;
-    v.started = t;
+    v.listener_held_at = held.then_some(wall);
+    v.started = wall + delay;
     v.observed_source_frame = None;
     v.paused_at = None;
     v.playing = clip.is_some();
@@ -304,6 +436,8 @@ pub(crate) fn activate_sources(e: &Engine, vm: &mut Runtime) -> R<()> {
     let w = e.world()?;
     let mut active = HashSet::new();
     let mut initial = Vec::new();
+    let mut routed = Vec::new();
+    let graph_outputs = e.build_target == Some(24) && e.since(2023, 2);
     let mut audio = e.audio()?;
     for &id in w.component_ids(CLASS_AUDIO_SOURCE) {
         let Some(obj) = w.objects.get(&id) else {
@@ -319,6 +453,12 @@ pub(crate) fn activate_sources(e: &Engine, vm: &mut Runtime) -> R<()> {
             continue;
         }
         active.insert(id);
+        if graph_outputs && !audio.active_sources.contains(&id)
+            && !audio.voices.get(&id).is_some_and(|v| v.route.is_some())
+            && c.fields.pptr("OutputAudioMixerGroup").is_some_and(|p| !p.is_null())
+        {
+            routed.push(id);
+        }
         if !audio.active_sources.contains(&id)
             && c.fields.bool("m_PlayOnAwake").unwrap_or(true)
             && !audio.voices.get(&id).is_some_and(|v| v.playing)
@@ -335,11 +475,21 @@ pub(crate) fn activate_sources(e: &Engine, vm: &mut Runtime) -> R<()> {
             v.playing = false;
             v.stop_one_shots();
             v.cursor = 0.;
+            v.observed_source_frame = None;
+            v.scheduled_end = None;
+            v.history = None;
             v.clear_legacy3_transport();
         }
     }
     drop(audio);
     drop(w);
+    // Resolve authored output-only targets while the managed runtime is
+    // available. They may be driven by a graph instead of PlayOnAwake.
+    for id in routed {
+        if let Some(route) = mixer::route(e, vm, id)? {
+            e.audio()?.voices.entry(id).or_default().route = Some(route);
+        }
+    }
     for id in initial {
         play(e, vm, id, 0.)?;
     }
@@ -353,6 +503,8 @@ fn stop(e: &Engine, id: i32, stop_one_shots: bool) -> R<()> {
         v.playing = false;
         v.cursor = 0.;
         v.observed_source_frame = None;
+        v.scheduled_end = None;
+        v.history = None;
         if stop_one_shots {
             v.stop_one_shots();
         }
@@ -472,16 +624,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     }
     on(vm, e, AS, &["Play"], 1, false, move |e, vm, a| {
         if let Value::F64(time) = a[1] {
-            return play_now(
-                e,
-                vm,
-                &a[0],
-                if time <= 0. {
-                    -time
-                } else {
-                    (time - now(e)?).max(0.)
-                },
-            );
+            let id = e.world()?.id(&a[0])?;
+            play_timed(e, vm, id, time)?;
+            return Ok(None);
         }
         let samples = match &a[1] {
             Value::I64(s) => *s as f64,
@@ -497,13 +642,13 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         play_now(e, vm, &a[0], samples / 44100.0)
     });
     on(vm, e, AS, &["PlayDelayed"], 1, false, move |e, vm, a| {
-        play_now(e, vm, &a[0], f64::from(f32_arg(&a[1])?))
+        play_now(e, vm, &a[0], f64::from(f32_arg(&a[1])?).max(0.))
     });
     on(vm, e, AS, &["PlayScheduled"], 1, false, move |e, vm, a| {
         let Value::F64(time) = a[1] else {
             return Err(host("AudioSource DSP start time"));
         };
-        play_now(e, vm, &a[0], (time - now(e)?).max(0.))
+        play_now(e, vm, &a[0], (time - listener::dsp_time(e)?).max(0.))
     });
     for (name, start) in [
         ("SetScheduledStartTime", true),
@@ -514,20 +659,23 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let Value::F64(t) = a[1] else {
                 return Err(host("AudioSource DSP deadline"));
             };
-            if let Some(v) = e.audio()?.voices.get_mut(&id) {
-                if start {
-                    v.started = t;
-                } else {
-                    v.scheduled_end = Some(t);
-                }
-            }
+            reschedule(e, id, start, t)?;
             Ok(None)
         });
     }
-    let shot = |e: &Engine, vm: &mut Runtime, a: &[Value]| {
+    // In 6000.7 the managed PlayOneShot wrapper raises oneShotPlayed only
+    // when its helper reports that a voice was actually added to the list.
+    let report_shot = vm.assemblies().any(|(module, asm)| {
+        asm.name == "UnityEngine.AudioModule"
+            && vm.find_method(module, AS, "PlayOneShotHelper", 3)
+                .and_then(|m| asm.method(m.token))
+                .is_ok_and(|m| !m.signature.has_this
+                    && m.signature.return_type == crysirror_dotnet::clr::metadata::TypeSig::Bool)
+    });
+    let shot = move |e: &Engine, vm: &mut Runtime, a: &[Value]| {
         let id = e.world()?.id(&a[0])?;
         let Some(clip) = e.world()?.try_id(&a[1]) else {
-            return Ok(None);
+            return Ok(if report_shot { boolean(false) } else { None });
         };
         let scale = f32_arg(&a[2])?;
         let route = mixer::route(e, vm, id)?;
@@ -541,10 +689,14 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         v.route = route;
         v.outstanding_shots = v.outstanding_shots.checked_add(1).ok_or_else(|| host("AudioSource one-shot count"))?;
         v.one_shots.push((clip, t, scale));
-        Ok(None)
+        Ok(if report_shot { boolean(true) } else { None })
     };
     on(vm, e, AS, &["PlayOneShotHelper"], 3, true, shot);
     on(vm, e, AS, &["PlayOneShotHelper"], 2, false, shot);
+    on(vm, e, AS, &["HasOneShots"], 1, true, |e, _, a| {
+        let id = e.world()?.id(&a[0])?;
+        Ok(Some(Value::I32(i32::from(e.audio()?.voices.get(&id).is_some_and(|v| v.outstanding_shots > 0)))))
+    });
     if legacy3::source_icall(vm, e, "PlayOneShot", false, |assembly| {
         use crysirror_dotnet::clr::metadata::TypeSig;
         Some(vec![TypeSig::Class(assembly.type_def_by_name("UnityEngine.AudioClip")?), TypeSig::R4])
@@ -583,12 +735,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
     let pause = |e: &Engine, this: &Value| -> R<Option<Value>> {
         let id = e.world()?.id(this)?;
-        let t = now(e)?;
-        if let Some(v) = e.audio()?.voices.get_mut(&id)
-            && v.paused_at.is_none()
-        {
-            v.paused_at = Some(t);
-        }
+        set_paused(e, id, true)?;
         Ok(None)
     };
     on(vm, e, AS, &["Pause"], 0, false, move |e, _, a| {
@@ -605,12 +752,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     );
     let resume = |e: &Engine, _: &mut Runtime, a: &[Value]| {
         let id = e.world()?.id(&a[0])?;
-        let t = now(e)?;
-        if let Some(v) = e.audio()?.voices.get_mut(&id)
-            && let Some(p) = v.paused_at.take()
-        {
-            v.started += t - p;
-        }
+        set_paused(e, id, false)?;
         Ok(None)
     };
     on(vm, e, AS, &["UnPause"], 0, false, resume);
@@ -625,29 +767,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     ] {
         on(vm, e, AS, &[get], 0, false, move |e, _, a| {
             let id = e.world()?.id(&a[0])?;
-            let v = e.audio()?.voices.get(&id).cloned().unwrap_or_default();
-            let t = cursor(e, id, &v)?;
-            Ok(Some(if frames {
-                let rate = match v.clip {
-                    Some(c) => props::get_num(e, c, "m_Frequency", 0.)?,
-                    None => 0.,
-                };
-                Value::I32((t * rate).round() as i32)
-            } else {
-                Value::F32(t as f32)
-            }))
+            Ok(Some(playback_position(e, id, frames)?))
         });
         on(vm, e, AS, &[set], 1, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
-            let seconds = if frames {
-                let Some(c) = props::object_id(e, vm, id, "m_audioClip")? else {
-                    return Ok(None);
-                };
-                f64::from(a[1].as_i32()?) / props::get_num(e, c, "m_Frequency", 44100.)?
-            } else {
-                f64::from(f32_arg(&a[1])?)
-            };
-            seek(e, vm, id, seconds)?;
+            seek(e, vm, id, &a[1], frames)?;
             Ok(None)
         });
     }
@@ -674,24 +798,49 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         (&["GetSpectrumDataHelper"], 4, true, true),
     ] {
         on(vm, e, AS, names, arity, is_static, move |e, vm, a| {
-            let _ = is_static;
             let id = e.world()?.id(&a[0])?;
             let window = if spectrum { a[3].as_i32()? } else { 0 };
-            tap(e, vm, &[id], &a[1], a[2].as_i32()?, spectrum.then_some(window))?;
+            tap(e, vm, &[id], &a[1], a[2].as_i32()?, spectrum.then_some(window), true)?;
             Ok(None)
         });
     }
-    on(vm, e, AS, &["GetOutputDataHelper", "GetSpectrumDataHelper"], 2, true, |_, _, _| Ok(None));
 
     const AC: &str = "UnityEngine.AudioClip";
+    // Before generated pointer wrappers, these read-only properties call
+    // the instance icall directly. Use the same PCM metadata as GetData
+    // and playback, including provider clips without a serialized header.
+    if e.since(2017, 1) && !e.since(2023, 1) {
+        on(vm, e, AC, &["get_length", "INTERNAL_get_length"], 0, false, |e, _, a| {
+            let id = e.world()?.id(&a[0])?;
+            Ok(Some(Value::F32(clip_length(e, id)?)))
+        });
+        for (name, internal, field, default, rate) in [
+            ("get_frequency", "INTERNAL_get_frequency", "m_Frequency", 44100., true),
+            ("get_channels", "INTERNAL_get_channels", "m_Channels", 2., false),
+        ] {
+            on(vm, e, AC, &[name, internal], 0, false, move |e, _, a| {
+                let id = e.world()?.id(&a[0])?;
+                let resident = e.audio()?.runtime_clips.get(&id)
+                    .map(|pcm| if rate { pcm.rate } else { pcm.channels });
+                let value = match resident {
+                    Some(value) => value,
+                    None => props::get_num(e, id, field, default)? as i32,
+                };
+                Ok(Some(Value::I32(value)))
+            });
+        }
+    } else {
+        table(vm, e, AC, &[
+            ("length", "m_Length", P::Float(0.0)),
+            ("channels", "m_Channels", P::Int(2)),
+            ("frequency", "m_Frequency", P::Int(44100)),
+        ]);
+    }
     table(
         vm,
         e,
         AC,
         &[
-            ("length", "m_Length", P::Float(0.0)),
-            ("channels", "m_Channels", P::Int(2)),
-            ("frequency", "m_Frequency", P::Int(44100)),
             ("loadType", "m_LoadType", P::Int(0)),
             ("preloadAudioData", "m_PreloadAudioData", P::Bool(true)),
             ("loadInBackground", "m_LoadInBackground", P::Bool(false)),
@@ -706,9 +855,24 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         if let Some(frames) = legacy3::samples(e, id)? {
             return Ok(Some(Value::I32(frames)));
         }
+        // A float duration cannot round-trip the sample count of long
+        // clips. Prefer the same bounded FSB header as the injected getter.
+        if e.since(2017, 1) && props::with_fields(e, id, |f, source| {
+            source.is_some() && f.fields("m_Resource")
+                .and_then(|data| data.int("m_Size")).is_some_and(|n| n > 0)
+        })? {
+            match clip_samples_from_source(e, id) {
+                Ok(count) => return Ok(Some(Value::I32(count))),
+                Err(reason) => e.warn(format!(
+                    "AudioClip {id} exact sample count unavailable, using duration: {reason}"
+                )),
+            }
+        }
         let len = props::get_num(e, id, "m_Length", 0.0)?;
         let freq = props::get_num(e, id, "m_Frequency", 44100.0)?;
-        Ok(Some(Value::I32((len * freq) as i32)))
+        let count = len * freq;
+        let count = if e.since(2017, 1) { count.round() } else { count };
+        Ok(Some(Value::I32(count as i32)))
     });
     on(vm, e, AC, &["get_loadState"], 0, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
@@ -766,15 +930,31 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(boolean(e.audio()?.listener_paused))
     });
     on(vm, e, AL, &["set_pause"], 1, true, |e, _, a| {
-        e.audio()?.listener_paused = bool_arg(&a[0])?;
+        listener::set(e, bool_arg(&a[0])?)?;
         Ok(None)
     });
+    if e.unity_version.starts_with("3.") {
+        for (name, arity) in [("GetOutputData", 2), ("GetSpectrumData", 3)] {
+            on(vm, e, AL, &[name], arity, false, move |e, vm, a| {
+                let n = a[1].as_i32()?;
+                if !(64..=8192).contains(&n) || !(n as u32).is_power_of_two() {
+                    return Err(host("invalid listener sample count"));
+                }
+                let single = vm.builtin("System.Single");
+                let samples = Value::Object(vm.new_array(single, vec![Value::F32(0.); n as usize])?);
+                let ids: Vec<_> = e.audio()?.voices.iter().filter(|(_,v)| v.playing).map(|(&id,_)| id).collect();
+                let window = if arity == 3 { Some(a[3].as_i32()?) } else { None };
+                tap(e, vm, &ids, &samples, a[2].as_i32()?, window, false)?;
+                Ok(Some(samples))
+            });
+        }
+    }
     // The listener taps the sum of every playing source.
     for (arity, spectrum) in [(2usize, false), (3, true)] {
         on(vm, e, AL, &[if spectrum { "GetSpectrumDataHelper" } else { "GetOutputDataHelper" }], arity, true, move |e, vm, a| {
             let ids: Vec<i32> = e.audio()?.voices.iter().filter(|(_, v)| v.playing).map(|(&id, _)| id).collect();
             let window = if spectrum { a[2].as_i32()? } else { 0 };
-            tap(e, vm, &ids, &a[0], a[1].as_i32()?, spectrum.then_some(window))?;
+            tap(e, vm, &ids, &a[0], a[1].as_i32()?, spectrum.then_some(window), false)?;
             Ok(None)
         });
     }
@@ -788,20 +968,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         true,
         |e, vm, _| e.string(vm, ""),
     );
-    on(vm, e, SET, &["get_outputSampleRate"], 0, true, |_, _, _| {
-        Ok(Some(Value::I32(48000)))
-    });
-    on(
-        vm,
-        e,
-        SET,
-        &["get_driverCapabilities", "get_speakerMode"],
-        0,
-        true,
-        |_, _, _| Ok(Some(Value::I32(2))),
-    );
+    settings::install(vm, e);
     on(vm, e, SET, &["get_dspTime"], 0, true, |e, _, _| {
-        Ok(Some(Value::F64(e.clock()?.realtime)))
+        Ok(Some(Value::F64(listener::dsp_time(e)?)))
     });
     let _ = (CLASS_AUDIO_SOURCE, props::INSTANCE_FILE);
     remaining::install(vm, e);
@@ -810,7 +979,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
 
 /// Fill `samples` with output (or, with a window, spectrum) data of the
 /// given sources.
-fn tap(e: &Engine, vm: &mut Runtime, ids: &[i32], samples: &Value, channel: i32, window: Option<i32>) -> R<()> {
+fn tap(e: &Engine, vm: &mut Runtime, ids: &[i32], samples: &Value, channel: i32, window: Option<i32>, source: bool) -> R<()> {
     if samples.is_null() {
         return Ok(());
     }
@@ -818,23 +987,71 @@ fn tap(e: &Engine, vm: &mut Runtime, ids: &[i32], samples: &Value, channel: i32,
     let n = vm.array_values(samples)?.len();
     let frames = if window.is_some() { n * 2 } else { n };
     let mut mix = vec![0f32; frames];
-    for &id in ids {
-        if !is_playing(e, id)? {
+    let ch = usize::from(channel.clamp(0, 1) == 1);
+    let captured = !source && e.audio()?.capture.as_mut()
+        .is_some_and(|capture| capture.tap_listener(window.is_some(), ch, &mut mix));
+    let clock = now(e)?;
+    for &id in if captured { &[][..] } else { ids } {
+        if e.audio()?.voices.get(&id).is_some_and(|v| v.listener_held_at.is_some()) {
             continue;
         }
+        if source && e.build_target == Some(24) && e.since(2023, 1) {
+            let mut a = e.audio()?;
+            let v = a.voices.entry(id).or_default();
+            v.request_history(window.is_some(), frames);
+            if v.playing && v.paused_at.is_none()
+                && v.scheduled_end.is_none_or(|t| clock < t)
+                && v.read_history(window.is_some(), ch, &mut mix)
+            {
+                continue;
+            }
+        }
         let v = e.audio()?.voices.get(&id).cloned().unwrap_or_default();
+        let t = match v.observed_source_frame {
+            Some((pos, rate)) => pos as f64 / f64::from(rate),
+            None if v.playing => cursor(e, id, &v)?,
+            None => v.cursor,
+        };
+        // A history window can extend before the seek point even without
+        // first-use buffering (a spectrum uses twice as many PCM frames).
+        // After looping the current suffix can begin at clip frame zero.
+        let origin = if t < v.tap_origin {
+            if let Some(voice) = e.audio()?.voices.get_mut(&id) {
+                voice.tap_origin = 0.;
+            }
+            0.
+        } else {
+            v.tap_origin
+        };
+        // Unity 6 also starts collecting per object on first use.
+        let from = if source && e.since(6000, 0) {
+            let mut a = e.audio()?;
+            let from = a.voices.entry(id).or_default().tap_from[usize::from(window.is_some())]
+                .get_or_insert(t);
+            if t < *from {
+                *from = 0.; // A loop crossed the end of the clip.
+            }
+            from.max(origin)
+        } else {
+            origin
+        };
+        // isPlaying also covers pending starts and unrelated one-shots.
+        // Neither can supply samples from this primary clip.
+        if v.started > clock || !playing(e, id, false)? || t <= from {
+            continue;
+        }
         let Some(clip) = v.clip else { continue };
-        let t = cursor(e, id, &v)?;
-        let volume = props::get_num(e, id, "m_Volume", 1.)? as f32 * mixer::levels(e, &v)?.0;
-        let (_, data) = match output::tap_window(e, clip, t, frames) {
+        let volume = props::get_num(e, id, "m_Volume", 1.)? as f32 * v.gain() * mixer::levels(e, &v)?.0;
+        let (rate, data) = match output::tap_window(e, clip, t, frames) {
             Ok(w) => w,
             Err(err) => {
                 e.warn(format!("AudioSource sample tap: {err:#}"));
                 continue;
             }
         };
-        let ch = usize::from(channel.clamp(0, 1) == 1);
-        for (m, f) in mix.iter_mut().zip(&data) {
+        let available = ((t - from) * f64::from(rate)).round() as usize;
+        let skip = frames.saturating_sub(available);
+        for (m, f) in mix[skip..].iter_mut().zip(&data[skip..]) {
             *m += f[ch] * volume;
         }
     }

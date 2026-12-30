@@ -89,22 +89,19 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                     Shape::Capsule => capsule(p, e.layouts.vec2(vm, &a[1])?, a[2].as_i32()?, f32_arg(&a[3])?),
                 };
                 let f = legacy_rays::mask_depth(e, &a[mask_at..])?;
-                let mut cols = colliders(e)?;
-                // Old native one-result queries return the lowest world Z;
-                // All/NonAlloc visit the same increasing-depth contacts.
-                // Keep collider order as a deterministic tie-breaker.
-                cols.sort_by(|c, d| c.z.total_cmp(&d.z));
-                let ids = queries::overlap(&cols, &f, &query, None);
-                let values = {
-                    let w = e.world()?;
-                    ids.into_iter()
-                        .map(|id| w.wrapper(id))
-                        .collect::<R<Vec<_>>>()?
-                };
+                let ids = queries::overlap(&colliders(e)?, &f, &query, None);
                 match result {
-                    ResultForm::First => Ok(Some(values.into_iter().next().unwrap_or(Value::Null))),
-                    ResultForm::All => array(e, vm, COLLIDER, values),
-                    ResultForm::Buffer => fill_buffer(vm, &a[shape_arity], values),
+                    ResultForm::First => match ids.first() {
+                        Some(&id) => Ok(Some(e.world()?.wrapper(id)?)),
+                        None => Ok(Some(Value::Null)),
+                    },
+                    ResultForm::Buffer => fill_colliders(e, vm, &a[shape_arity], &ids),
+                    ResultForm::All => {
+                        let w = e.world()?;
+                        let values = ids.into_iter().map(|id| w.wrapper(id)).collect::<R<Vec<_>>>()?;
+                        drop(w);
+                        array(e, vm, COLLIDER, values)
+                    }
                 }
             });
         }

@@ -29,11 +29,6 @@ pub(crate) static FORMATS: &[Legacy] = &[
         open: images::odn,
     },
     Legacy {
-        id: "whale/dat",
-        probe: None,
-        open: keyed::whale,
-    },
-    Legacy {
         id: "tactics/arc",
         probe: Some(|s| magic(s, 0, b"TACTICS_ARC_FILE")),
         open: keyed::tactics,

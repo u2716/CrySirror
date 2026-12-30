@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! 2018.2 InputModule. The managed callback takes (mode, count, data).
-//! 2017.4 and 2019.4 have independent packet/callback ABIs.
+//! 2017.4/2018.1 and 2018.3 on have independent packet/callback ABIs.
 use super::*;
 mod legacy17;
 mod legacy19;
+mod devices;
 const TY: &str = "UnityEngineInternal.Input.NativeInputSystem";
 const HEADER: usize = 20;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -68,7 +69,7 @@ impl Events {
 }
 
 pub(crate) fn controller(e: &Engine, vm: &mut Runtime, name: &str) -> R<()> {
-    if legacy17::enabled(e) {
+    if legacy17::active(e)? {
         return legacy17::controller(e, name);
     }
     if legacy19::enabled(e) {
@@ -96,7 +97,7 @@ pub(crate) fn controller(e: &Engine, vm: &mut Runtime, name: &str) -> R<()> {
 }
 
 pub(crate) fn phase(e: &Engine, vm: &mut Runtime, mode: i32) -> R<()> {
-    if legacy17::enabled(e) {
+    if legacy17::active(e)? {
         return legacy17::phase(e, vm, mode);
     }
     if legacy19::enabled(e) {
@@ -122,7 +123,7 @@ pub(crate) fn phase(e: &Engine, vm: &mut Runtime, mode: i32) -> R<()> {
 }
 
 pub(crate) fn legacy_end_phase(e: &Engine, vm: &mut Runtime, mode: i32) -> R<()> {
-    if legacy17::enabled(e) {
+    if legacy17::active(e)? {
         legacy17::phase(e, vm, mode)?;
     }
     Ok(())
@@ -211,13 +212,51 @@ fn deliver(e: &Engine, vm: &mut Runtime, mode: i32) -> R<()> {
     result
 }
 
+fn install_queue(vm: &mut Runtime, e: &Shared) {
+    // Domain-local opaque identity. Export only guest addresses while a
+    // delivery is in progress, never expose a host event queue or callback.
+    on(
+        vm,
+        e,
+        "UnityEngine.UnityEventQueueSystem",
+        &["GetGlobalEventQueue"],
+        0,
+        true,
+        |e, vm, _| {
+            let mut input = e.input()?;
+            let ptr = match input.events.global {
+                Some(p) => p,
+                None => {
+                    let p = vm.allocate_domain_storage(16, 8)?;
+                    input.events.global = Some(p);
+                    p
+                }
+            };
+            Ok(Some(Value::NativeInt(ptr as isize)))
+        },
+    );
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if legacy17::enabled(e) {
         legacy17::install(vm, e);
+        legacy17::install_queue(vm, e);
+        return;
+    }
+    if matches!(e.unity_version.as_str(), "5.2.5f1" | "5.3.8f2" | "5.4.6f3" | "5.5.6f1") {
+        legacy17::install_queue(vm, e);
         return;
     }
     if legacy19::enabled(e) {
         legacy19::install(vm, e);
+        return;
+    }
+    // The direct IntPtr queue arrived before the new packet ABI.
+    if e.unity_version.starts_with("2018.1.") || e.unity_version.starts_with("2018.2.") {
+        install_queue(vm, e);
+    }
+    if legacy17::packed_module(vm) {
+        legacy17::install(vm, e);
         return;
     }
     if !e.unity_version.starts_with("2018.2.") {
@@ -259,28 +298,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         input.events.active = true;
         Ok(None)
     });
-    // Domain-local opaque identity. Export only guest addresses while a
-    // delivery is in progress, never expose a host event queue or callback.
-    on(
-        vm,
-        e,
-        "UnityEngine.UnityEventQueueSystem",
-        &["GetGlobalEventQueue"],
-        0,
-        true,
-        |e, vm, _| {
-            let mut input = e.input()?;
-            let ptr = match input.events.global {
-                Some(p) => p,
-                None => {
-                    let p = vm.allocate_domain_storage(16, 8)?;
-                    input.events.global = Some(p);
-                    p
-                }
-            };
-            Ok(Some(Value::NativeInt(ptr as isize)))
-        },
-    );
     on(vm, e, TY, &["SetPollingFrequency"], 1, true, |e, _, a| {
         let hz = f32_arg(&a[0])?;
         if !hz.is_finite() || hz <= 0. {

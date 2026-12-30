@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exact Linux Mono manual evaluator and offline Animator speed. The player
+//! Mono manual evaluator and offline Animator speed. The player
 //! graph receives a caller-supplied delta and publishes this owner's pose
 //! synchronously. It is not a step of the global frame or physics clock.
 use super::{ANIMATOR, Engine, R, Runtime, Shared, Value, host, update};
@@ -22,27 +22,46 @@ const CLASS: i32 = 95;
 enum Op {
     GetSpeed,
     SetSpeed,
+    Defaults,
     Evaluate,
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some(asm) = super::parameters::verified_linux_animation(vm, e) else {
+    let Some(asm) = super::parameters::animator_module(vm, e) else {
         return;
     };
     let Ok(owner) = vm.find_type(asm, ANIMATOR) else {
         return;
     };
-    let (get_speed, evaluate) = if e.unity_version == "6000.7.0f1" {
-        (0x0600_02a1, 0x0600_02e1)
-    } else {
-        (0x0600_026f, 0x0600_02ae)
-    };
-    for (op, name, token) in [
-        (Op::GetSpeed, "get_speed_Injected", get_speed),
-        (Op::SetSpeed, "set_speed_Injected", get_speed + 1),
-        (Op::Evaluate, "Update_Injected", evaluate),
+    let rebind = "Rebind_Injected";
+    if let Ok(method) = vm.find_method(asm, ANIMATOR, rebind, 2)
+        && vm.assembly(asm).and_then(|a| a.method(method.token)).is_ok_and(|m| {
+            m.owner == owner.token && m.flags & 7 == 1
+                && matches_call(m, &[TypeSig::I, TypeSig::Bool], &TypeSig::Void)
+        })
+        && !vm.has_any_binding(ANIMATOR, rebind, 2, true)
+    {
+        let e = e.clone();
+        let owner = owner.clone();
+        vm.bind(MethodKey::new(ANIMATOR, rebind, &["System.IntPtr", "System.Boolean"], true),
+            move |vm, a| {
+                let [ptr, Value::I32(write)] = a else {
+                    return Err(host("wrong Animator.Rebind argument shape"));
+                };
+                let wrapper = component_receiver(&e, vm, &owner, CLASS, ptr)?;
+                let id = e.world()?.id(&wrapper)?;
+                super::rebind(&e, vm, id, *write != 0)?;
+                Ok(None)
+            });
+    }
+    for (op, name) in [
+        (Op::GetSpeed, "get_speed_Injected"),
+        (Op::SetSpeed, "set_speed_Injected"),
+        (Op::Evaluate, "Update_Injected"),
+        (Op::Defaults, "WriteDefaultValues_Injected"),
     ] {
         let (args, ret, labels): (&[TypeSig], TypeSig, &[&str]) = match op {
+            Op::Defaults => (&[TypeSig::I], TypeSig::Void, &["System.IntPtr"]),
             Op::GetSpeed => (&[TypeSig::I], TypeSig::R4, &["System.IntPtr"]),
             _ => (
                 &[TypeSig::I, TypeSig::R4],
@@ -50,7 +69,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 &["System.IntPtr", "System.Single"],
             ),
         };
-        let Ok(m) = vm.assembly(asm).and_then(|a| a.method(token)) else {
+        let Ok(method) = vm.find_method(asm, ANIMATOR, name, args.len()) else {
+            continue;
+        };
+        let Ok(m) = vm.assembly(asm).and_then(|a| a.method(method.token)) else {
             continue;
         };
         if m.name != name
@@ -67,12 +89,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             MethodKey::new(ANIMATOR, name, labels, true),
             move |vm, a| {
                 let (ptr, f) = match (op, a) {
-                    (Op::GetSpeed, [ptr]) => (ptr, None),
+                    (Op::GetSpeed | Op::Defaults, [ptr]) => (ptr, None),
                     (Op::SetSpeed | Op::Evaluate, [ptr, Value::F32(f)]) => (ptr, Some(*f)),
                     _ => return Err(host("wrong exact Animator evaluation argument shape")),
                 };
                 let wrapper = component_receiver(&e, vm, &owner, CLASS, ptr)?;
                 let id = e.world()?.id(&wrapper)?;
+                if matches!(op, Op::Defaults) {
+                    super::runtime_state::write_default_values(&e, vm, id)?;
+                    return Ok(None);
+                }
                 let (speed, active) = {
                     let w = e.world()?;
                     let Kind::Component(c) = &w.obj(id)?.kind else {
@@ -121,7 +147,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                         // unlike the automatically scheduled Animator frame.
                         update(&e, vm, id, f)?;
                     }
-                    Op::GetSpeed => unreachable!(),
+                    Op::GetSpeed | Op::Defaults => unreachable!(),
                 }
                 Ok(None)
             },

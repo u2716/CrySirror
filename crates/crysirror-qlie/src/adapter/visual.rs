@@ -2659,6 +2659,7 @@ mod tests {
                 parameters: Vec::new(),
                 executable: None,
                 loose_overrides: Vec::new(),
+                pc_system_data_path: None,
             },
         )
         .unwrap()

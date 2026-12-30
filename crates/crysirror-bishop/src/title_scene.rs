@@ -318,11 +318,26 @@ pub struct TitleMenu {
     live: ChannelLiveness,
     /// The settings or museum overlay, when open.
     overlay: Overlay,
+    graphics_archive: Option<String>,
+    config_archive: Option<String>,
 }
 
 impl TitleMenu {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_archives(&mut self, graphics: String, config: String) {
+        self.graphics_archive = Some(graphics);
+        self.config_archive = Some(config);
+    }
+
+    fn graphics_archive_path(&self) -> &str {
+        self.graphics_archive.as_deref().unwrap_or(GRAPHICS_ARCHIVE)
+    }
+
+    fn config_archive_path(&self) -> &str {
+        self.config_archive.as_deref().unwrap_or(CONFIG_ARCHIVE)
     }
 
     pub fn cursor(&self) -> usize {
@@ -461,7 +476,11 @@ impl TitleMenu {
                 }
                 MenuAction::Config => {
                     self.diagnostic = None;
-                    self.overlay = Overlay::Config(ConfigOverlay::open(client, host)?);
+                    self.overlay = Overlay::Config(ConfigOverlay::open(
+                        client,
+                        host,
+                        self.config_archive_path(),
+                    )?);
                     if let Overlay::Config(config) = &mut self.overlay {
                         config.draw(client, host)?;
                     }
@@ -604,11 +623,12 @@ impl TitleMenu {
     /// layers published through the shared image surface.
     fn prepare(&mut self, client: ClientId, host: &mut dyn HostServices) -> Result<()> {
         self.prepared = true;
-        let archive = match open_graphics(client, host) {
+        let graphics_archive = self.graphics_archive_path().to_owned();
+        let archive = match open_graphics(client, host, &graphics_archive) {
             Ok(archive) => archive,
             Err(error) => {
                 self.asset_diagnostics.push(format!(
-                    "title assets: `{GRAPHICS_ARCHIVE}` cannot be read: {error:#}; the text menu \
+                    "title assets: `{graphics_archive}` cannot be read: {error:#}; the text menu \
                      continues"
                 ));
                 return Ok(());
@@ -618,7 +638,7 @@ impl TitleMenu {
             self.present[index] = archive.entry(item.asset).is_some();
             if !self.present[index] {
                 self.asset_diagnostics.push(format!(
-                    "title menu item `{}`: `{}` is not in the `{GRAPHICS_ARCHIVE}` index; the \
+                    "title menu item `{}`: `{}` is not in the `{graphics_archive}` index; the \
                      text item stays (decorative)",
                     item.caption, item.asset
                 ));
@@ -774,7 +794,7 @@ struct ConfigOverlay {
 }
 
 impl ConfigOverlay {
-    fn open(client: ClientId, host: &mut dyn HostServices) -> Result<Self> {
+    fn open(client: ClientId, host: &mut dyn HostServices, config_archive: &str) -> Result<Self> {
         let now = host.now_ms();
         let mut notes: Vec<String> = Vec::new();
         let settings = match config::load(host, client) {
@@ -788,7 +808,7 @@ impl ConfigOverlay {
         };
         let mut panel = None;
         let mut animation = None;
-        match open_define(client, host) {
+        match open_define(client, host, config_archive) {
             Ok(Some(archive)) => {
                 match archive.read(CONFIG_LAYOUT_ASSET) {
                     Ok(bytes) => match layout::Document::parse(&bytes) {
@@ -816,7 +836,7 @@ impl ConfigOverlay {
                         )),
                     },
                     Err(error) => notes.push(format!(
-                        "设置: `{CONFIG_ARCHIVE}` carries no `{CONFIG_LAYOUT_ASSET}` ({error:#}); \
+                        "设置: `{config_archive}` carries no `{CONFIG_LAYOUT_ASSET}` ({error:#}); \
                          the text rows stay interactive"
                     )),
                 }
@@ -830,10 +850,10 @@ impl ConfigOverlay {
                 }
             }
             Ok(None) => notes.push(format!(
-                "设置: `{CONFIG_ARCHIVE}` is not mounted; the overlay uses its own text rows"
+                "设置: `{config_archive}` is not mounted; the overlay uses its own text rows"
             )),
             Err(error) => notes.push(format!(
-                "设置: `{CONFIG_ARCHIVE}` cannot be read: {error:#}; the overlay uses its own text \
+                "设置: `{config_archive}` cannot be read: {error:#}; the overlay uses its own text \
                  rows"
             )),
         }
@@ -1139,22 +1159,27 @@ fn museum_text(reading: MuseumReading) -> String {
     text
 }
 
-/// Opens `data/define.bsa` when the copy mounts it. An absent volume is
-/// `None` (the overlay keeps its text rows); an unreadable one fails by name.
-fn open_define(client: ClientId, host: &mut dyn HostServices) -> Result<Option<BsaArchive>> {
-    let path = VfsPath::new(Mount::Asset, CONFIG_ARCHIVE)?;
+/// Opens the settings layout volume (`data/define.bsa` or flat-root
+/// `define.bsa`) when mounted. An absent volume is `None` (the overlay keeps
+/// its text rows); an unreadable one fails by name.
+fn open_define(
+    client: ClientId,
+    host: &mut dyn HostServices,
+    config_archive: &str,
+) -> Result<Option<BsaArchive>> {
+    let path = VfsPath::new(Mount::Asset, config_archive)?;
     let bytes = match host.read(client, &path) {
         Ok(bytes) => bytes,
         Err(crysirror_core::Error::NotFound) => return Ok(None),
         Err(error) => {
             return Err(anyhow::Error::from(error))
-                .with_context(|| format!("Bishop asset `{CONFIG_ARCHIVE}`"));
+                .with_context(|| format!("Bishop asset `{config_archive}`"));
         }
     };
     let source: Arc<dyn AssetReader> = Arc::new(MemoryAssetReader(Arc::from(bytes)));
     let context = DecodeContext::new(client);
     let archive = BsaArchive::open(source, &context)
-        .with_context(|| format!("Bishop `{CONFIG_ARCHIVE}` index"))?;
+        .with_context(|| format!("Bishop `{config_archive}` index"))?;
     Ok(Some(archive))
 }
 
@@ -1233,13 +1258,17 @@ fn start_config_animation(
 
 /// Opens `Graphics.bsa` through the bishops own index reader (`FileSystem`
 /// exposes whole-file reads only; the volume is read once per prepare).
-fn open_graphics(client: ClientId, host: &mut dyn HostServices) -> Result<BsaArchive> {
-    let path = VfsPath::new(Mount::Asset, GRAPHICS_ARCHIVE)?;
+fn open_graphics(
+    client: ClientId,
+    host: &mut dyn HostServices,
+    graphics_archive: &str,
+) -> Result<BsaArchive> {
+    let path = VfsPath::new(Mount::Asset, graphics_archive)?;
     let bytes = host
         .read(client, &path)
-        .with_context(|| format!("Bishop asset `{GRAPHICS_ARCHIVE}`"))?;
+        .with_context(|| format!("Bishop asset `{graphics_archive}`"))?;
     let source: Arc<dyn AssetReader> = Arc::new(MemoryAssetReader(Arc::from(bytes)));
     let context = DecodeContext::new(client);
     BsaArchive::open(source, &context)
-        .with_context(|| format!("Bishop `{GRAPHICS_ARCHIVE}` index"))
+        .with_context(|| format!("Bishop `{graphics_archive}` index"))
 }

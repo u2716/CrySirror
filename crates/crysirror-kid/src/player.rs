@@ -46,6 +46,8 @@ pub enum Asset {
     Character(String),
     /// Made by the player itself.
     Effect(Effect),
+    System(&'static str),
+    MapLeader(u8, u8),
 }
 
 /// Sound as the player asks for it.
@@ -77,6 +79,8 @@ impl Library for Game {
             Asset::Background(name) => self.background(name),
             Asset::Character(name) => self.character(name),
             Asset::Effect(effect) => Ok(effects::texture(*effect)),
+            Asset::System(name) => self.picture(3, name),
+            Asset::MapLeader(row, index) => crate::map::leader(*row, *index),
         }
     }
 
@@ -151,6 +155,7 @@ pub enum Request {
     StopVoice,
     /// Call [`Player::movie_done`] afterwards.
     Movie(String),
+    MovieClose,
     Quit,
 }
 
@@ -208,6 +213,7 @@ pub enum Screen {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    Append(usize),
     New,
     Open(Screen),
     Back,
@@ -266,7 +272,7 @@ pub struct Player<L> {
     pub skip: bool,
     /// Set by the host while a voice is audible; automatic mode waits for it.
     pub voice_playing: bool,
-    store: Box<dyn Store + Send + Sync>,
+    store: Arc<dyn Store + Send + Sync>,
     screen: Screen,
     /// Where [`Action::Back`] leads.
     back: Vec<Screen>,
@@ -277,6 +283,7 @@ pub struct Player<L> {
     pan: Option<Pan>,
     fade: Option<Fade>,
     running: Vec<Running>,
+    score: Option<[i32; 2]>,
     /// Surface changes that the picture has not applied yet.
     surface_ops: Vec<crate::surface::SurfaceOp>,
     slots: Vec<Option<String>>,
@@ -355,6 +362,8 @@ impl<L: Library> Player<L> {
         seed: u64,
     ) -> Result<Self> {
         let mut machine = Machine::new(profile, &library, seed)?;
+        let store: Arc<dyn Store + Send + Sync> = store.into();
+        machine.native_store = Some(store.clone());
         let mut config = Config::default();
         if let Some(data) = store.read(SYSTEM_FILE)? {
             ensure!(data.starts_with(SYSTEM), "not KID settings");
@@ -384,6 +393,7 @@ impl<L: Library> Player<L> {
             pan: None,
             fade: None,
             running: Vec::new(),
+            score: None,
             surface_ops: Vec::new(),
             slots: Vec::new(),
             images: BTreeMap::new(),
@@ -498,14 +508,24 @@ impl<L: Library> Player<L> {
         self.running.clear();
     }
 
-    fn start(&mut self) -> Result<()> {
+    fn start(&mut self, append: Option<usize>) -> Result<()> {
         // A different sequence for every new game of one session.
         self.seed = self
             .seed
             .wrapping_mul(0x5851_f42d_4c95_7f2d)
             .wrapping_add(self.now | 1);
-        let new = Machine::new(self.machine.profile, &self.library, self.seed)?;
+        let start = match append {
+            Some(i) => self
+                .library
+                .append_entries()
+                .get(i)
+                .context("KID append entry")?
+                .as_str(),
+            None => self.machine.profile.start,
+        };
+        let new = Machine::starting(self.machine.profile, start, &self.library, self.seed)?;
         let old = std::mem::replace(&mut self.machine, new);
+        self.machine.native_store = Some(self.store.clone());
         self.machine.set_progress(old.progress);
         (self.machine.encoding, self.machine.lenient) = (old.encoding, old.lenient);
         self.enter_game();
@@ -580,6 +600,11 @@ impl<L: Library> Player<L> {
                     gain: self.gain(2),
                 },
                 // Unlocks belong to the original wallpaper menu.
+                Event::MovieClose => Request::MovieClose,
+                Event::Score(scores) => {
+                    self.score = Some(scores);
+                    continue;
+                }
                 Event::Wallpaper(_) => continue,
                 Event::Surface(op) => {
                     self.surface_ops.push(op);
@@ -605,7 +630,7 @@ impl<L: Library> Player<L> {
         if self.screen == Screen::Game {
             // After a long gap the other threads do not catch up.
             for _ in 0..passed.min(TICKS_PER_SECOND) {
-                if !self.machine.has_threads() || matches!(self.wait, Wait::Movie) {
+                if !self.machine.needs_tick() || matches!(self.wait, Wait::Movie) {
                     break;
                 }
                 if self.machine.tick(&self.library)? {
@@ -702,7 +727,8 @@ impl<L: Library> Player<L> {
 
     fn act(&mut self, action: Action) -> Result<()> {
         match action {
-            Action::New => self.start()?,
+            Action::New => self.start(None)?,
+            Action::Append(i) => self.start(Some(i))?,
             Action::Open(screen) => self.open(screen),
             Action::Back => self.close()?,
             Action::Quit => {
@@ -813,9 +839,15 @@ impl<L: Library> Player<L> {
             if !matches!(self.wait, Wait::Run) {
                 break;
             }
+            self.score = None;
             let before = self.machine.scene().clone();
             let picture = self.scene_draws(&before);
-            let stop = self.machine.run(&self.library, BUDGET);
+            let mut stop = self.machine.run(&self.library, BUDGET);
+            if let Some(slot) = self.machine.restore_slot.take() {
+                self.machine.restore_checkpoint(slot, &self.library)?;
+                self.enter_game();
+                stop = Ok(Stop::Text);
+            }
             // Skipping stops at the first page that was not read before.
             let unread = matches!(stop, Ok(Stop::Text)) && !self.machine.page_was_read();
             self.skip &= self.config.skip_unread || !unread;
@@ -825,6 +857,9 @@ impl<L: Library> Player<L> {
                 |ticks: i32| self.now + u64::try_from(ticks).unwrap_or(0) * 1000 / TICKS_PER_SECOND;
             match stop? {
                 Stop::Text => {
+                    if self.machine.profile == &crate::profile::NEVER7 {
+                        self.machine.checkpoint = Some(self.machine.save());
+                    }
                     self.wait = Wait::Text {
                         since: self.now,
                         whole: false,
@@ -909,6 +944,12 @@ impl<L: Library> Player<L> {
     /// Loads what the layers need and drops the rest.
     fn load_images(&mut self) -> Result<()> {
         let mut wanted = Vec::new();
+        if self.machine.credits_loaded() {
+            wanted.push(Asset::System("roll"));
+        }
+        if self.score.is_some() {
+            wanted.push(Asset::System("score"));
+        }
         let scene = self.machine.scene();
         if let Background::Image { file, .. } = &scene.background {
             wanted.push(Asset::Background(file.clone()));
@@ -924,6 +965,20 @@ impl<L: Library> Player<L> {
             Draw::Image { asset, .. } => Some(asset.clone()),
             _ => None,
         }));
+        for running in &self.running {
+            match running.effect {
+                Effect::Map => {
+                    wanted.extend([Asset::System("map_coment"), Asset::System("map_cur")]);
+                    for (row, index) in crate::map::rows(self.machine.memory()) {
+                        if row != 0 || index != 19 {
+                            wanted.push(Asset::MapLeader(row, index));
+                        }
+                    }
+                }
+                Effect::MapRoute => wanted.push(Asset::System("map_root")),
+                _ => {}
+            }
+        }
         let effects = self.running.iter().map(|running| running.effect);
         wanted.extend(
             effects
@@ -1022,18 +1077,24 @@ impl<L: Library> Player<L> {
         };
         let back = ("戻る".to_owned(), Action::Back);
         match self.screen {
-            Screen::Title => list(
-                300.0,
-                330.0,
-                200.0,
-                vec![
+            Screen::Title => {
+                let mut choices = vec![
                     ("はじめから".into(), Action::New),
                     ("つづきから".into(), Action::Open(Screen::Load)),
                     ("アルバム".into(), Action::Open(Screen::Gallery(0))),
                     ("設定".into(), Action::Open(Screen::Config)),
-                    ("終了".into(), Action::Quit),
-                ],
-            ),
+                ];
+                for (index, entry) in self.library.append_entries().iter().enumerate() {
+                    let name = entry
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(entry)
+                        .trim_end_matches(".snr");
+                    choices.push((name.to_owned(), Action::Append(index)));
+                }
+                choices.push(("終了".into(), Action::Quit));
+                list(300., 330., 200., choices);
+            }
             Screen::Menu => {
                 let mut items = vec![back];
                 if self.can_save() {
@@ -1157,7 +1218,12 @@ impl<L: Library> Player<L> {
             .or(tints.first().map(|tint| tint.1))
             .unwrap_or_default();
         let color = [r, g, b, 190];
-        out.push(Draw::Fill { rect: BOX, color });
+        let rect = if self.machine.profile == &crate::profile::NEVER7 && scene.perspective != 0 {
+            [40., 40., 720., 520.]
+        } else {
+            BOX
+        };
+        out.push(Draw::Fill { rect, color });
         let mut left = self.shown();
         let mut lines = Vec::new();
         let scale = if scene.page.large { LARGE } else { 1 };
@@ -1176,9 +1242,9 @@ impl<L: Library> Player<L> {
             .enumerate()
         {
             out.push(Draw::Text {
-                at: [BOX[0] + 24.0, BOX[1] + 10.0 + i as f32 * line],
+                at: [rect[0] + 24.0, rect[1] + 10.0 + i as f32 * line],
                 size,
-                color: WHITE,
+                color: self.machine.dialogue_color(),
                 text,
             });
         }
@@ -1187,6 +1253,55 @@ impl<L: Library> Player<L> {
             out.push(text([BOX[0], BOX[1] - 30.0], ACTIVE, label));
         }
         out
+    }
+
+    fn map_layers(&self, scene: &mut Vec<Layer>, route: bool, time: u64) {
+        let ticks = time.saturating_mul(60) / 1000;
+        let phase = (ticks / if route { 2 } else { 1 } + 5) % 52;
+        let alpha = ((phase.min(52 - phase) * 10) as f32 / 255.).min(1.);
+        let mut put = |asset: Asset, x: f32, y: f32, cell: Option<u8>, opacity: f32| {
+            let Some(image) = self.image(&asset) else {
+                return;
+            };
+            let source = if let Some(id) = cell {
+                [0., 25. * f32::from(id), 320., 25.]
+            } else {
+                [0., 0., image.width as f32, image.height as f32]
+            };
+            scene.push(Layer {
+                opacity,
+                draws: vec![Draw::Image {
+                    asset,
+                    source,
+                    target: [x, y, source[2], source[3]],
+                }],
+            });
+        };
+        if route {
+            put(Asset::System("map_root"), 441., 261., None, alpha);
+        } else {
+            for (row, index) in crate::map::rows(self.machine.memory()) {
+                if row != 0 || index != 19 {
+                    put(Asset::MapLeader(row, index), 0., 0., None, 1.);
+                }
+                put(
+                    Asset::System("map_coment"),
+                    64.,
+                    144. + 56. * f32::from(row),
+                    Some(index),
+                    ((55. + 20. * ticks as f32) / 255.).min(1.),
+                );
+                let at = 584 + usize::from(row) * 4;
+                let vars = self.machine.memory();
+                put(
+                    Asset::System("map_cur"),
+                    vars[at] as f32,
+                    vars[at + 1] as f32,
+                    None,
+                    alpha,
+                );
+            }
+        }
     }
 
     /// What to show now, back to front.
@@ -1227,11 +1342,66 @@ impl<L: Library> Player<L> {
                     _ => 0,
                 };
                 let time = self.now - running.start;
-                scene.extend(effects::overlay(running.effect, time, direction));
+                match running.effect {
+                    Effect::Map | Effect::MapRoute => {
+                        self.map_layers(&mut scene, running.effect == Effect::MapRoute, time)
+                    }
+                    _ => scene.extend(effects::overlay(running.effect, time, direction)),
+                }
             }
             scene
                 .into_iter()
                 .for_each(|layer| push(layer.opacity, layer.draws));
+            if self.machine.credits_loaded() {
+                for sprite in self
+                    .machine
+                    .sprites(false)
+                    .into_iter()
+                    .filter(|sprite| sprite.surface == 24)
+                {
+                    let opacity = if sprite.flags & crate::surface::flag::BLEND != 0 {
+                        sprite.parameter.clamp(0, 256) as f32 / 256.
+                    } else {
+                        1.
+                    };
+                    let source = sprite.source.map(|n| n as f32);
+                    if source[2] > 0. && source[3] > 0. {
+                        push(
+                            opacity,
+                            vec![Draw::Image {
+                                asset: Asset::System("roll"),
+                                source,
+                                target: [
+                                    sprite.at[0] as f32,
+                                    sprite.at[1] as f32,
+                                    source[2],
+                                    source[3],
+                                ],
+                            }],
+                        );
+                    }
+                }
+            }
+            if let Some([a, b]) = self.score {
+                let cell = |value| match value {
+                    15 => 0.,
+                    30 => 150.,
+                    _ => 300.,
+                };
+                let mut draws = Vec::new();
+                for (src, x, w) in [
+                    (cell(a), 210., 150.),
+                    (450., 370., 60.),
+                    (cell(b), 440., 150.),
+                ] {
+                    draws.push(Draw::Image {
+                        asset: Asset::System("score"),
+                        source: [src, 0., w, 100.],
+                        target: [x, 250., w, 100.],
+                    });
+                }
+                push(1., draws);
+            }
             push(1.0, self.text_box());
         } else {
             push(

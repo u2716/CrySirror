@@ -1,0 +1,10 @@
+{
+  "profile": "lucifen-win32-sob",
+  "references": [
+    {"scope":"Instructions, linker records, native functions, archive keys and file layouts were read from the two programs below. Pixel blends are the krkr tvpgl kernels the programs load from tvpgl.dll, taken from crysirror-image."}
+  ],
+  "script_profiles": [
+    {"game":"俺たちに翼はない (2009)","generation":"first"},
+    {"game":"SHUFFLE! Essence+ (2009)","generation":"second"}
+  ]
+}

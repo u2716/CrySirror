@@ -211,7 +211,7 @@ fn work(vm: &mut Runtime, amount: usize) -> Result<()> {
 }
 fn safepoint(vm: &mut Runtime) -> Result<()> {
     if vm.config.gc_stress
-        || vm.config.gc_threshold > 0 && vm.heap.stats().live_objects >= vm.config.gc_threshold
+        || vm.config.gc_threshold > 0 && vm.heap.live_object_count() >= vm.config.gc_threshold
     {
         vm.collect_garbage_automatic()?;
     }

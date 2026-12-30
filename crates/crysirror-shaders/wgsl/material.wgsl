@@ -26,8 +26,17 @@ struct Material {
     // Liquid layer: rgb linear colour, a 1 when bound.
     liquid_color:vec4<f32>,
     indirect:vec4<f32>, // x: per-drawable indirect illumination
+    channels:vec4<u32>,
 };
 @group(1) @binding(0) var<uniform> material: Material;
+// The upload chooses one component mapping for the entire mip chain.
+// Reconstruct after filtering. R8/RG8 supply zero in B and one in A.
+fn material_sample(slot: u32, texel: vec4<f32>) -> vec4<f32> {
+    if (material.channels.w & (1u << slot)) == 0u { return texel; }
+    let src = (material.channels.xyz >> vec3<u32>(slot * 2u)) & vec3<u32>(3u);
+    return vec4<f32>(texel[src.x], texel[src.y], texel[src.z], texel.a);
+}
+
 @group(1) @binding(1) var t_base: texture_2d<f32>;
 @group(1) @binding(2) var t_mr: texture_2d<f32>;
 @group(1) @binding(3) var t_normal: texture_2d<f32>;
@@ -89,7 +98,7 @@ fn bayer_visible(amount: f32, pixel: vec2<u32>) -> bool {
 fn cloth_coverage(uv: vec2<f32>, camera: vec3<f32>, origin: vec3<f32>, pixel: vec2<u32>) -> vec2<f32> {
     let line = material.line_params[0];
     let settings = material.line_params[1];
-    let mask = textureSample(t_normal, s_material, uv);
+    let mask = material_sample(2u, textureSample(t_normal, s_material, uv));
     let base_alpha = textureSampleBias(t_base, s_material, uv, line.w).a;
     let width = mask.r * line.y;
     let edge = clamp(4.0 * width, 0.0, 1.0) * line.z;

@@ -6,10 +6,10 @@ are no longer maintained, these formats become the main obstacle to keeping a
 game playable. CrySirror reads them directly, so a game can run from the
 player's own installed copy on current desktops, mobile devices and consoles.
 
-CrySirror reads every format in place. It does not extract archives or
-convert games, and it does not ship game data, keys, fonts or proprietary
-SDK files. The player supplies the game, and CrySirror reads it on demand
-from local disks, NFS exports or SMB shares.
+Playback reads the player's installation in place from a local disk, NFS
+export or SMB share. The desktop [Unpack command](DESKTOP_API.md#unpack-game-archives)
+can separately export resources to a new local directory. CrySirror ships
+no game data, keys, fonts or proprietary SDK files.
 
 ## Archive and resource formats
 
@@ -55,7 +55,7 @@ player does not need to provide a key or choose a profile.
    archive's own Adler-32 checksums. Only an exact single match is accepted.
    Otherwise, the archive fails to open and the error states what was found.
 4. Each entry is decrypted when it is read. The archives on disk stay
-   encrypted, and nothing is unpacked.
+   encrypted. Playback creates no extracted copy.
 
 The same component decodes TJS `ns0`/`4s0` data packs (PBD). There are no
 per-title key tables or key-space searches, and no emulator is used. The

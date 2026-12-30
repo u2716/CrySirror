@@ -3,6 +3,27 @@
 use unity_clr::heap::Heap;
 use unity_clr::value::{ObjectData, ObjectRef, TypeHandle, Value};
 
+#[test]
+fn collection_count_tracks_successful_collections_and_ignores_root_churn() {
+    let mut heap = Heap::new();
+    let obj = heap.allocate(ObjectData::String(vec![65; 4])).unwrap();
+    let root = heap.root(obj).unwrap();
+    let pin = heap.pin(obj).unwrap();
+    assert_eq!(heap.collection_count(), 0);
+    heap.collect_young(&[]).unwrap();
+    assert_eq!(heap.collection_count(), 1);
+    assert_eq!(heap.collection_count(), heap.stats().collections);
+    drop(pin);
+    drop(root);
+    assert_eq!(heap.collection_count(), 1);
+    heap.collect(&[]).unwrap();
+    assert!(!heap.is_live(obj));
+    assert_eq!(heap.collection_count(), 2);
+    assert_eq!(heap.collection_count(), heap.stats().collections);
+    assert!(heap.collect(&[Value::Object(obj)]).is_err());
+    assert_eq!(heap.collection_count(), 2);
+}
+
 fn array(elements: Vec<Value>) -> ObjectData {
     ObjectData::Array { element_type: TypeHandle::builtin(14), lengths: vec![elements.len()], lower_bounds: vec![0], elements: elements.into() }
 }

@@ -34,7 +34,46 @@ fn field(vm: &Runtime, method: &PreparedMethod, token: u32) -> Option<FieldHandl
         return None;
     };
     let d = vm.assembly(f.assembly).ok()?.field(f.token).ok()?;
-    (f.owner == method.owner && d.flags & 0x10 == 0).then(|| f.clone())
+    (f.owner == method.owner && d.flags & 0x10 == 0).then(|| f.as_ref().clone())
+}
+
+// An explicit value can expose the same bytes through multiple field names.
+// A sequence of scalar stores has no intervening reads or callbacks. Apply
+// them to a private byte image in IL order and publish all aliases together.
+// Only consume layouts already verified by an ordinary CIL field write.
+pub(super) fn overlay_stores(
+    vm: &Runtime,
+    record: &StructValue,
+    fields: &[FieldHandle],
+    stores: &[(Source, u32)],
+    args: &[Value],
+) -> Option<Value> {
+    use crate::heap::{NativeValueKind, decode_native_value, encode_native_value};
+    let layout = vm.cil_layouts.get(&record.ty)?;
+    let NativeValueKind::Fields(members) = &layout.kind else { return None };
+    if fields.len() != stores.len()
+        || !members.iter().all(|(_, _, l)| matches!(l.kind, NativeValueKind::Scalar(_)))
+    {
+        return None;
+    }
+    let mut storage = [0u8; 64];
+    let bytes = storage.get_mut(..layout.size)?;
+    let mut result = Value::Struct(Box::new(record.clone()));
+    encode_native_value(layout, &result, bytes).ok()?;
+    for (field, (source, _)) in fields.iter().zip(stores) {
+        let (_, offset, member) = members.iter().find(|(f, _, _)| f == field)?;
+        let value = match source {
+            Source::Arg(n) => args.get(usize::from(*n).checked_sub(1)?)?,
+            Source::Const(v) => v,
+        };
+        if !matches!(value, Value::I32(_) | Value::F32(_) | Value::F64(_) | Value::I64(_)) {
+            return None;
+        }
+        let range = *offset..offset.checked_add(member.size)?;
+        encode_native_value(member, value, bytes.get_mut(range)?).ok()?;
+    }
+    decode_native_value(layout, bytes, &mut result).ok()?;
+    Some(result)
 }
 
 // A value-type newobj may use a strictly verified scalar store sequence.
@@ -60,6 +99,10 @@ fn construct(vm: &Runtime, ctor: &PreparedMethod, args: &[Value]) -> Option<(Val
             .all(|v| matches!(v, Value::I32(_) | Value::F32(_)))
     {
         return None;
+    }
+    if vm.assembly(ctor.owner.assembly).ok()?.type_def(ctor.owner.token).ok()?.flags & 0x18 == 0x10 {
+        let fields = stores.iter().map(|(_, tok)| field(vm, ctor, *tok)).collect::<Option<Vec<_>>>()?;
+        return Some((overlay_stores(vm, default, &fields, stores, args)?, *count));
     }
     let mut value = default.clone();
     for (src, tok) in stores {

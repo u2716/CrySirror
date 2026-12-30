@@ -545,15 +545,18 @@ impl AsfFile {
 
         // Parse payloads within this packet.
         loop {
-            if packet_size_left < FRAME_HEADER_SIZE
-                || (packet_segments < 1 && packet_time_start == 0)
+            // A compressed payload may be followed by a normal payload in
+            // the same packet. Its byte count (including size prefixes) is
+            // the boundary. Zero is a valid presentation timestamp.
+            if packet_multi_size == 0
+                && (packet_size_left < FRAME_HEADER_SIZE || packet_segments < 1)
             {
                 // End-of-packet; ignore remaining + padding.
                 let _ = packet_padsize;
                 break;
             }
 
-            if packet_time_start == 0 {
+            if packet_multi_size == 0 {
                 // asf_read_frame_header
                 if i >= buf.len() {
                     break;
@@ -656,6 +659,8 @@ impl AsfFile {
                         break;
                     }
                 }
+            } else {
+                packet_seq = packet_seq.wrapping_add(1);
             }
 
             // Multipacket: each sub-payload begins with a 1-byte size.
@@ -709,11 +714,6 @@ impl AsfFile {
             let data = &buf[i..i + frag_size];
             i += frag_size;
             packet_size_left -= frag_size as i32;
-
-            // For non-multipacket payloads, force reading a new frame header next.
-            if packet_replic_size != 1 {
-                packet_time_start = 0;
-            }
 
             let pts_ms = packet_frag_timestamp.saturating_sub(self.preroll_ms);
 

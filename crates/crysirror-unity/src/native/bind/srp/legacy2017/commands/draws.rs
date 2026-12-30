@@ -4,6 +4,7 @@
 //! and 0x475c10 consumes them from Submit (never during DrawRenderers).
 use super::super::super::{material, mesh, renderer, rendertexture, transform};
 use super::{Engine, R, Runtime, Value, host, member, props};
+use crate::native::bind::{graphics::offscreen::faces, rendertexture::msaa::Depth};
 use crate::native::math::deref;
 use crysirror_image::clip_triangle::{self, Cull, Vertex};
 use glam::{Mat4, Vec4};
@@ -66,6 +67,19 @@ impl DepthState {
             _ => unreachable!("state is validated before queue publication"),
         }
     }
+
+    fn test_and_write(self, format: Depth, z: f32, old: &mut f32) -> bool {
+        // The 2017 Null-device projection in apply_camera maps near to 0.
+        // Compare at attachment precision even with depth writes disabled.
+        let z = format.raster_forward(z);
+        if !self.passes(z, *old) {
+            return false;
+        }
+        if self.write {
+            *old = z;
+        }
+        true
+    }
 }
 
 pub(super) fn record_block(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
@@ -87,6 +101,39 @@ pub(super) fn record_map(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<
         states.push((tag, block));
     }
     queue(e, vm, a, states)
+}
+
+// Unity 5.6 places its cull handle, single pass and InputFilter inside
+// DrawRendererSettings. Snapshot them now, just as for the later ABI.
+pub(super) fn record56(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    super::valid(e, vm, &a[0])?;
+    let s = deref(vm, &a[1])?;
+    let cull_result = member(vm, &s, "_cullResults")?.as_native_int()?;
+    let filter = member(vm, &s, "inputFilter")?;
+    let pass = member(vm, &s, "shaderPassName")?;
+    let id = member(vm, &pass, "nameIndex")?.as_i32()?;
+    if member(vm, &member(vm, &s, "sorting")?, "flags")?.as_i32()? != 0
+        || member(vm, &s, "rendererConfiguration")?.as_i32()? != 0
+    {
+        return Err(host(
+            "unsupported Unity 5.6 draw sorting or per-object data",
+        ));
+    }
+    let mut g = e.gfx()?;
+    g.srp.legacy2017.cull(cull_result)?;
+    if id < 0 || id as usize >= g.property_names.len() {
+        return Err(host("invalid Unity 5.6 pass name"));
+    }
+    let request = Request {
+        cull_result,
+        passes: vec![g.property_name(id)],
+        states: vec![],
+        low: member(vm, &filter, "renderQueueMin")?.as_i32()?,
+        high: member(vm, &filter, "renderQueueMax")?.as_i32()?,
+        layer_mask: member(vm, &filter, "layerMask")?.as_i32()? as u32,
+    };
+    g.srp.legacy2017.pending.push(super::Pending::Draw(request));
+    Ok(None)
 }
 
 pub(super) fn record(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
@@ -183,6 +230,8 @@ pub(super) fn play(e: &Engine, vm: &mut Runtime, request: Request) -> R<()> {
             g.gl.invert_culling,
         )
     };
+    let screen = e.unity_version.starts_with("5.6.") && target.is_none();
+    let mut accepted = Vec::new();
     let mut draws = Vec::new();
     for (id, layer) in rows {
         if request.layer_mask & layer == 0 || e.world()?.obj(id).is_err() {
@@ -196,7 +245,7 @@ pub(super) fn play(e: &Engine, vm: &mut Runtime, request: Request) -> R<()> {
         let Some(mid) = renderer::renderer_mesh(e, vm, id)? else {
             continue;
         };
-        let m = mesh::mesh(e, mid)?;
+        let m = mesh::draw_mesh(e, mid)?;
         let instances = e.gfx()?.renderer_instances.get(&id).cloned();
         let materials = match instances {
             Some(m) => m,
@@ -213,6 +262,7 @@ pub(super) fn play(e: &Engine, vm: &mut Runtime, request: Request) -> R<()> {
         } else {
             Cull::CounterClockwise
         };
+        let mut included = 0;
         for (group, material_id) in materials.into_iter().enumerate() {
             let Some(material_id) = material_id else {
                 continue;
@@ -239,6 +289,11 @@ pub(super) fn play(e: &Engine, vm: &mut Runtime, request: Request) -> R<()> {
             {
                 continue;
             }
+            if screen {
+                let _ = faces(&m, group)?;
+                included += 1;
+                continue;
+            }
             let color = authored.colors.get("_Color").copied().unwrap_or(Vec4::ONE);
             if !color.is_finite() || !world.is_finite() {
                 return Err(host("nonfinite Unity 2017 unlit draw"));
@@ -255,6 +310,18 @@ pub(super) fn play(e: &Engine, vm: &mut Runtime, request: Request) -> R<()> {
                 .unwrap_or_default();
             draws.push((m.clone(), group, world, cull, color, state));
         }
+        if included > 0 {
+            if included != m.submeshes.len() {
+                return Err(host("Unity 5.6 screen pass selects only part of a renderer"));
+            }
+            accepted.push(id);
+        }
+    }
+    if screen {
+        let mut g = e.gfx()?;
+        let cam = g.srp.camera.ok_or_else(||host("DrawRenderers without camera setup"))?;
+        g.srp.draws.order.entry(cam).or_default().extend(accepted);
+        return Ok(());
     }
     if draws.is_empty() {
         return Ok(());
@@ -262,13 +329,14 @@ pub(super) fn play(e: &Engine, vm: &mut Runtime, request: Request) -> R<()> {
     let target = target.ok_or_else(|| host("Unity 2017 draws require a live render target"))?;
     if e.settings()?.quality.color_space != 0
         || props::get_num(e, target, "m_Format", -1.)? != 0.
-        || props::get_num(e, target, "m_Depth", 0.)? != 24.
+        || ![16., 24.].contains(&props::get_num(e, target, "m_Depth", 0.)?)
         || props::get_num(e, target, "m_AntiAliasing", 0.)? != 1.
     {
         return Err(host(
-            "Unity 2017 unlit draws require gamma ARGB32/D24, one sample",
+            "Unity 2017 unlit draws require gamma ARGB32 and D16 or D24, one sample",
         ));
     }
+    let format = Depth::target(e, target)?;
     rendertexture::ensure_pixels(e, target)?;
     let mut pixels = e
         .gfx()?
@@ -293,13 +361,31 @@ pub(super) fn play(e: &Engine, vm: &mut Runtime, request: Request) -> R<()> {
     if depth.len() != w * h {
         return Err(host("Unity 2017 target depth extent mismatch"));
     }
-    let rgba = Arc::make_mut(&mut pixels.rgba);
+    let mut surface = UnlitTarget { w, h, rgba: Arc::make_mut(&mut pixels.rgba), depth: &mut depth, format };
     for (mesh, group, world, cull, tint, state) in draws {
+        surface.draw(&mesh, group, vp * world, cull, tint, state)?;
+    }
+    let mut g = e.gfx()?;
+    pixels.revision = g.revision();
+    g.offscreen_depth.insert(target, depth);
+    g.textures.insert(target, pixels);
+    g.texture_updated(target);
+    Ok(())
+}
+
+struct UnlitTarget<'a> {
+    w: usize,
+    h: usize,
+    rgba: &'a mut [u8],
+    depth: &'a mut [f32],
+    format: Depth,
+}
+
+impl UnlitTarget<'_> {
+    fn draw(&mut self, mesh: &crate::native::gfx::MeshData, group: usize, transform: Mat4,
+            cull: Cull, tint: Vec4, state: DepthState) -> R<()> {
+        let triangles = faces(mesh, group)?;
         let sub = &mesh.submeshes[group];
-        if sub.topology != 0 || sub.indices.len() % 3 != 0 {
-            return Err(host("Unity 2017 unlit draw requires triangle indices"));
-        }
-        let transform = vp * world;
         let color = tint
             .to_array()
             .map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
@@ -313,52 +399,107 @@ pub(super) fn play(e: &Engine, vm: &mut Runtime, request: Request) -> R<()> {
                 attributes: [],
             })
         };
-        for tr in sub.indices.chunks_exact(3) {
+        for tr in triangles {
             clip_triangle::rasterize(
                 [vertex(tr[0])?, vertex(tr[1])?, vertex(tr[2])?],
-                w,
-                h,
+                self.w,
+                self.h,
                 cull,
                 |i, z, _, _, _| {
-                    if state.passes(z, depth[i]) {
-                        if state.write {
-                            depth[i] = z;
-                        }
-                        rgba[i * 4..i * 4 + 4].copy_from_slice(&color);
+                    if state.test_and_write(self.format, z, &mut self.depth[i]) {
+                        self.rgba[i * 4..i * 4 + 4].copy_from_slice(&color);
                     }
                 },
             );
         }
+        Ok(())
     }
-    let mut g = e.gfx()?;
-    pixels.revision = g.revision();
-    g.offscreen_depth.insert(target, depth);
-    g.textures.insert(target, pixels);
-    g.texture_updated(target);
+}
+
+#[test]
+fn legacy_forward_quad_topology_culls_and_retains_depth_per_group() -> R<()> {
+    let mut mesh = crate::native::bind::graphics::offscreen::mixed_face_mesh();
+    let mut rgba = [0; 256];
+    let mut depth = [1.; 64];
+    let mut surface = UnlitTarget { w: 8, h: 8, rgba: &mut rgba, depth: &mut depth, format: Depth::D16 };
+    let red = Vec4::new(1., 0., 0., 1.);
+    let green = Vec4::new(0., 1., 0., 1.);
+    let state = DepthState::default();
+    surface.draw(&mesh, 0, Mat4::IDENTITY, Cull::CounterClockwise, green, state)?;
+    surface.draw(&mesh, 1, Mat4::IDENTITY, Cull::Clockwise, red, state)?;
+    assert_eq!(&surface.rgba[48 * 4..49 * 4], &[0, 255, 0, 255]);
+    assert_eq!(surface.depth[12], 1.);
+    surface.draw(&mesh, 1, Mat4::IDENTITY, Cull::CounterClockwise, red, state)?;
+    let behind = Mat4::from_translation(glam::Vec3::Z * 0.25);
+    surface.draw(&mesh, 1, behind, Cull::None, green, state)?;
+    for i in [12, 55] {
+        assert_eq!(&surface.rgba[i * 4..i * 4 + 4], &[255, 0, 0, 255]);
+        assert_eq!(surface.depth[i], Depth::D16.raster_forward(0.5));
+    }
+    mesh.submeshes[1].topology = 3;
+    assert!(surface.draw(&mesh, 1, Mat4::IDENTITY, Cull::None, green, state).is_err());
     Ok(())
+}
+
+#[test]
+fn legacy_forward_depth_quantizes_before_comparison_and_preserves_read_only() {
+    for (format, midpoint) in [
+        (Depth::D16, 32_768. / 65_535.),
+        (Depth::D24, 8_388_608. / 16_777_215.),
+    ] {
+        let mut stored = 1.;
+        assert!(DepthState::default().test_and_write(format, 0.5, &mut stored));
+        assert_eq!(stored, midpoint);
+        let equal = DepthState {
+            compare: 3,
+            write: false,
+        };
+        assert!(equal.test_and_write(format, 0.5, &mut stored));
+        let less = DepthState {
+            compare: 2,
+            write: false,
+        };
+        assert!(!less.test_and_write(format, 0.5, &mut stored));
+        assert!(less.test_and_write(format, 0.25, &mut stored));
+        assert_eq!(stored, midpoint);
+        // Farther by two float steps: still equal in D16, distinct in D24.
+        let farther = f32::from_bits(0.5f32.to_bits() + 2);
+        assert_eq!(
+            equal.test_and_write(format, farther, &mut stored),
+            format == Depth::D16
+        );
+    }
 }
 
 #[test]
 #[ignore = "requires installed EC 2017 managed DrawRenderers oracle"]
 fn installed_ec_2017_srp_unlit_uses_live_color_and_retained_depth() -> anyhow::Result<()> {
-    run_draw_fixture(false)
+    run_draw_fixture(false, 24)
+}
+
+#[test]
+#[ignore = "requires installed EC 2017 managed DrawRenderers oracle"]
+fn installed_ec_2017_srp_unlit_d16_retains_quantized_depth() -> anyhow::Result<()> {
+    run_draw_fixture(false, 16)
 }
 
 #[test]
 #[ignore = "requires installed EC 2017 managed DrawRenderers state overloads"]
 fn installed_ec_2017_srp_draw_state_overrides_are_selected_and_consumed() -> anyhow::Result<()> {
-    run_draw_fixture(true)
+    run_draw_fixture(true, 24)
 }
 
 #[cfg(test)]
-fn run_draw_fixture(states: bool) -> anyhow::Result<()> {
+fn run_draw_fixture(states: bool, bits: i32) -> anyhow::Result<()> {
     use crate::native::{bind, math::f32_arg, session};
     use std::{fs, path::PathBuf};
     let dir = PathBuf::from(std::env::var("UNITY_MODULES_2017")?);
     let source =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/LegacyDrawRenderer2017.cs");
-    let out =
-        std::env::temp_dir().join(format!("crys-draw2017-{states}-{}.dll", std::process::id()));
+    let out = std::env::temp_dir().join(format!(
+        "crys-draw2017-{states}-{bits}-{}.dll",
+        std::process::id()
+    ));
     anyhow::ensure!(
         std::process::Command::new("mcs")
             .args([
@@ -390,6 +531,12 @@ fn run_draw_fixture(states: bool) -> anyhow::Result<()> {
     let shader_type = vm.find_type(core, "UnityEngine.Shader")?;
     let shader = vm.new_object(&shader_type)?;
     material::new_asset(&e, &mut vm, shader, 48, "Unlit/Color", Default::default())?;
+    vm.invoke_static(
+        fixture,
+        "CryLegacyDrawFixture",
+        "SetDepthBits",
+        &[Value::I32(bits)],
+    )?;
     let out = vm
         .invoke_static(
             fixture,
@@ -416,5 +563,10 @@ fn run_draw_fixture(states: bool) -> anyhow::Result<()> {
     let d = &g.offscreen_depth[&id];
     assert!(d[16 * 64 + 25] < d[16 * 64 + 2] && d[16 * 64 + 39] < d[16 * 64 + 2]);
     assert_eq!(d[16 * 64 + 2], 1.);
+    let max = ((1u32 << bits) - 1) as f64;
+    assert!(
+        d.iter()
+            .all(|&z| z == ((f64::from(z) * max).round() / max) as f32)
+    );
     Ok(())
 }

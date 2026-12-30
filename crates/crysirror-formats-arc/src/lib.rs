@@ -2,12 +2,16 @@
 //! Archive storage, budgets, transforms, keys and mounts are shared APIs.
 #![forbid(unsafe_code)]
 mod audio;
+mod azsystem;
 pub mod lilim_animation;
 pub mod ald_catalog;
 pub mod alice_message_log;
 pub mod cmvs_image;
+mod comicmaker;
 pub mod qnt;
 mod common;
+mod cyberworks;
+pub use cyberworks::{CyberworksPathEntry, cyberworks_path_entries, cyberworks_project_parameters};
 mod files;
 pub use audio::{audio_format_ids, register_audio};
 pub use files::{file_format_ids, register_files};
@@ -18,15 +22,20 @@ pub mod images_b;
 pub mod images_c;
 pub mod images_d;
 mod legacy;
+pub use legacy::decode_cotopha_context;
 pub mod livemaker;
 pub mod minori;
 mod nscripter;
 mod psarc;
+pub mod rugp;
 mod simple;
+mod whale;
 mod xp3;
 pub use images::{image_format_ids, register_images};
 pub use nscripter::{FilenameEncoding, Nscripter};
 pub use simple::{BgiArc, MajiroArc};
+pub use comicmaker::{LIBRARY as CM3_LIBRARY, cm3_files, cm3_save, has_cm3};
+pub use whale::{whale_hash, whale_scripts};
 pub use xp3::Xp3;
 
 /// Install concrete archive parsers. The reviewed inventory records native
@@ -41,6 +50,7 @@ pub fn register(registry: &mut crysirror_resource::FormatRegistry) -> anyhow::Re
     registry.register(std::sync::Arc::new(Nscripter::nsa()))?;
     registry.register(std::sync::Arc::new(Xp3))?;
     registry.register(std::sync::Arc::new(livemaker::Vf))?;
+    registry.register(std::sync::Arc::new(whale::Whale))?;
     for format in legacy::formats() {
         registry.register(std::sync::Arc::new(LegacyFormat(format)))?;
     }

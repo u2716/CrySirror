@@ -8,7 +8,49 @@ const PERIOD: f32 = f32::from_bits(0x43b3fffd);
 const RAD_TO_DEG: f32 = f32::from_bits(0x42652ee1);
 const FILTER: &str = "UnityEngine.ContactFilter2D";
 
-fn filters_angle(outside: bool, raw_lo: f32, raw_hi: f32, angle: f32) -> bool {
+// The original managed IsFilteringNormalAngle(Single) clamps both limits
+// to [0, NormalAngleUpperLimit]. The later scalar internal call supports
+// negative lower limits for wrapped intervals. Match that API distinction
+// for directly assigned fields as well as SetNormalAngle.
+pub(super) fn query_minimum(vm: &Runtime, value: &Value, lo: f32) -> R<f32> {
+    use crysirror_dotnet::clr::metadata::TypeSig;
+    if lo >= 0. || lo.is_nan() {
+        return Ok(lo);
+    }
+    let Value::Struct(filter) = crate::native::math::deref(vm, value)? else {
+        return Err(super::host("ContactFilter2D query expected a value type"));
+    };
+    let asm = vm.assembly(filter.ty.assembly)?;
+    let def = asm.type_def(filter.ty.token)?;
+    let mut managed = false;
+    for &token in &def.methods {
+        let m = asm.method(token)?;
+        if !m.signature.has_this
+            || m.signature.params != [TypeSig::R4]
+            || m.signature.return_type != TypeSig::Bool
+        {
+            continue;
+        }
+        match m.name.as_str() {
+            "IsFilteringNormalAngleUsingAngle" => return Ok(lo),
+            "IsFilteringNormalAngle" if m.body.is_some() => managed = true,
+            _ => {}
+        }
+    }
+    if managed {
+        Ok(0.)
+    } else {
+        Err(super::host(
+            "unknown ContactFilter2D scalar angle convention",
+        ))
+    }
+}
+
+pub(super) fn angle(n: glam::Vec2) -> f32 {
+    (f64::from(n.y).atan2(f64::from(n.x)) as f32) * RAD_TO_DEG
+}
+
+pub(super) fn filters_angle(outside: bool, raw_lo: f32, raw_hi: f32, angle: f32) -> bool {
     let angle = angle - (angle / PERIOD).floor() * PERIOD;
     // These comparisons preserve the original operand ordering for NaN.
     let mut lo = if -PERIOD > raw_lo {
@@ -37,7 +79,7 @@ fn filters_angle(outside: bool, raw_lo: f32, raw_hi: f32, angle: f32) -> bool {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if e.unity_version != "2019.4.9f1" {
+    if !e.since(2018, 1) {
         return;
     }
     for (name, vector) in [
@@ -50,8 +92,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             }
             let angle = if vector {
                 // Retail entry be2f20 computes atan2(y, x), then calls b91900.
-                let n = e.layouts.vec2(vm, &a[1])?;
-                (f64::from(n.y).atan2(f64::from(n.x)) as f32) * RAD_TO_DEG
+                angle(e.layouts.vec2(vm, &a[1])?)
             } else {
                 f32_arg(&a[1])?
             };

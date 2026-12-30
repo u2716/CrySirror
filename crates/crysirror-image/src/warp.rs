@@ -81,17 +81,26 @@ pub fn inverse_quad_transform(quad: [[f32; 2]; 4]) -> Result<[f64; 9]> {
 }
 impl ImageSurface {
     pub fn perspective(&self, quad: [[f32; 2]; 4], check: &dyn Fn() -> Result<()>) -> Result<Self> {
+        self.perspective_into(quad, [self.width, self.height], check)
+    }
+
+    pub(crate) fn perspective_into(
+        &self,
+        quad: [[f32; 2]; 4],
+        [width, height]: [u32; 2],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
         self.validate()?;
         validate_quad(&quad)?;
         ensure!(
-            u64::from(self.width) * u64::from(self.height) <= crate::effects::MAX_EFFECT_PIXELS,
+            u64::from(width) * u64::from(height) <= crate::effects::MAX_EFFECT_PIXELS,
             "perspective pixel budget"
         );
         let m = inverse_quad_transform(quad)?;
-        let mut out = Self::filled(self.width, self.height, [0; 4])?;
-        for y in 0..self.height {
+        let mut out = Self::filled(width, height, [0; 4])?;
+        for y in 0..height {
             check()?;
-            for x in 0..self.width {
+            for x in 0..width {
                 let px = f64::from(x) + 0.5;
                 let py = f64::from(y) + 0.5;
                 let d = m[6] * px + m[7] * py + m[8];
@@ -103,38 +112,42 @@ impl ImageSurface {
                 if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                     continue;
                 }
-                let sx = u * f64::from(self.width) - 0.5;
-                let sy = v * f64::from(self.height) - 0.5;
-                let x0 = sx.floor();
-                let y0 = sy.floor();
-                let tx = sx - x0;
-                let ty = sy - y0;
-                let mut sum = [0.; 4];
-                for (dy, wy) in [(0, 1. - ty), (1, ty)] {
-                    for (dx, wx) in [(0, 1. - tx), (1, tx)] {
-                        let xx = (x0 as i64 + dx).clamp(0, i64::from(self.width) - 1) as u32;
-                        let yy = (y0 as i64 + dy).clamp(0, i64::from(self.height) - 1) as u32;
-                        let at = ((yy * self.width + xx) * 4) as usize;
-                        let p = &self.rgba[at..at + 4];
-                        let a = f64::from(p[3]) / 255.;
-                        for c in 0..3 {
-                            sum[c] += f64::from(p[c]) * a * wx * wy;
-                        }
-                        sum[3] += f64::from(p[3]) * wx * wy;
-                    }
-                }
-                let at = ((y * self.width + x) * 4) as usize;
-                out.rgba[at + 3] = sum[3].round().clamp(0., 255.) as u8;
-                for c in 0..3 {
-                    out.rgba[at + c] = if sum[3] > 0. {
-                        (sum[c] * 255. / sum[3]).round().clamp(0., 255.) as u8
-                    } else {
-                        0
-                    };
-                }
+                let at = ((y * width + x) * 4) as usize;
+                self.sample_projected(u,v,&mut out.rgba[at..at+4]);
             }
         }
         Ok(out)
+    }
+    /// Sample normalized coordinates in premultiplied space, clamping edges.
+    pub(crate) fn sample_projected(&self, u: f64, v: f64, dst: &mut [u8]) {
+        let sx = u * f64::from(self.width) - 0.5;
+        let sy = v * f64::from(self.height) - 0.5;
+        let x0 = sx.floor();
+        let y0 = sy.floor();
+        let tx = sx - x0;
+        let ty = sy - y0;
+        let mut sum = [0.; 4];
+        for (dy, wy) in [(0, 1. - ty), (1, ty)] {
+            for (dx, wx) in [(0, 1. - tx), (1, tx)] {
+                let xx = (x0 as i64 + dx).clamp(0, i64::from(self.width) - 1) as u32;
+                let yy = (y0 as i64 + dy).clamp(0, i64::from(self.height) - 1) as u32;
+                let at = ((yy * self.width + xx) * 4) as usize;
+                let p = &self.rgba[at..at + 4];
+                let a = f64::from(p[3]) / 255.;
+                for c in 0..3 {
+                    sum[c] += f64::from(p[c]) * a * wx * wy;
+                }
+                sum[3] += f64::from(p[3]) * wx * wy;
+            }
+        }
+        dst[3] = sum[3].round().clamp(0., 255.) as u8;
+        for c in 0..3 {
+            dst[c] = if sum[3] > 0. {
+                (sum[c] * 255. / sum[3]).round().clamp(0., 255.) as u8
+            } else {
+                0
+            };
+        }
     }
 }
 
@@ -155,7 +168,7 @@ pub struct PerspectiveCopy {
     pub quad: [[f64; 2]; 4],
 }
 /// Rectangle-to-quad homography, row-major 3x3; None when degenerate.
-fn rect_to_quad(rect: [f64; 4], quad: [[f64; 2]; 4]) -> Option<[f64; 9]> {
+pub(crate) fn rect_to_quad(rect: [f64; 4], quad: [[f64; 2]; 4]) -> Option<[f64; 9]> {
     let [x1, y1, x2, y2] = rect;
     let mut rows = vec![];
     for ([s, t], [x, y]) in [[x1, y1], [x2, y1], [x2, y2], [x1, y2]].into_iter().zip(quad) {

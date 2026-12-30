@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Authenticated standalone Linux Mono line/trail state used by CPU BakeMesh.
-//! The trail buffer represents explicitly supplied points, not an emitter.
+//! Explicit points and transform samples share the per-world trail history.
 use super::{bake, modern_mono, *};
 use crate::native::{
     bind::{
@@ -15,10 +15,9 @@ use crate::native::{
 use crysirror_dotnet::clr::{TypeHandle, metadata::TypeSig, runtime::MethodKey};
 
 #[path = "ribbon_fields.rs"]
-mod fields;
+pub(super) mod fields;
 
-const TRAIL_CLASS: i32 = 96;
-const MAX_TRAIL_POINTS: usize = 1_048_576;
+const TRAIL_CLASS: i32 = history::CLASS;
 type Arg = (&'static str, TypeSig);
 const PTR: Arg = ("System.IntPtr", TypeSig::I);
 const BOOL: Arg = ("System.Boolean", TypeSig::Bool);
@@ -155,7 +154,7 @@ impl Owner<'_> {
                     }
                     (dst, cam)
                 };
-                bake::bake(e, id, dst, Some(cam), *transform != 0, trail, true)?;
+                bake::bake(e, id, dst, Some(cam), *transform != 0, trail)?;
                 Ok(None)
             },
         );
@@ -245,22 +244,12 @@ impl Owner<'_> {
                     return Err(host("TrailRenderer requires an exact Vector3 reference"));
                 }
                 let point = e.layouts.vec3(vm, &a[0])?;
-                modern_mono::edit_positions(e, id, |all| {
-                    if all.len() >= MAX_TRAIL_POINTS {
-                        return Err(host("TrailRenderer explicit point capacity"));
-                    }
-                    all.try_reserve(1).map_err(|err| host(err.to_string()))?;
-                    all.push(managed::Value::Floats(point.to_array().to_vec()));
-                    Ok(())
-                })?;
+                history::append(e, id, &[point])?;
                 Ok(None)
             },
         );
         self.install(vm, "Clear_Injected", &[], &TypeSig::Void, |e, _, id, _| {
-            modern_mono::edit_positions(e, id, |all| {
-                all.clear();
-                Ok(())
-            })?;
+            history::replace(e, id, &[])?;
             Ok(None)
         });
     }

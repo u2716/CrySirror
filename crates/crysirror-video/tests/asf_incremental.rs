@@ -61,3 +61,27 @@ fn owner_movie_prefix_uses_the_same_reader_decoder() {
     asf::decode_video(file,||false,|f| {assert!(!f.rgba.is_empty());count+=1;Ok(count<120)}).unwrap();
     assert!(count>0);
 }
+
+#[test]
+fn compressed_payload_stops_before_the_next_header() {
+    use wmv_decoder::asf::AsfFile;
+    for timestamp in [0u32, 11000] {
+        let mut asf = AsfFile::open(&mut Cursor::new(fixture())).unwrap();
+        let stream = asf.video_streams[0].stream_number;
+        // Two payloads with 16-bit sizes and 8/32/8-bit object fields.
+        let mut packet = vec![1, 0x5d, 0, 0, 0, 0, 0, 0, 0x82, stream, 7];
+        packet.extend(timestamp.to_le_bytes());
+        // Compressed subobjects with a ten millisecond delta.
+        packet.extend([1, 10, 5, 0, 2, 11, 12, 1, 13]);
+        // A separate uncompressed object follows immediately.
+        packet.extend([stream, 9, 0, 0, 0, 0, 8, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 14, 15]);
+        asf.packet_size = packet.len() as u32;
+        let out = asf.read_packet(&mut Cursor::new(packet)).unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].data, [11, 12]);
+        assert_eq!(out[1].data, [13]);
+        assert_eq!(out[2].data, [14, 15]);
+        assert_eq!([out[0].object_id, out[1].object_id, out[2].object_id], [7, 8, 9]);
+        assert_eq!(out[1].pts_ms, (timestamp + 10).saturating_sub(asf.preroll_ms));
+    }
+}

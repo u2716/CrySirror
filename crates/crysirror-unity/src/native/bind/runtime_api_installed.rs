@@ -193,6 +193,29 @@ fn installed_kks_yoga_row_layout() -> Result<()> {
     let width = call(&mut vm, &fixed, "get_Width", &[])?.context("width")?;
     ensure!(e.layouts.read(&mut vm, "UnityEngine.Yoga.YogaValue", &width)? == vec![60.0, 1.0]);
     ensure!(call(&mut vm, &root, "get_IsDirty", &[])?.context("dirty")?.as_i32()? == 0);
+
+    // Keep this domain alive while a second player opens the same module.
+    // Native Yoga node/config counts must remain private to each domain.
+    let count = |vm: &mut crysirror_dotnet::clr::Runtime, assembly| -> Result<i32> {
+        let method = vm.find_method(assembly, "UnityEngine.Yoga.Native", "YGNodeGetInstanceCount", 0)?;
+        Ok(vm.invoke(method, &[])?.context("count")?.as_i32()?)
+    };
+    let first = count(&mut vm, asm)?;
+    ensure!(first >= 3);
+    let client2 = ClientId(2);
+    vfs.register(client2, "unity", "yoga-other")?;
+    let config2 = Config { data_dir: data.file_name().and_then(|n| n.to_str()).context("data dir")?.into(), backend: Backend::Mono, canvas: None };
+    let second = Live::start(prepare(config2, vfs.storage(client2)?, Cancellation::default())?, 0)?;
+    let mut vm2 = second.domain.lock()?;
+    let asm2 = second.session.as_ref().context("second session")?.engine.managed_type(&vm2, YN)?.assembly;
+    ensure!(count(&mut vm2, asm2)? == 0);
+    let create = vm2.find_method(asm2, "UnityEngine.Yoga.Native", "YGNodeNew", 0)?;
+    let handle = vm2.invoke(create, &[])?.context("new node")?;
+    ensure!(count(&mut vm2, asm2)? == 1);
+    let free = vm2.find_method(asm2, "UnityEngine.Yoga.Native", "YGNodeFreeInternal", 1)?;
+    vm2.invoke(free, &[handle])?;
+    ensure!(count(&mut vm2, asm2)? == 0);
+    ensure!(count(&mut vm, asm)? == first);
     Ok(())
 }
 
@@ -447,6 +470,27 @@ public struct OffsetJob : IAnimationJob {
   public void ProcessAnimation(AnimationStream stream) {
     Vector3 p = handle.GetLocalPosition(stream);
     handle.SetLocalPosition(stream, p + new Vector3(offset, 0f, 0f));
+    var q = new Quaternion(0f, 0f, 1f, 0f);
+    var identity = new Quaternion(0f, 0f, 0f, 1f);
+    var ignored = new Vector3(41f, 42f, 43f);
+    handle.SetGlobalTR(stream, ignored, q, true);
+    if (handle.GetLocalPosition(stream).x != p.x + offset ||
+        handle.GetLocalRotation(stream).z != 1f ||
+        !handle.GetPositionReadMask(stream) || !handle.GetRotationReadMask(stream))
+        throw new System.Exception("masked global write");
+    handle.SetLocalTRS(stream, ignored, identity, new Vector3(2f, 3f, 4f), true);
+    if (handle.GetLocalPosition(stream).x != p.x + offset ||
+        handle.GetLocalRotation(stream).z != 1f ||
+        handle.GetLocalScale(stream).y != 3f || !handle.GetScaleReadMask(stream))
+        throw new System.Exception("masked local write");
+    handle.SetGlobalTR(stream, ignored, identity, false);
+    if (handle.GetLocalPosition(stream).x != 41f ||
+        handle.GetLocalRotation(stream).w != 1f || handle.GetLocalScale(stream).y != 3f)
+        throw new System.Exception("unmasked global write");
+    handle.SetLocalTRS(stream, p + new Vector3(offset, 0f, 0f),
+                       identity, new Vector3(1f, 1f, 1f), false);
+    if (handle.GetLocalScale(stream).y != 1f)
+        throw new System.Exception("unmasked local write");
   }
 }
 public static class JobProbe {

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-use super::builder::{collect, int, named, num, source_bounds};
-use crate::managed::Value as Field;
+use super::builder::{int, named, num};
 use crate::native::{
     R, Shared,
-    bind::{mesh, on, props},
-    host,
+    bind::{mesh, on},
 };
 use crysirror_dotnet::clr::{Runtime, Value};
 use glam::Vec3;
@@ -178,60 +176,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(Some(Value::Object(vm.new_array(ty, values)?)))
         });
     }
-    on(
-        vm,
-        e,
-        "UnityEngine.AI.NavMeshObstacle",
-        &["FitExtents"],
-        0,
-        false,
-        |e, vm, a| {
-            let (id, tr, inverse) = {
-                let w = e.world()?;
-                let id = w.id(&a[0])?;
-                let tr = w.transform_of(w.owner(id)?)?;
-                (id, tr, w.world_matrix(tr)?.inverse())
-            };
-            if !inverse.is_finite() {
-                return Err(host("cannot fit obstacle to singular transform"));
-            }
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for use_colliders in [true, false] {
-                let sources = collect(e, vm, u32::MAX, None, Some(tr), use_colliders, 0, &[])?;
-                if sources.is_empty() {
-                    continue;
-                }
-                for mut src in sources {
-                    src.transform = inverse * src.transform;
-                    let (a, b) = source_bounds(e, &src)?;
-                    lo = lo.min(a);
-                    hi = hi.max(b);
-                }
-                break;
-            }
-            if lo.is_finite() && hi.is_finite() {
-                let center = (lo + hi) * 0.5;
-                let size = hi - lo;
-                props::update_fields(e, id, |f| {
-                    for (key, v) in [
-                        ("m_Center", center),
-                        ("m_Extents", size * 0.5),
-                        ("m_Size", size),
-                    ] {
-                        props::set_field(f, key, Field::Floats(v.to_array().to_vec()));
-                    }
-                    props::set_field(
-                        f,
-                        "m_Radius",
-                        Field::Float(f64::from(size.x.max(size.z) * 0.5)),
-                    );
-                    props::set_field(f, "m_Height", Field::Float(f64::from(size.y)));
-                })?;
-            }
-            Ok(None)
-        },
-    );
 }
 #[test]
 fn build_report_rejects_independent_errors() {

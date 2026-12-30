@@ -23,6 +23,17 @@ fn width() -> f32 {
 fn color() -> [f32; 3] {
     [1., 0.25, 0.02]
 }
+
+/// The occlusion slot supplies per-light visibility on the irradiance atlas UV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtlasShadowMask {
+    /// No separate surface AO map.
+    Visibility,
+    /// Surface AO remains available in the packed metallic-roughness texture.
+    VisibilityWithPackedAo,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ShaderEffect {
@@ -82,6 +93,16 @@ pub enum ShaderEffect {
     /// carries the independent lightmap UV. The optional directional map
     /// replaces metallic-roughness texture inputs on a directional receiver.
     IrradianceAtlas { scale: [f32; 2], offset: [f32; 2], directional: bool },
+    /// Opacity and specular bindings carry linear radiance and direction.
+    /// Without a shadowmask, occlusion remains surface AO on the base UV.
+    SurfaceIrradianceAtlas {
+        scale: [f32; 2],
+        offset: [f32; 2],
+        directional: bool,
+        secondary_uv: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadowmask: Option<AtlasShadowMask>,
+    },
     /// Multiply the base by an RGB lightmap in the emissive slot. Secondary
     /// UVs are stored in `_AUX.xy`; the sun's shadow blends toward `shadow_color`.
     RgbLightmap {
@@ -286,7 +307,8 @@ impl ShaderEffect {
                     && range(*dither, 0., 1.) && range(*cutoff, 0., 1.),
                 "normal shell parameter range"
             ),
-            Self::DirectionalLightmap { scale, offset } | Self::IrradianceAtlas { scale, offset, .. } => ensure!(
+            Self::DirectionalLightmap { scale, offset } | Self::IrradianceAtlas { scale, offset, .. }
+            | Self::SurfaceIrradianceAtlas { scale, offset, .. } => ensure!(
                 scale.iter().chain(offset).all(|v| v.is_finite()), "non-finite lightmap transform"
             ),
             Self::RgbLightmap { scale, offset, shadow_color } => ensure!(
@@ -403,6 +425,16 @@ impl ShaderEffect {
                 p[1][0] = *cutoff;
                 5.
             }
+            Self::SurfaceIrradianceAtlas { scale, offset, directional, secondary_uv, shadowmask } => {
+                p[0] = [scale[0], scale[1], offset[0], offset[1]];
+                let mask = match shadowmask {
+                    None => 0.,
+                    Some(AtlasShadowMask::Visibility) => 1.,
+                    Some(AtlasShadowMask::VisibilityWithPackedAo) => 2.,
+                };
+                p[1] = [u8::from(*secondary_uv) as f32, u8::from(!*directional) as f32, 1., mask];
+                6.
+            }
             Self::IrradianceAtlas { scale, offset, directional } => {
                 p[0] = [scale[0], scale[1], offset[0], offset[1]];
                 p[1] = [1., if *directional { 0. } else { 1. }, 0., 0.];
@@ -504,7 +536,63 @@ impl ShaderEffect {
 
 #[cfg(test)]
 mod tests {
+    use super::{AtlasShadowMask, ShaderEffect};
     use crate::material::MaterialSpec;
+
+    #[test]
+    fn surface_atlas_shadowmask_preserves_legacy_json_and_uniforms() {
+        let mut json = serde_json::json!({
+            "kind": "surface_irradiance_atlas",
+            "scale": [0.5, 0.25], "offset": [0.25, 0.0],
+            "directional": true, "secondary_uv": true
+        });
+        for (name, lane) in [
+            (None, 0.),
+            (Some("visibility"), 1.),
+            (Some("visibility_with_packed_ao"), 2.),
+        ] {
+            if let Some(name) = name {
+                json["shadowmask"] = name.into();
+            }
+            let effect: ShaderEffect = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&effect).unwrap(), json);
+            let (kind, params) = effect.uniforms();
+            assert_eq!(kind, 6.);
+            assert_eq!(params[0], [0.5, 0.25, 0.25, 0.]);
+            assert_eq!(params[1], [1., 0., 1., lane]);
+        }
+        json["shadowmask"] = "unknown".into();
+        assert!(serde_json::from_value::<ShaderEffect>(json).is_err());
+    }
+
+    #[test]
+    fn surface_atlas_shadowmask_requires_visibility_and_declared_ao_slots() {
+        for shadowmask in [
+            None,
+            Some(AtlasShadowMask::Visibility),
+            Some(AtlasShadowMask::VisibilityWithPackedAo),
+        ] {
+            let mut material = MaterialSpec {
+                effect: Some(ShaderEffect::SurfaceIrradianceAtlas {
+                    scale: [1.; 2], offset: [0.; 2], directional: false,
+                    secondary_uv: false, shadowmask,
+                }),
+                opacity_texture: Some("radiance.png".into()),
+                ..Default::default()
+            };
+            assert_eq!(material.validate_paths().is_ok(), shadowmask.is_none());
+            material.occlusion_texture = Some("occlusion.png".into());
+            assert_eq!(
+                material.validate_paths().is_ok(),
+                shadowmask != Some(AtlasShadowMask::VisibilityWithPackedAo)
+            );
+            material.metallic_roughness_texture = Some("surface.png".into());
+            material.validate_paths().unwrap();
+            material.occlusion_texture = None;
+            assert_eq!(material.validate_paths().is_ok(), shadowmask.is_none());
+        }
+    }
+
     #[test]
     fn effect_data_rejects_unknown_code_and_bad_parameters() {
         for bad in [

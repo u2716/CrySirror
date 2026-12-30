@@ -23,9 +23,7 @@ enum Destination {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     let (Ok(owner), Ok(attr), Ok(format), Ok(m)) = (

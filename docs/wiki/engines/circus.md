@@ -1,51 +1,48 @@
 # Circus
 
-[Engine Wiki](../README.md) · Adapter ID: `circus`
+## Engine detection
 
-## Game status
+CrySirror checks the `Advdata` folder and the scenario archive for a supported adv32 layout.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| [Da Capo](https://vndb.org/v264) | Story | Start reached day 0. The options screen, backlog and return to title were exercised. |
-| [Da Capo 2](https://vndb.org/v266) | Title | The PC build reached Click Start. The recorded load attempt stopped at opcode 0x55. |
-| [D.C. III ~Da Capo III~ With You](https://vndb.org/v17743) | Startup | With You displayed the opening screen. |
-| [Da Capo 4 Plus Harmony](https://vndb.org/v24351) | Story | Start and scripted input ran for 100,000 frames. This result covers the Plus Harmony release. |
-| [D.S. -Dal Segno-](https://vndb.org/v17742) | [Title](../../NATIVE_ADAPTERS.md#circus) | A special local validation build reached the title and opening movie. Standard launch remains unverified. |
+## Game compatibility
 
-<!-- vndb:begin -->
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## Unverified games (20)
+| Game and edition | Status |
+| --- | --- |
+| [Da Capo](https://vndb.org/v264) | 🟢 Playable |
+| [Da Capo 3](https://vndb.org/v6438) | 🟢 Playable |
+| [D.C.4 &#126;Da Capo 4&#126;](https://vndb.org/v24351) (Plus Harmony) | 🟢 Playable |
+| [D.C. III &#126;Da Capo III&#126; With You](https://vndb.org/v17743) | 🟢 Playable |
+| [A.G.II.D.C. &#126;RPG Gakuen 2.0 Circus Shijou Saidai no Kiki!?&#126;](https://vndb.org/v4848) | ⚪ Unknown |
+| [Archimedes no Wasuremono](https://vndb.org/v320) | ⚪ Unknown |
+| [Aries](https://vndb.org/v313) | ⚪ Unknown |
+| [Da Capo 2](https://vndb.org/v266) | ⚪ Unknown |
+| [D.C. &#126;Da Capo&#126; Onsen Hen](https://vndb.org/v272) | ⚪ Unknown |
+| [D.C. &#126;Da Capo&#126; Seasons](https://vndb.org/v273) | ⚪ Unknown |
+| [D.C. Dream X'mas &#126;Da Capo&#126; Dream Christmas](https://vndb.org/v5409) | ⚪ Unknown |
+| [D.C. II C.C. &#126;Da Capo II Character Collection&#126; Otome Sensei no Dokidoki Tokubetsu Jugyou](https://vndb.org/v25293) | ⚪ Unknown |
+| [D.C. II C.C. &#126;Da Capo II Character Collection&#126; Tsukishima Koko no Raburabu Bathroom](https://vndb.org/v25294) | ⚪ Unknown |
+| [D.C. II &#126;Da Capo II&#126; Dearest Marriage](https://vndb.org/v16261) | ⚪ Unknown |
+| [D.C. II &#126;Da Capo II&#126; Fall in Love](https://vndb.org/v2932) | ⚪ Unknown |
+| [D.C. II &#126;Da Capo II&#126; Harukaze no Ultimate Battle!](https://vndb.org/v9837) | ⚪ Unknown |
+| [D.C. II &#126;Da Capo II&#126; Spring Celebration](https://vndb.org/v384) | ⚪ Unknown |
+| [D.C. II &#126;Da Capo II&#126; To You - Side Episodes](https://vndb.org/v1910) | ⚪ Unknown |
+| [D.C. III &#126;Da Capo III&#126; Dream Days](https://vndb.org/v21192) | ⚪ Unknown |
+| [D.C. III P.P. &#126;Da Capo III Platinum Partner&#126;](https://vndb.org/v13105) | ⚪ Unknown |
+| [D.C.P.K. &#126;Da CaPoker&#126;](https://vndb.org/v276) | ⚪ Unknown |
+| [D.S. -Dal Segno-](https://vndb.org/v17742) | ⚪ Unknown |
+| [D.S. i.F. -Dal Segno- in Future](https://vndb.org/v20218) | ⚪ Unknown |
+| [fortissimo EXS//Akkord:nächsten Phase](https://vndb.org/v7595) | ⚪ Unknown |
+| [Infantaria](https://vndb.org/v318) | ⚪ Unknown |
+| [Kotori Love Ex P](https://vndb.org/v3537) | ⚪ Unknown |
+| [Maid no Yakata &#126;Zetsubou Hen&#126;](https://vndb.org/v6065) | ⚪ Unknown |
+| [RPG Gakuen](https://vndb.org/v3538) | ⚪ Unknown |
+| [Sanjuusou](https://vndb.org/v27162) | ⚪ Unknown |
+| [Valkyrie Complex](https://vndb.org/v1287) | ⚪ Unknown |
 
-[VNDB catalog](../README.md#vndb-catalog) · 2026-12-15 · adv32
+## References
 
-At least one release uses the listed engine. **Unverified** means this page has no CrySirror run result for that game.
+[Adapter guide](../../../crates/crysirror-circus/README.md)
 
-- [A.G.II.D.C. &#126;RPG Gakuen 2.0 Circus Shijou Saidai no Kiki!?&#126;](https://vndb.org/v4848)
-- [Archimedes no Wasuremono](https://vndb.org/v320)
-- [Da Capo 3](https://vndb.org/v6438)
-- [D.C. &#126;Da Capo&#126; Onsen Hen](https://vndb.org/v272)
-- [D.C. &#126;Da Capo&#126; Seasons](https://vndb.org/v273)
-- [D.C. Dream X'mas &#126;Da Capo&#126; Dream Christmas](https://vndb.org/v5409)
-- [D.C. II C.C. &#126;Da Capo II Character Collection&#126; Otome Sensei no Dokidoki Tokubetsu Jugyou](https://vndb.org/v25293)
-- [D.C. II C.C. &#126;Da Capo II Character Collection&#126; Tsukishima Koko no Raburabu Bathroom](https://vndb.org/v25294)
-- [D.C. II &#126;Da Capo II&#126; Dearest Marriage](https://vndb.org/v16261)
-- [D.C. II &#126;Da Capo II&#126; Fall in Love](https://vndb.org/v2932)
-- [D.C. II &#126;Da Capo II&#126; Harukaze no Ultimate Battle!](https://vndb.org/v9837)
-- [D.C. II &#126;Da Capo II&#126; Spring Celebration](https://vndb.org/v384)
-- [D.C. II &#126;Da Capo II&#126; To You - Side Episodes](https://vndb.org/v1910)
-- [D.C. III &#126;Da Capo III&#126; Dream Days](https://vndb.org/v21192)
-- [D.C. III P.P. &#126;Da Capo III Platinum Partner&#126;](https://vndb.org/v13105)
-- [D.C.P.K. &#126;Da CaPoker&#126;](https://vndb.org/v276)
-- [D.S. i.F. -Dal Segno- in Future](https://vndb.org/v20218)
-- [fortissimo EXS//Akkord:nächsten Phase](https://vndb.org/v7595)
-- [Kotori Love Ex P](https://vndb.org/v3537)
-- [Sanjuusou](https://vndb.org/v27162)
-
-<!-- vndb:end -->
-
-## Implementation and references
-
-- [Adapter guide](../../../crates/crysirror-circus/README.md)
-- [Technical reference](../../native-api/circus.md)
-- [Implementation](../../../crates/crysirror-circus/src)
-
+[Game catalog sources](../README.md#vndb-catalog)

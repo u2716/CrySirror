@@ -12,7 +12,7 @@ pub fn is_input(reader: &mut (impl Read + Seek)) -> Result<bool> {
     let result = reader.by_ref().take(0x58).read_to_end(&mut head);
     reader.seek(SeekFrom::Start(start))?;
     result?;
-    if head.starts_with(b"OggS") {
+    if head.starts_with(b"OggS") || (head.starts_with(b"THOR") && head.get(12..16) == Some(b"fmt ")) {
         return Ok(true);
     }
     Ok(head.len() == 0x58
@@ -48,17 +48,29 @@ impl<R: Read + Seek> Seek for Source<R> {
         Ok(self.pos)
     }
 }
-fn source<R: Read + Seek>(mut reader: R) -> Result<(Source<R>, Option<omv::OmvHeader>)> {
+fn source<R: Read + Seek>(mut reader: R, audio: bool) -> Result<(Source<R>, Option<omv::OmvHeader>)> {
     reader.seek(SeekFrom::Start(0))?;
     let mut head = Vec::new();
     reader.by_ref().take(0x58).read_to_end(&mut head)?;
+    let end = reader.seek(SeekFrom::End(0))?;
+    ensure!(end <= 1024 * 1024 * 1024, "Ogg encoded byte budget");
+    if head.starts_with(b"THOR") {
+        let split = crate::thor::split(&head, end)?;
+        let (base, len) = if audio { (44, split - 44) } else { (split, end - split) };
+        reader.seek(SeekFrom::Start(base))?;
+        if len != 0 {
+            let mut magic = [0; 4];
+            reader.read_exact(&mut magic)?;
+            ensure!(&magic == b"OggS", "THOR track is not Ogg");
+            reader.seek(SeekFrom::Start(base))?;
+        }
+        return Ok((Source { reader, base, len, pos: 0 }, None));
+    }
     let header = if head.starts_with(b"OggS") {
         None
     } else {
         Some(omv::header(&head)?)
     };
-    let end = reader.seek(SeekFrom::End(0))?;
-    ensure!(end <= 1024 * 1024 * 1024, "Ogg encoded byte budget");
     reader.seek(SeekFrom::Start(0))?;
     let mut prefix = Vec::new();
     let mut read = 0u64;
@@ -107,7 +119,7 @@ pub fn decode_video_with_metadata<R: Read + Seek>(
             ..Default::default()
         });
     }
-    let (mut reader, header) = source(reader)?;
+    let (mut reader, header) = source(reader, false)?;
     let duration_ms = siglus_omv_decoder::theora_duration_ms(&mut reader, &mut cancelled)?;
     let mut decoder = siglus_omv_decoder::TheoraVideoStream::open(reader)?;
     let info = decoder.info();
@@ -184,7 +196,8 @@ pub fn decode_audio<R: Read + Seek>(
             ..Default::default()
         });
     }
-    let (reader, _) = source(reader)?;
+    let (reader, _) = source(reader, true)?;
+    if reader.len == 0 { return Ok(DecodeStats::default()); }
     let Some(mut decoder) = siglus_omv_decoder::VorbisStream::open(reader)? else {
         return Ok(DecodeStats::default());
     };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Original Mono low-level index buffers for the exact supported Linux
-//! profiles. The staged bytes and published CPU submeshes share one owner.
+//! Original Mono low-level index buffers. The staged bytes and published
+//! CPU submeshes share one owner. Tracked uploads also require the allocator.
 use super::{CLASS_MESH, buffers, managed_buffer, mesh};
 use crate::native::{
     Engine, R, Shared,
@@ -23,14 +23,6 @@ const GET: &str = "GetSubMesh_Injected";
 const INT: &str = "System.Int32";
 const PTR: &str = "System.IntPtr";
 
-fn profile(vm: &Runtime, e: &Engine) -> Option<usize> {
-    vm.assemblies()
-        .find(|(_, a)| {
-            a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-        })
-        .map(|(asm, _)| asm)
-}
-
 fn slot(vm: &Runtime, asm: usize, name: &str, args: &[TypeSig]) -> bool {
     vm.find_method(asm, MESH, name, args.len())
         .and_then(|m| vm.assembly(asm)?.method(m.token))
@@ -39,7 +31,7 @@ fn slot(vm: &Runtime, asm: usize, name: &str, args: &[TypeSig]) -> bool {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some(asm) = profile(vm, e) else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     if let (Ok(owner), Ok(format)) = (vm.find_type(asm, MESH), vm.find_type(asm, FORMAT)) {
@@ -71,7 +63,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 pub(super) fn install_tracked(vm: &mut Runtime, e: &Shared) {
-    if let Some(asm) = profile(vm, e) {
+    if let Some(asm) = super::modern_mono::core(vm, e) {
         install_upload(vm, e, asm, TRACKED);
     }
 }
@@ -268,6 +260,9 @@ fn read_values<const WIDTH: usize>(
 }
 
 fn install_submesh(vm: &mut Runtime, e: &Shared, asm: usize) {
+    if !super::modern_submesh_buffer::descriptor_shape(vm, asm) {
+        return;
+    }
     let (Ok(owner), Ok(desc), Ok(flags)) = (
         vm.find_type(asm, MESH),
         vm.find_type(asm, DESC),

@@ -105,6 +105,8 @@ impl<L: Library> Session<L> {
             self.player.movie_done();
         }
         self.player.voice_playing = host.playing(Channel::Voice)?;
+        self.player.machine.playing[0] = host.playing(Channel::Sound)?;
+        self.player.machine.playing[1] = self.player.voice_playing;
         self.player.update(host.now_ms(), inputs)?;
         for request in self.player.take_requests() {
             let go_on = self.request(host, request)?;
@@ -262,6 +264,7 @@ impl Output {
                 }
                 return Ok(Handled::Movie(started));
             }
+            Request::MovieClose => host.stop_movie()?,
             Request::Quit => return Ok(Handled::Quit),
         }
         Ok(Handled::Done)
@@ -298,6 +301,8 @@ pub struct ProgramSession<L> {
     /// The layer and the two upload numbers that take turns.
     first: u32,
     shown: Option<(u32, String)>,
+    pub(crate) font: String,
+    overlays: u32,
     output: Output,
     movie: bool,
     pub missing: Vec<String>,
@@ -309,6 +314,8 @@ impl<L: Library> ProgramSession<L> {
             player,
             first,
             shown: None,
+            font: "default".into(),
+            overlays: 0,
             output: Output::default(),
             movie: false,
             missing: Vec::new(),
@@ -365,11 +372,32 @@ impl<L: Library> ProgramSession<L> {
             _ => self.first + 1,
         };
         let path = host.upload(slot, WIDTH as u32, HEIGHT as u32, rgba)?;
-        let layer = json!({"layers": [{"op": "put", "layer": {
-            "id": self.first, "rect": [0, 0, WIDTH, HEIGHT], "order": [0, 0],
-            "paint": {"kind": "image", "asset": path},
-        }}]});
+        let draws = self.player.overlays();
+        let ascent = if draws.is_empty() {
+            0.
+        } else {
+            host.ascent(&self.font, FONT)?
+        };
+        let (mut layer, count) = layers::operations(
+            &draws,
+            self.first + 1,
+            self.overlays,
+            &self.font,
+            ascent,
+            &|_| anyhow::bail!("unexpected KID overlay image"),
+        )?;
+        layer["layers"]
+            .as_array_mut()
+            .context("KID frame layers")?
+            .insert(
+                0,
+                json!({"op":"put","layer":{
+                    "id":self.first,"rect":[0,0,WIDTH,HEIGHT],"order":[-1,0],
+                    "paint":{"kind":"image","asset":path}
+                }}),
+            );
         host.submit(&serde_json::to_vec(&layer)?)?;
+        self.overlays = count;
         if let Some((_, old)) = self.shown.replace((slot, path)) {
             host.release(&old)?;
         }

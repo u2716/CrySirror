@@ -20,6 +20,8 @@ pub(crate) struct Ins<'a> {
     /// Mandatory SSE prefix (0x66, 0xf2, 0xf3) seen before 0x0f.
     pub simd: u8,
     pub start: u32,
+    /// Bytes from `start` on, when the bus reads ahead.
+    pub code: Option<[u8; 16]>,
 }
 
 pub(crate) fn mask(size: u32) -> u32 {
@@ -69,8 +71,12 @@ impl Ins<'_> {
         self.write_mem(a, &v.to_le_bytes())
     }
     pub fn fetch8(&mut self) -> R<u32> {
-        let mut b = [0u8; 1];
         let a = self.cpu.eip;
+        if let Some(b) = self.code.as_ref().and_then(|c| c.get(a.wrapping_sub(self.start) as usize)) {
+            self.cpu.eip = a.wrapping_add(1);
+            return Ok(u32::from(*b));
+        }
+        let mut b = [0u8; 1];
         self.bus.read(a, &mut b).map_err(|_| Fault { code: status::ACCESS_VIOLATION, eip: self.start, info: [8, a] })?;
         self.cpu.eip = a.wrapping_add(1);
         Ok(u32::from(b[0]))
@@ -79,6 +85,12 @@ impl Ins<'_> {
         Ok(self.fetch8()? | self.fetch8()? << 8)
     }
     pub fn fetch32(&mut self) -> R<u32> {
+        let a = self.cpu.eip;
+        let at = a.wrapping_sub(self.start) as usize;
+        if let Some(b) = self.code.as_ref().and_then(|c| c.get(at..)?.first_chunk()) {
+            self.cpu.eip = a.wrapping_add(4);
+            return Ok(u32::from_le_bytes(*b));
+        }
         Ok(self.fetch16()? | self.fetch16()? << 16)
     }
     pub fn fetch(&mut self, size: u32) -> R<u32> {
@@ -551,7 +563,9 @@ impl Ins<'_> {
 /// Execute one instruction.
 pub(crate) fn step(cpu: &mut Cpu, bus: &mut dyn Bus) -> R<()> {
     let start = cpu.eip;
-    let mut x = Ins { cpu, bus, op16: false, addr16: false, seg: 0, rep: 0, simd: 0, start };
+    let mut code = [0; 16];
+    let code = bus.code(start, &mut code).then_some(code);
+    let mut x = Ins { cpu, bus, op16: false, addr16: false, seg: 0, rep: 0, simd: 0, start, code };
     let mut op;
     let mut prefixes = 0;
     loop {

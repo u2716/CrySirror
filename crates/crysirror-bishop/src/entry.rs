@@ -165,6 +165,10 @@ impl SceneManager {
         Self::default()
     }
 
+    pub fn set_archives(&mut self, graphics: String, config: String) {
+        self.menu.set_archives(graphics, config);
+    }
+
     /// Applies one entry-body handoff to the machine and the scene state.
     ///
     /// `title` measures the title body it hands off from before it moves the

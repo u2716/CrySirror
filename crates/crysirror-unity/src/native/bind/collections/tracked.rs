@@ -1,36 +1,35 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exact recent Unity Mono persistent NativeArray allocation and ownership.
+//! Exact recent Unity Mono NativeArray allocation and ownership.
 use super::*;
 use crate::native::bind::props::mono6;
 use crysirror_dotnet::clr::{metadata::TypeSig, runtime::MethodKey};
 
 const OWNER: &str = "Unity.Collections.LowLevel.Unsafe.UnsafeUtility";
 const LABEL: &str = "Unity.Collections.Allocator";
-// Model the ordinary Persistent allocator, not profiler stack capture,
+// Model frame, job and persistent storage, not profiler stack capture,
 // custom labels or background worker allocation domains.
 const TRACKED_ALLOCATION: &str = "MallocTracked";
 const TRACKED_RELEASE: &str = "FreeTracked";
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
+    let windows = e.build_target == Some(19)
+        && !mono6::conflicting_core_target(vm, e)
+        && (e.unity_version.starts_with("6000.") || e.unity_version.starts_with("2023.2."));
     let Some((core, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
+        a.name == "UnityEngine.CoreModule" && (windows || mono6::verified_linux_core(e, a.module_version_id))
     }) else {
         return false;
     };
-    let asm = if e.unity_version == "6000.7.0f1" {
-        let Some((kernel, _)) = vm.assemblies().find(|(_, a)| {
-            a.name == "UnityEngine.ManagedKernelModule"
-                && a.module_version_id
-                    == [
-                        0x49, 0xe1, 0xa5, 0x6c, 0xc4, 0xb4, 0xff, 0x4c, 0x88, 0xf2, 0xda, 0xbd,
-                        0x95, 0x33, 0xf4, 0x9e,
-                    ]
-        }) else {
-            return false;
-        };
+    // Recent players move both UnsafeUtility and Allocator to ManagedKernel.
+    // Resolve the declaring assembly before comparing assembly-local type tokens.
+    let asm = if vm.find_type(core, OWNER).is_ok() {
+        core
+    } else if let Some((kernel, _)) = vm.assemblies().find(|(_, a)| {
+        a.name == "UnityEngine.ManagedKernelModule" && a.type_def_by_name(OWNER).is_some()
+    }) {
         kernel
     } else {
-        core
+        return false;
     };
     let Ok(allocator) = vm.find_type(asm, LABEL) else {
         return false;
@@ -39,14 +38,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
     let enum_sig = TypeSig::ValueType(allocator.token);
     let mut alloc_args = vec![TypeSig::I8, TypeSig::I4, enum_sig.clone(), TypeSig::I4];
     let mut alloc_key = vec!["System.Int64", "System.Int32", LABEL, "System.Int32"];
-    let has_memory_label = matches!(
-        e.unity_version.as_str(),
-        "6000.3.30f1" | "6000.4.12f1" | "6000.5.11f1" | "6000.6.12f1" | "6000.7.0f1"
-    );
-    if has_memory_label {
-        alloc_args.push(TypeSig::I);
-        alloc_key.push("System.IntPtr");
-    }
     let Ok(owner) = vm.find_type(asm, OWNER) else {
         return false;
     };
@@ -66,6 +57,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
             .count()
             == 1
     };
+    let has_memory_label = !unique_slot(TRACKED_ALLOCATION, &alloc_args, &pointer);
+    if has_memory_label {
+        alloc_args.push(TypeSig::I);
+        alloc_key.push("System.IntPtr");
+    }
     if !unique_slot(TRACKED_ALLOCATION, &alloc_args, &pointer)
         || !unique_slot(TRACKED_RELEASE, &[pointer, enum_sig], &TypeSig::Void)
         || vm.has_any_binding(OWNER, TRACKED_ALLOCATION, alloc_key.len(), true)
@@ -78,15 +74,15 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
         MethodKey::new(OWNER, TRACKED_ALLOCATION, &alloc_key, true),
         move |vm, a| {
             let [
-                size,
-                alignment,
-                Value::I32(PERSISTENT),
+                _,
+                _,
+                Value::I32(TEMP | TEMP_JOB | PERSISTENT),
                 Value::I32(depth),
                 label @ ..,
             ] = a
             else {
                 return Err(host(
-                    "tracked allocation requires the verified Persistent label",
+                    "tracked allocation requires Temp, TempJob or Persistent",
                 ));
             };
             if *depth < 0
@@ -97,38 +93,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {
             {
                 return Err(host("unverified tracked memory label"));
             }
-            let size = count(size)?.max(1);
-            let align = usize::try_from(alignment.as_i32()?)
-                .map_err(|_| host("negative tracked allocation alignment"))?
-                .max(16);
-            let mut allocations = lock(&e1.collection_memory, "Unity tracked allocations")?;
-            allocations
-                .labels
-                .try_reserve(1)
-                .map_err(|_| host("Unity allocation table exhausted"))?;
-            allocations
-                .tracked_persistent
-                .try_reserve(1)
-                .map_err(|_| host("Unity tracked allocation table exhausted"))?;
-            let address = vm.allocate_domain_storage(size, align)?;
-            allocations.labels.insert(address, PERSISTENT);
-            allocations.tracked_persistent.insert(address);
-            Ok(Some(Value::NativeInt(address as isize)))
+            let result = malloc(&e1, vm, &a[..3])?;
+            if let Some(Value::NativeInt(address)) = result {
+                track(&e1, address as usize)?;
+            }
+            Ok(result)
         },
     );
     let e = e.clone();
     vm.bind(
         MethodKey::new(OWNER, TRACKED_RELEASE, &["System.Void*", LABEL], true),
         move |vm, a| {
-            let [p, Value::I32(PERSISTENT)] = a else {
-                return Err(host(
-                    "tracked release requires the verified Persistent label",
-                ));
+            let [p, Value::I32(allocator @ (TEMP | TEMP_JOB | PERSISTENT))] = a else {
+                return Err(host("tracked release requires Temp, TempJob or Persistent"));
             };
             let p = p.as_native_int()? as usize;
             if p != 0 {
                 let mut a = lock(&e.collection_memory, "Unity tracked allocations")?;
-                if a.labels.get(&p) != Some(&PERSISTENT) || !a.tracked_persistent.contains(&p) {
+                if a.labels.get(&p) != Some(allocator) || !a.tracked.contains(&p) {
                     return Err(host("tracked release has no live owned allocation"));
                 }
                 vm.release_domain_storage(p)?;
@@ -151,7 +133,7 @@ pub(in crate::native::bind) fn read_mesh_source(
 ) -> R<Vec<u8>> {
     let base = source.as_native_int()? as usize;
     if !lock(&e.collection_memory, "Unity tracked allocations")?
-        .tracked_persistent
+        .tracked
         .contains(&base)
     {
         return Err(host(
@@ -166,4 +148,23 @@ pub(in crate::native::bind) fn read_mesh_source(
         .ok_or_else(|| host("Mesh NativeArray offset overflow"))?;
     vm.check_owned_guest_range(base, extent)?;
     Ok(vm.read_native(address, length)?)
+}
+
+/// Mesh.SetLods(NativeArray, start, ...) passes an already offset pointer.
+/// Prove the entire prefix and requested slice belong to one tracked block.
+pub(in crate::native::bind) fn read_mesh_slice(
+    e: &Engine,
+    vm: &mut Runtime,
+    source: &Value,
+    length: usize,
+) -> R<Vec<u8>> {
+    let at = source.as_native_int()? as usize;
+    let base = lock(&e.collection_memory, "Unity tracked allocations")?
+        .tracked
+        .iter()
+        .copied()
+        .filter(|&base| base <= at)
+        .max()
+        .ok_or_else(|| host("Mesh NativeArray slice has no live tracked owner"))?;
+    read_mesh_source(e, vm, &Value::NativeInt(base as isize), at - base, length)
 }

@@ -31,6 +31,7 @@ pub use color::{
     yuv420p_to_rgba_scaled,
 };
 pub use decoder::YuvFrame;
+pub use decoder::wmv1::Wmv1Decoder;
 pub use error::{DecoderError, Result};
 
 pub mod ffi;

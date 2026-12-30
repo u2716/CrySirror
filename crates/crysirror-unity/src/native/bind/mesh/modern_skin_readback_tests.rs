@@ -23,7 +23,7 @@ fn original_mesh_skin_readback_preserves_record_width_and_releases_native_copy()
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&v, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&v, [640, 480], Some(super::super::modern_mono::test_target()?));
     bind::install(&mut vm, &e);
     let mesh_ty = vm.find_type(asm, MESH)?;
     let obj = Value::Object(vm.new_object(&mesh_ty)?);
@@ -108,6 +108,57 @@ fn original_mesh_skin_readback_preserves_record_width_and_releases_native_copy()
         }
         Ok(())
     };
+    // Exercise the original NativeArray overload, including both sides
+    // of the managed IsCreated guard and lifetime of the native copy.
+    {
+        use crysirror_dotnet::clr::value::ManagedByRef;
+        let mut array = e.managed_type(&vm, "Unity.Collections.NativeArray`1")?;
+        array.generic_args = vec![mt.clone()].into();
+        let int = vm.builtin("System.Int32");
+        let allocator = e.managed_type(&vm, "Unity.Collections.Allocator")?;
+        let options = e.managed_type(&vm, "Unity.Collections.NativeArrayOptions")?;
+        let ctor =
+            vm.find_method_by_signature(&array, ".ctor", &[int.clone(), allocator, options])?;
+        let write = vm.find_method_by_signature(&array, "set_Item", &[int, mt.clone()])?;
+        let dispose = vm.find_method_by_signature(&array, "Dispose", &[])?;
+        let send =
+            vm.find_method_by_signature(&mesh_ty, "SetBindposes", std::slice::from_ref(&array))?;
+        let initial = vm.default_value(&array)?;
+        let carrier = vm.new_array(array, vec![initial.clone()])?;
+        let _root = vm.root(carrier)?;
+        let slot = ManagedByRef::ArrayElement {
+            array: carrier,
+            index: 0,
+        };
+        let reference = Value::ByRef(slot.clone());
+        let fail = vm
+            .invoke(send.clone(), &[obj.clone(), initial])
+            .unwrap_err();
+        assert!(fail.to_string().contains("ArgumentException"), "{fail}");
+        vm.invoke(
+            ctor,
+            &[
+                reference.clone(),
+                Value::I32(2),
+                Value::I32(3),
+                Value::I32(1),
+            ],
+        )?;
+        for (index, row) in [3, 0].into_iter().enumerate() {
+            let item = e.layouts.make(&mut vm, MATRIX, &mat_rows[row])?;
+            vm.invoke(
+                write.clone(),
+                &[reference.clone(), Value::I32(index as i32), item],
+            )?;
+        }
+        let poses = vm.read_byref(&slot)?;
+        vm.invoke(send.clone(), &[obj.clone(), poses.clone()])?;
+        vm.invoke(dispose, &[reference])?;
+        assert!(vm.invoke(send, &[obj.clone(), poses]).is_err());
+        let copy = read(&mut vm, &get_pose)?;
+        assert_read(&mut vm, &copy, MATRIX, vec![&mat_rows[3], &mat_rows[0]])?;
+        vm.invoke(set_pose.clone(), &[obj.clone(), matrices.clone()])?;
+    }
     let native_baseline = vm.resource_usage()?.native_buffer_bytes;
     for _ in 0..8 {
         assert_read(
@@ -176,7 +227,7 @@ fn original_mesh_skin_nonalloc_keeps_owned_array_and_list_backing() -> anyhow::R
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&v, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&v, [640, 480], Some(super::super::modern_mono::test_target()?));
     bind::install(&mut vm, &e);
     let mesh_ty = vm.find_type(asm, MESH)?;
     let obj = Value::Object(vm.new_object(&mesh_ty)?);

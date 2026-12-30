@@ -7,6 +7,59 @@ const SC: &str = "UnityEngine.SceneManagement.Scene";
 const SM: &str = "UnityEngine.SceneManagement.SceneManager";
 
 #[test]
+#[ignore = "requires Mono 2023.2+ CoreModule with AsyncOperation.BindingsMarshaller"]
+fn original_async_operation_ownership_and_completion() -> anyhow::Result<()> {
+    use std::{env, fs, path::PathBuf};
+    let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = env::var("UNITY_FRAMEWORK_VERSION")?;
+    let target = crate::native::bind::x64_framework_target()?;
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(target));
+    let setup = || -> anyhow::Result<(Runtime, usize)> {
+        let mut vm = Runtime::with_game_config(Default::default());
+        for name in ["mscorlib", "netstandard", "UnityEngine.SharedInternalsModule", "Unity.Scripting"] {
+            let path = dir.join(format!("{name}.dll"));
+            if path.is_file() {
+                vm.load_assembly(&fs::read(path)?)?;
+            }
+        }
+        let core = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+        crate::native::bind::install(&mut vm, &e);
+        Ok((vm, core))
+    };
+    let (mut vm, core) = setup()?;
+    let id = modern_mono_operations::allocate_operation(&e, &vm, false, |id| e.defer_op(id))?;
+    let wrap = |vm: &mut Runtime, asm| vm.invoke_static(
+        asm, "UnityEngine.AsyncOperation+BindingsMarshaller", "ConvertToManaged", &[Value::NativeInt(id)],
+    );
+    let (mut foreign, other) = setup()?;
+    assert!(wrap(&mut foreign, other).is_err());
+    assert!(e.with_op(id, |op| op.native_pending && op.wrapper.is_none())?);
+    let obj = wrap(&mut vm, core)?.unwrap();
+    let root = vm.root(obj.as_object()?)?;
+    assert_eq!(vm.get_field(root.object(), "m_Ptr")?, Value::NativeInt(id));
+    assert!(wrap(&mut vm, core).is_err());
+    assert_eq!(e.with_op(id, |op| op.native_owner)?, Some(root.object()));
+    let call = |vm: &mut Runtime, name, args: &[Value]| {
+        let method = vm.find_method(core, AO, name, args.len())?;
+        let mut all = vec![obj.clone()];
+        all.extend_from_slice(args);
+        vm.invoke(method, &all)
+    };
+    assert_eq!(call(&mut vm, "get_isDone", &[])?, Some(Value::I32(0)));
+    call(&mut vm, "set_priority", &[Value::I32(-11)])?;
+    assert_eq!(call(&mut vm, "get_priority", &[])?, Some(Value::I32(-11)));
+    let destroy = |vm: &mut Runtime| vm.invoke_static(core, AO, "InternalDestroy", &[Value::NativeInt(id)]);
+    assert!(destroy(&mut vm).is_err());
+    e.complete_deferred(&mut vm)?;
+    assert_eq!(call(&mut vm, "get_isDone", &[])?, Some(Value::I32(1)));
+    assert_eq!(call(&mut vm, "get_progress", &[])?, Some(Value::F32(1.0)));
+    assert!(e.with_op(id, |op| op.wrapper.is_none())?);
+    destroy(&mut vm)?;
+    assert!(call(&mut vm, "get_priority", &[]).is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the original Linux Mono support DLLs and authored AsyncCompletionProbe.dll"]
 fn unity6_public_scene_unload_completes_original_async_operation() -> anyhow::Result<()> {
     let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);

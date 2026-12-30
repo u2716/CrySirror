@@ -1,27 +1,32 @@
-# RPG Maker games without an edition
+# RPG Maker games without a known generation
 
-[Engine Wiki](../README.md) · [2000 / 2003](../engines/rpg2k.md) · [XP / VX / VX Ace](../engines/rgss.md) · [MV / MZ](../engines/rmmv.md)
+VNDB lists these releases as RPG Maker without a specific generation.
 
-These releases use VNDB's generic RPG Maker label. Choose the matching runtime
-from the files in your installation. A game may have more than one edition.
+## Game compatibility
 
-<!-- vndb:begin -->
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## Unverified games (1,269)
+| Game and edition | Status |
+| --- | --- |
+| [12 Tenets - A Conference Of Fanatics](https://vndb.org/v39228) | ⚪ Unknown |
+| [4 Years in Tehran](https://vndb.org/v37068) | ⚪ Unknown |
+| [5-nin ni Ichido ni ni Kokuhaku Sareru Galge](https://vndb.org/v40425) | ⚪ Unknown |
+| [666laboratory](https://vndb.org/v21354) | ⚪ Unknown |
+| [999,Victory](https://vndb.org/v59246) | ⚪ Unknown |
+| [999,Victory -Return-](https://vndb.org/v59253) | ⚪ Unknown |
+| [Aaron Drake: Ace Detective](https://vndb.org/v66785) | ⚪ Unknown |
+| [Abaddon: Princess of the Decay](https://vndb.org/v13066) | ⚪ Unknown |
+| [A Bro's Desire](https://vndb.org/v42573) | ⚪ Unknown |
+| [Absolute Obedience Crisis](https://vndb.org/v29239) | ⚪ Unknown |
 
-[VNDB catalog](../README.md#vndb-catalog) · 2026-12-15 · RPG Maker
+## References
 
-At least one release uses the listed engine. **Unverified** means this page has no CrySirror run result for that game.
+[Browse 1,263 more games · 4 pages](../games/rpg-maker/01.md)
 
-| Browse by title | Games |
-| --- | ---: |
-| [12 Tenets - A Conference – Geek VS Superhero - New](../games/rpg-maker/01.md) | 400 |
-| [Ge ni Hana Nari Sousabu – Onna no ko no yami o noz](../games/rpg-maker/02.md) | 400 |
-| [Onnasamurai Kaede – When it Rains Red](../games/rpg-maker/03.md) | 400 |
-| [When Summer is Over – Zutto Kimi to Issho ni I](../games/rpg-maker/04.md) | 69 |
+[RPG Maker 2000 / 2003](../engines/rpg2k.md)
 
-<!-- vndb:end -->
+[RPG Maker XP / VX / VX Ace](../engines/rgss.md)
 
-## Implementation and references
+[RPG Maker MV / MZ](../engines/rmmv.md)
 
-See the three engine pages above for edition-specific results.
+[Game catalog sources](../README.md#vndb-catalog)

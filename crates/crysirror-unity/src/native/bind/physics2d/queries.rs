@@ -11,13 +11,14 @@
 //! Overlaps use exact convex distances (separating axes, closest features).
 //! Shape casts advance conservatively along the direction (each step is the
 //! current separation), exact up to `EPSILON`; a shape that starts inside a
-//! collider hits it at distance 0. Contacts are one point per touching pair
-//! (within the default contact offset), as `Collision2D` reports them here.
+//! collider hits it at distance 0. Contact queries share the last solved
+//! manifolds with `Collision2D` callbacks.
 use super::*;
 
+const CONTACT: &str = "UnityEngine.ContactPoint2D";
 const EPSILON: f32 = 1e-4;
 /// Physics2D.defaultContactOffset: shapes this close count as touching.
-const CONTACT_OFFSET: f32 = 0.01;
+pub(super) const CONTACT_OFFSET: f32 = 0.01;
 
 /// A convex core (point, segment or polygon) inflated by a radius.
 #[derive(Clone, Debug)]
@@ -42,8 +43,7 @@ fn inside(p: Vec2, poly: &[Vec2]) -> bool {
     if poly.len() <= 2 {
         return false;
     }
-    let area: f32 = (0..poly.len()).map(|i| poly[i].perp_dot(poly[(i + 1) % poly.len()])).sum();
-    area > 1e-12
+    twice_area(poly) > 1e-12
         && (0..poly.len()).all(|i| (poly[(i + 1) % poly.len()] - poly[i]).perp_dot(p - poly[i]) >= 0.0)
 }
 
@@ -88,30 +88,27 @@ fn core_closest(a: &[Vec2], b: &[Vec2]) -> Option<(Vec2, Vec2)> {
 
 /// Signed separation of two primitives with their closest points and the
 /// normal from `a` towards `b` (overlap gives a separation <= 0).
-fn separation(a: &Prim, b: &Prim) -> (f32, Vec2, Vec2, Vec2) {
+fn separation(a: &Prim, b: &Prim) -> Option<(f32, Vec2, Vec2, Vec2)> {
     let (ca, cb) = (core(a), core(b));
-    match core_closest(&ca.points, &cb.points) {
-        Some((pa, pb)) => {
-            let n = (pb - pa).normalize_or(Vec2::Y);
-            let gap = pa.distance(pb) - ca.radius - cb.radius;
-            (gap, pa + n * ca.radius, pb - n * cb.radius, n)
-        }
-        None => {
-            // Overlapping cores: depth from the nearest boundary of `b`.
-            let c = centroid(a);
-            let depth = -distance(c, b).abs() - ca.radius;
-            let pb = closest_point(c, b);
-            let n = (pb - c).normalize_or(Vec2::Y);
-            (depth.min(0.0), c, pb, n)
-        }
+    if let Some((pa, pb)) = core_closest(&ca.points, &cb.points)
+        && let Some(n) = (pb - pa).try_normalize()
+    {
+        let gap = pa.distance(pb) - ca.radius - cb.radius;
+        return Some((gap, pa + n * ca.radius, pb - n * cb.radius, n));
     }
+    // Intersecting cores have no closest-point direction. Recover the two
+    // surface witnesses from the clipped face midpoint and its signed gap.
+    let patch = geometry::Collider::classic_contact(a, b, 0.)?;
+    let p = patch.points[..patch.count].iter().min_by(|p, q| p.separation.total_cmp(&q.separation))?;
+    let half = patch.normal * (p.separation * 0.5);
+    Some((p.separation, p.point - half, p.point + half, patch.normal))
 }
 
-fn prims_separation(a: &[Prim], b: &[Prim]) -> Option<(f32, Vec2, Vec2, Vec2)> {
+pub(super) fn prims_separation(a: &[Prim], b: &[Prim]) -> Option<(f32, Vec2, Vec2, Vec2)> {
     let mut best: Option<(f32, Vec2, Vec2, Vec2)> = None;
     for p in a {
         for q in b {
-            let s = separation(p, q);
+            let Some(s) = separation(p, q) else { continue };
             if best.is_none_or(|b| s.0 < b.0) {
                 best = Some(s);
             }
@@ -143,24 +140,54 @@ fn translated(p: &Prim, by: Vec2) -> Prim {
     }
 }
 
-/// Overlapping colliders of a shape, in collider order.
+/// Match the direct-mask queries: the first overlap has the lowest Z.
+/// Filter before limiting results and preserve collider order for depth ties.
+fn overlap_targets(cols: &[Collider2], f: &Filter, matches: impl Fn(&Collider2) -> bool) -> Vec<i32> {
+    let mut hits: Vec<_> = cols.iter().filter(|c| f.accepts(c) && matches(c)).collect();
+    hits.sort_by(|a, b| a.z.total_cmp(&b.z));
+    hits.into_iter().map(|c| c.id).collect()
+}
+
+fn contains_point(c: &Collider2, point: Vec2) -> bool {
+    c.prims.iter().any(|q| distance(point, q) <= 0.)
+}
+
+fn closest_on_colliders(cols: &[Collider2], ids: &[i32], p: Vec2) -> Vec2 {
+    let mut best: Option<(f32, Vec2)> = None;
+    for q in cols.iter().filter(|c| ids.contains(&c.id)).flat_map(|c| &c.prims) {
+        let d = distance(p, q);
+        if d <= 0. { return p; }
+        if d.is_finite() && best.is_none_or(|b| d < b.0) {
+            best = Some((d, closest_point(p, q)));
+        }
+    }
+    // The managed contract also returns the input for a disabled collider.
+    best.map_or(p, |b| b.1)
+}
+
 pub(super) fn overlap(cols: &[Collider2], f: &Filter, shape: &Prim, skip: Option<i32>) -> Vec<i32> {
-    cols.iter()
-        .filter(|c| f.accepts(c) && Some(c.id) != skip)
-        .filter(|c| prims_separation(std::slice::from_ref(shape), &c.prims).is_some_and(|s| s.0 <= 0.0))
-        .map(|c| c.id)
-        .collect()
+    overlap_targets(cols, f, |c| {
+        Some(c.id) != skip && match shape {
+            Prim::Capsule(a, b, r) if a == b && *r == 0. => contains_point(c, *a),
+            _ => prims_separation(std::slice::from_ref(shape), &c.prims).is_some_and(|s| s.0 <= 0.0),
+        }
+    })
 }
 
 /// Conservative-advancement sweep of `shape` along `dir` up to `max`.
 pub(super) fn sweep(cols: &[Collider2], f: &Filter, shape: &Prim, dir: Vec2, max: f32) -> Vec<Hit2> {
+    sweep_targets(cols.iter(), f, shape, dir, max)
+}
+
+fn sweep_targets<'a>(cols: impl Iterator<Item = &'a Collider2>, f: &Filter, shape: &Prim, dir: Vec2, max: f32) -> Vec<Hit2> {
     let len = dir.length();
     if len < 1e-12 {
         let mut hits: Vec<(f32, Hit2)> = cols
-            .iter()
             .filter(|c| f.accepts(c))
             .filter_map(|c| {
-                let (sep, _, pb, n) = prims_separation(std::slice::from_ref(shape), &c.prims)?;
+                let (sep, _, pb, n) = c.prims.iter().filter_map(|p| separation(shape, p))
+                    .filter(|(_, _, _, n)| f.accepts_normal(-*n))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))?;
                 (sep <= EPSILON).then(|| {
                     (
                         c.z,
@@ -180,24 +207,31 @@ pub(super) fn sweep(cols: &[Collider2], f: &Filter, shape: &Prim, dir: Vec2, max
         return hits.into_iter().map(|(_, h)| h).collect();
     }
     let d = dir / len;
-    let max = if max.is_finite() { max } else { 1e6 };
     let mut hits = Vec::new();
-    for c in cols.iter().filter(|c| f.accepts(c)) {
-        let mut t = 0.0f32;
-        for _ in 0..128 {
-            let moved = translated(shape, d * t);
-            let Some((sep, pa, pb, n)) = prims_separation(std::slice::from_ref(&moved), &c.prims) else { break };
-            if sep <= EPSILON {
-                let centre = centroid(&moved);
-                let _ = pa;
-                hits.push(Hit2 { collider: c.id, point: pb, normal: -n, centroid: centre, distance: t, fraction: t / max.max(1e-12) });
-                break;
-            }
-            t += sep;
-            if t > max {
-                break;
+    for c in cols.filter(|c| f.accepts(c)) {
+        // Filter each fixture before choosing the closest result. A rejected
+        // edge cannot hide an accepted face of the same composite collider.
+        let mut best: Option<Hit2> = None;
+        for target in &c.prims {
+            let mut t = 0.0f32;
+            for _ in 0..128 {
+                let moved = translated(shape, d * t);
+                let Some((sep, _, point, n)) = separation(&moved, target) else { break };
+                if sep <= EPSILON {
+                    let normal = if t == 0. && sep < 0. { -d } else { -n };
+                    if f.accepts_normal(normal) && best.as_ref().is_none_or(|b| t < b.distance) {
+                        let fraction = if max < f32::MAX { t / max.max(1e-12) } else { t };
+                        best = Some(Hit2 { collider: c.id, point, normal, centroid: centroid(&moved), distance: t, fraction });
+                    }
+                    break;
+                }
+                t += sep;
+                if !t.is_finite() || t > max || best.as_ref().is_some_and(|b| t >= b.distance) {
+                    break;
+                }
             }
         }
+        hits.extend(best);
     }
     hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
     hits
@@ -248,11 +282,15 @@ enum Out {
     Buffer,
     /// Caller List (count returned).
     List,
+    /// A `PhysicsBuffer2D` taken from the allocator operand (6000.5+).
+    Native,
 }
 
 enum Query {
+    Ray(Vec2, Vec2, f32, Filter),
     Cast(Prim, Vec2, f32, Filter),
-    Overlap(Prim, Filter, Option<i32>),
+    Overlap(Prim, Filter),
+    OverlapCollider(i32, Filter),
     Ray3(Vec3, Vec3, f32, i32),
 }
 
@@ -265,10 +303,10 @@ fn collider_shape(cols: &[Collider2], id: i32) -> Option<&Collider2> {
 fn parse(e: &Engine, vm: &mut Runtime, shape: Shape, overlap_query: bool, a: &[Value]) -> R<(Query, usize)> {
     let v2 = |vm: &mut Runtime, v: &Value| e.layouts.vec2(vm, v);
     Ok(match shape {
-        Shape::Ray => (Query::Cast(Prim::Capsule(v2(vm, &a[0])?, v2(vm, &a[0])?, 0.0), v2(vm, &a[1])?, f32_arg(&a[2])?, filter(e, vm, &a[3])?), 4),
+        Shape::Ray => (Query::Ray(v2(vm, &a[0])?, v2(vm, &a[1])?, f32_arg(&a[2])?, filter(e, vm, &a[3])?), 4),
         Shape::Line => {
             let (s, t) = (v2(vm, &a[0])?, v2(vm, &a[1])?);
-            (Query::Cast(Prim::Capsule(s, s, 0.0), t - s, (t - s).length(), filter(e, vm, &a[2])?), 3)
+            (Query::Ray(s, t - s, (t - s).length(), filter(e, vm, &a[2])?), 3)
         }
         Shape::Circle if !overlap_query => {
             let o = v2(vm, &a[0])?;
@@ -276,36 +314,31 @@ fn parse(e: &Engine, vm: &mut Runtime, shape: Shape, overlap_query: bool, a: &[V
         }
         Shape::Circle => {
             let o = v2(vm, &a[0])?;
-            (Query::Overlap(Prim::Capsule(o, o, f32_arg(&a[1])?), filter(e, vm, &a[2])?, None), 3)
+            (Query::Overlap(Prim::Capsule(o, o, f32_arg(&a[1])?), filter(e, vm, &a[2])?), 3)
         }
         Shape::Box if !overlap_query => {
             let b = rotated_box(v2(vm, &a[0])?, v2(vm, &a[1])?, f32_arg(&a[2])?);
             (Query::Cast(b, v2(vm, &a[3])?, f32_arg(&a[4])?, filter(e, vm, &a[5])?), 6)
         }
-        Shape::Box => (Query::Overlap(rotated_box(v2(vm, &a[0])?, v2(vm, &a[1])?, f32_arg(&a[2])?), filter(e, vm, &a[3])?, None), 4),
+        Shape::Box => (Query::Overlap(rotated_box(v2(vm, &a[0])?, v2(vm, &a[1])?, f32_arg(&a[2])?), filter(e, vm, &a[3])?), 4),
         Shape::Capsule if !overlap_query => {
             let c = capsule(v2(vm, &a[0])?, v2(vm, &a[1])?, a[2].as_i32()?, f32_arg(&a[3])?);
             (Query::Cast(c, v2(vm, &a[4])?, f32_arg(&a[5])?, filter(e, vm, &a[6])?), 7)
         }
-        Shape::Capsule => (Query::Overlap(capsule(v2(vm, &a[0])?, v2(vm, &a[1])?, a[2].as_i32()?, f32_arg(&a[3])?), filter(e, vm, &a[4])?, None), 5),
+        Shape::Capsule => (Query::Overlap(capsule(v2(vm, &a[0])?, v2(vm, &a[1])?, a[2].as_i32()?, f32_arg(&a[3])?), filter(e, vm, &a[4])?), 5),
         Shape::Point => {
             let p = v2(vm, &a[0])?;
-            (Query::Overlap(Prim::Capsule(p, p, 0.0), filter(e, vm, &a[1])?, None), 2)
+            (Query::Overlap(Prim::Capsule(p, p, 0.0), filter(e, vm, &a[1])?), 2)
         }
         Shape::Area => {
             let (p, q) = (v2(vm, &a[0])?, v2(vm, &a[1])?);
             let (lo, hi) = (p.min(q), p.max(q));
             let poly = Prim::Poly(vec![lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]);
-            (Query::Overlap(poly, filter(e, vm, &a[2])?, None), 3)
+            (Query::Overlap(poly, filter(e, vm, &a[2])?), 3)
         }
         Shape::Collider => {
             let id = e.world()?.id(&a[0])?;
-            let cols = colliders(e)?;
-            let prims = collider_shape(&cols, id).map(|c| c.prims.clone()).unwrap_or_default();
-            // The collider's primitives as one query: overlap any of them.
-            let f = filter(e, vm, &a[1])?;
-            let shape = prims.into_iter().next().unwrap_or(Prim::Poly(Vec::new()));
-            (Query::Overlap(shape, f, Some(id)), 2)
+            (Query::OverlapCollider(id, filter(e, vm, &a[1])?), 2)
         }
         Shape::RayIntersection => {
             let (o, d) = (e.layouts.vec3(vm, &a[0])?, e.layouts.vec3(vm, &a[1])?);
@@ -314,34 +347,21 @@ fn parse(e: &Engine, vm: &mut Runtime, shape: Shape, overlap_query: bool, a: &[V
     })
 }
 
-fn run_query(e: &Engine, vm: &mut Runtime, shape: Shape, out: Out, a: &[Value]) -> R<Option<Value>> {
-    let overlap_query = matches!(shape, Shape::Point | Shape::Area | Shape::Collider) || OVERLAP.with(|o| o.get());
+fn run_query(e: &Engine, vm: &mut Runtime, shape: Shape, overlap_query: bool, out: Out, a: &[Value]) -> R<Option<Value>> {
     let (query, next) = parse(e, vm, shape, overlap_query, a)?;
     let cols = colliders(e)?;
     match query {
-        Query::Overlap(prim, f, skip) => {
-            // OverlapCollider tests every primitive of the collider.
-            let ids = if let (Shape::Collider, Some(me)) = (shape, skip) {
-                let prims = collider_shape(&cols, me).map(|c| c.prims.clone()).unwrap_or_default();
-                let mut ids: Vec<i32> = Vec::new();
-                for p in &prims {
-                    for id in overlap(&cols, &f, p, skip) {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                    }
-                }
-                ids
-            } else {
-                overlap(&cols, &f, &prim, skip)
-            };
-            let values: Vec<Value> = { let w = e.world()?; ids.iter().map(|&id| w.wrapper(id)).collect::<R<Vec<_>>>()? };
-            match out {
-                Out::First => Ok(Some(values.into_iter().next().unwrap_or(Value::Null))),
-                Out::All => array(e, vm, "UnityEngine.Collider2D", values),
-                Out::Buffer => fill_buffer(vm, &crate::native::math::deref(vm, &a[next])?, values),
-                Out::List => list(vm, &a[next], values),
-            }
+        Query::Overlap(prim, f) => {
+            let ids = overlap(&cols, &f, &prim, None);
+            overlaps_out(e, vm, out, &ids, a.get(next))
+        }
+        Query::OverlapCollider(id, f) => {
+            let ids = overlap_of(&cols, &[id], &f);
+            overlaps_out(e, vm, out, &ids, a.get(next))
+        }
+        Query::Ray(origin, dir, max, f) => {
+            let hits = scene_ray(e, &cols, &f, origin, dir, max)?;
+            hits_out(e, vm, out, hits, a.get(next))
         }
         Query::Cast(prim, dir, max, f) => {
             let hits = sweep(&cols, &f, &prim, dir, max);
@@ -351,6 +371,20 @@ fn run_query(e: &Engine, vm: &mut Runtime, shape: Shape, out: Out, a: &[Value]) 
             let hits = ray_intersection(e, &cols, o, d, max, mask)?;
             hits_out(e, vm, out, hits, a.get(next))
         }
+    }
+}
+
+fn overlaps_out(e: &Engine, vm: &mut Runtime, out: Out, ids: &[i32], target: Option<&Value>) -> R<Option<Value>> {
+    let target = || target.ok_or_else(|| host("Physics2D overlap output"));
+    match out {
+        Out::First => match ids.first() {
+            Some(&id) => Ok(Some(e.world()?.wrapper(id)?)),
+            None => Ok(Some(Value::Null)),
+        },
+        Out::All => array(e, vm, "UnityEngine.Collider2D", collider_values(e, ids)?),
+        Out::Buffer => fill_colliders(e, vm, target()?, ids),
+        Out::List => list(vm, target()?, collider_values(e, ids)?),
+        Out::Native => collider_buffer(e, vm, target()?, ids),
     }
 }
 
@@ -365,91 +399,114 @@ fn hits_out(e: &Engine, vm: &mut Runtime, out: Out, hits: Vec<Hit2>, target: Opt
             let values = hits.iter().map(|h| hit_value(e, vm, Some(h))).collect::<R<Vec<_>>>()?;
             array(e, vm, HIT, values)
         }
-        Out::Buffer => {
-            let values = hits.iter().map(|h| hit_value(e, vm, Some(h))).collect::<R<Vec<_>>>()?;
-            let t = crate::native::math::deref(vm, target.ok_or_else(|| host("Physics2D result buffer"))?)?;
-            fill_buffer(vm, &t, values)
-        }
+        Out::Buffer => fill_hits(e, vm, target.ok_or_else(|| host("Physics2D result buffer"))?, &hits),
         Out::List => {
             let values = hits.iter().map(|h| hit_value(e, vm, Some(h))).collect::<R<Vec<_>>>()?;
             list(vm, target.ok_or_else(|| host("Physics2D result list"))?, values)
         }
+        Out::Native => {
+            let values = hits.iter().map(|h| hit_value(e, vm, Some(h))).collect::<R<Vec<_>>>()?;
+            buffer(e, vm, target.ok_or_else(|| host("Physics2D allocator"))?, HIT, values)
+        }
     }
+}
+
+/// The values in memory of `allocator`, which the caller disposes.
+fn buffer(e: &Engine, vm: &mut Runtime, allocator: &Value, element: &str, values: Vec<Value>) -> R<Option<Value>> {
+    let ty = e.managed_type(vm, element)?;
+    // The 6000.4 ABI used the low-level nested type before the buffer
+    // moved to PhysicsScripting2D. Both have pointer, size and allocator.
+    let output = if e.managed_type_if_loaded(vm, "UnityEngine.PhysicsScripting2D+PhysicsBuffer2D")?.is_some() {
+        "UnityEngine.PhysicsScripting2D+PhysicsBuffer2D"
+    } else {
+        "UnityEngine.LowLevelPhysics2D.PhysicsLowLevelScripting2D+PhysicsBuffer"
+    };
+    let size = vm.unmanaged_size(&ty)?.ok_or_else(|| host("Physics2D buffer element"))?;
+    let mut address = Value::NativeInt(0);
+    if !values.is_empty() {
+        let mut bytes = Vec::with_capacity(size * values.len());
+        for v in &values {
+            bytes.extend(vm.native_value_image(&ty, v)?);
+        }
+        address = crate::native::bind::collections::malloc(e, vm, &[Value::I64(bytes.len() as i64), Value::I32(16), allocator.clone()])?
+            .filter(|p| p.as_native_int().is_ok_and(|p| p != 0))
+            .ok_or_else(|| host("Physics2D results need a valid allocator"))?;
+        vm.write_native(address.as_native_int()? as usize, &bytes)?;
+    }
+    crate::native::bind::physics::named(e, vm, output, &[
+        ("m_Buffer", address),
+        ("m_Size", Value::I32(values.len() as i32)),
+        ("m_Allocator", allocator.clone()),
+    ])
+    .map(Some)
+}
+
+/// Colliders travel as entity ids in native results.
+fn collider_buffer(e: &Engine, vm: &mut Runtime, allocator: &Value, ids: &[i32]) -> R<Option<Value>> {
+    const ID: &str = "UnityEngine.EntityId";
+    let ty = e.managed_type(vm, ID)?;
+    let values = ids.iter().map(|&id| crate::native::bind::entity_ids::encode(vm, &ty, id)).collect::<R<Vec<_>>>()?;
+    buffer(e, vm, allocator, ID, values)
+}
+
+fn null_argument(name: &str) -> crysirror_dotnet::clr::Error {
+    crysirror_dotnet::clr::Error::Managed {
+        type_name: "System.ArgumentNullException".into(),
+        message: name.into(),
+        stack_trace: Vec::new(),
+    }
+}
+
+// The older [Out] NonAlloc array and a later [NotNull] array are both
+// T[] at the injection boundary. Inspect the declaration carrying the
+// annotation only on a null call. Zero-length arrays are valid in either ABI.
+fn validate_results(vm: &Runtime, e: &Engine, owner: &str, name: &str, arity: usize, target: &Value) -> R<()> {
+    validate_argument(vm, e, owner, name, arity, arity, target)
+}
+
+fn validate_argument(vm: &Runtime, e: &Engine, owner: &str, name: &str, arity: usize, sequence: usize, target: &Value) -> R<()> {
+    if !target.is_null() { return Ok(()); }
+    let Some(name) = name.strip_suffix("_Injected") else { return Ok(()) };
+    let ty = e.managed_type(vm, owner)?;
+    let method = vm.find_method(ty.assembly, owner, name, arity)?;
+    let asm = vm.assembly(ty.assembly)?;
+    if let Some(param) = asm.params.iter().find(|p| p.method == method.token && usize::from(p.sequence) == sequence)
+        && asm.has_custom_attribute(param.token, "UnityEngine.Bindings.NotNullAttribute")?
+    {
+        return Err(null_argument(&param.name));
+    }
+    Ok(())
 }
 
 fn list(vm: &mut Runtime, target: &Value, values: Vec<Value>) -> R<Option<Value>> {
     let n = values.len() as i32;
-    if let Value::Object(l) = target {
-        vm.list_assign(*l, values)?;
+    match target {
+        Value::Object(l) => vm.list_assign(*l, values)?,
+        Value::Null => return Err(null_argument("results")),
+        _ => return Err(host("Physics2D expected a managed results list")),
     }
     Ok(Some(Value::I32(n)))
 }
 
-thread_local! {
-    /// Whether the query being parsed is an overlap (circle/box/capsule
-    /// shapes have both overlap and cast forms).
-    static OVERLAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+// Effectors test geometry while preparing the *next* step. Script-facing
+// IsTouching and GetContacts use the previous solved step instead.
+pub(super) fn touching(x: &Collider2, y: &Collider2) -> bool {
+    x.id != y.id && x.prims.iter().any(|a| y.prims.iter().any(|b| separation(a, b).is_some_and(|s| s.0 <= CONTACT_OFFSET)))
 }
 
-/// One point at the closest features of two touching colliders.
-fn contact(e: &Engine, vm: &mut Runtime, x: &Collider2, y: &Collider2) -> R<Option<Value>> {
-    let Some((sep, pa, _, n)) = prims_separation(&x.prims, &y.prims) else { return Ok(None) };
-    if sep > CONTACT_OFFSET {
-        return Ok(None);
-    }
-    Ok(Some(fill(e, vm, "UnityEngine.ContactPoint2D", vec![
-        ("m_Point", Field::Vec2(pa)),
-        ("m_Normal", Field::Vec2(-n)),
-        ("m_RelativeVelocity", Field::Vec2(Vec2::ZERO)),
-        ("m_Separation", Field::F32(sep)),
-        ("m_NormalImpulse", Field::F32(0.0)),
-        ("m_TangentImpulse", Field::F32(0.0)),
-        ("m_Collider", Field::Object(Some(x.id))),
-        ("m_OtherCollider", Field::Object(Some(y.id))),
-        ("m_Rigidbody", Field::Object(x.body)),
-        ("m_OtherRigidbody", Field::Object(y.body)),
-        ("m_Enabled", Field::Bool(true)),
-    ])?))
+// Queries see solver-disabled contacts. GetIgnoreCollision instead reports
+// only the script's explicit IgnoreCollision setting, never a one-way pass.
+fn ignored(e: &Engine, a: i32, b: i32) -> R<bool> {
+    Ok(sim(e)?.as_ref().is_some_and(|s| s.ignored.contains(&(a.min(b), a.max(b)))))
 }
 
-fn touching(x: &Collider2, y: &Collider2) -> bool {
-    x.id != y.id && prims_separation(&x.prims, &y.prims).is_some_and(|s| s.0 <= CONTACT_OFFSET)
+fn contact_disabled(e: &Engine, a: i32, b: i32) -> R<bool> {
+    Ok(sim(e)?.as_ref().is_some_and(|s| s.world.pair_ignored(a as u32, b as u32)))
 }
 
-fn ignored(_e: &Engine, a: i32, b: i32) -> R<bool> {
-    let key = (a.min(b), a.max(b));
-    Ok(state()?.ignored.contains(&key))
-}
-
-#[derive(Default)]
-struct State {
-    ignored: std::collections::HashSet<(i32, i32)>,
-}
-
-fn state() -> R<MutexGuard<'static, State>> {
-    static STATE: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
-    STATE.get_or_init(Default::default).lock().map_err(|_| host("Physics2D query state lock"))
-}
-
-/// Contacts (or touching colliders) of the colliders `mine` against all
-/// others accepted by `f`.
-fn contacts(e: &Engine, vm: &mut Runtime, mine: &[i32], f: Option<&Filter>, colliders_only: bool) -> R<Vec<Value>> {
-    let cols = colliders(e)?;
-    let mut out = Vec::new();
-    for x in cols.iter().filter(|c| mine.contains(&c.id)) {
-        for y in cols.iter().filter(|y| !mine.contains(&y.id) && f.is_none_or(|f| f.accepts(y))) {
-            if !touching(x, y) || ignored(e, x.id, y.id)? {
-                continue;
-            }
-            if colliders_only {
-                out.push(e.world()?.wrapper(y.id)?);
-            } else if let Some(c) = contact(e, vm, x, y)? {
-                out.push(c);
-            }
-        }
-    }
-    Ok(out)
-}
+#[path = "contact_queries.rs"]
+mod contact_queries;
+use contact_queries::{contacts, touch_any};
 
 fn body_colliders(e: &Engine, body: i32) -> R<Vec<i32>> {
     Ok(colliders(e)?.iter().filter(|c| c.body == Some(body)).map(|c| c.id).collect())
@@ -457,6 +514,11 @@ fn body_colliders(e: &Engine, body: i32) -> R<Vec<i32>> {
 
 #[path = "modern_space.rs"]
 mod modern_space;
+#[path = "composited.rs"]
+mod composited;
+pub(super) use composited::apply_composites;
+#[path = "release2023.rs"]
+mod release2023;
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     modern_space::install(vm, e);
@@ -556,14 +618,37 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         (S2, "GetRayIntersection_Internal_Injected", 6, Shape::RayIntersection, false, Out::First, true),
         (S2, "GetRayIntersectionArray_Internal_Injected", 6, Shape::RayIntersection, false, Out::Buffer, true),
         (S2, "GetRayIntersectionList_Internal_Injected", 6, Shape::RayIntersection, false, Out::List, true),
+        // 2018.3 forms.
+        (S2, "RaycastNonAlloc_Internal_Injected", 6, Shape::Ray, false, Out::Buffer, true),
+        (S2, "LinecastNonAlloc_Internal_Injected", 5, Shape::Line, false, Out::Buffer, true),
+        (S2, "CircleCastNonAlloc_Internal_Injected", 7, Shape::Circle, false, Out::Buffer, true),
+        (S2, "BoxCastNonAlloc_Internal_Injected", 8, Shape::Box, false, Out::Buffer, true),
+        (S2, "CapsuleCastNonAlloc_Internal_Injected", 9, Shape::Capsule, false, Out::Buffer, true),
+        (S2, "OverlapPointNonAlloc_Internal_Injected", 4, Shape::Point, true, Out::Buffer, true),
+        (S2, "OverlapCircleNonAlloc_Internal_Injected", 5, Shape::Circle, true, Out::Buffer, true),
+        (S2, "OverlapBoxNonAlloc_Internal_Injected", 6, Shape::Box, true, Out::Buffer, true),
+        (S2, "OverlapCapsuleNonAlloc_Internal_Injected", 7, Shape::Capsule, true, Out::Buffer, true),
+        (S2, "GetRayIntersectionNonAlloc_Internal_Injected", 6, Shape::RayIntersection, false, Out::Buffer, true),
+        (S2, "OverlapCollider_Internal_Injected", 3, Shape::Collider, true, Out::Buffer, false),
+        // 6000.5 forms returning native memory.
+        (S2, "RaycastNativeArray_Internal", 6, Shape::Ray, false, Out::Native, true),
+        (S2, "LinecastNativeArray_Internal", 5, Shape::Line, false, Out::Native, true),
+        (S2, "CircleCastNativeArray_Internal", 7, Shape::Circle, false, Out::Native, true),
+        (S2, "BoxCastNativeArray_Internal", 8, Shape::Box, false, Out::Native, true),
+        (S2, "CapsuleCastNativeArray_Internal", 9, Shape::Capsule, false, Out::Native, true),
+        (S2, "GetRayIntersectionNativeArray_Internal", 6, Shape::RayIntersection, false, Out::Native, true),
+        (S2, "OverlapPointPhysicsBuffer_Internal", 4, Shape::Point, true, Out::Native, true),
+        (S2, "OverlapCirclePhysicsBuffer_Internal", 5, Shape::Circle, true, Out::Native, true),
+        (S2, "OverlapBoxPhysicsBuffer_Internal", 6, Shape::Box, true, Out::Native, true),
+        (S2, "OverlapCapsulePhysicsBuffer_Internal", 7, Shape::Capsule, true, Out::Native, true),
+        (S2, "OverlapColliderPhysicsBuffer_Internal", 3, Shape::Collider, true, Out::Native, false),
     ];
     for &(owner, name, arity, shape, overlap_form, out, scene) in table {
         on(vm, e, owner, &[name], arity, true, move |e, vm, a| {
-            let a = &a[usize::from(scene)..];
-            OVERLAP.with(|o| o.set(overlap_form));
-            let r = run_query(e, vm, shape, out, a);
-            OVERLAP.with(|o| o.set(false));
-            r
+            if out == Out::Buffer {
+                validate_results(vm, e, owner, name, arity, &a[arity - 1])?;
+            }
+            run_query(e, vm, shape, overlap_form, out, &a[usize::from(scene)..])
         });
     }
     // 2017 3D-ray forms take a Ray struct: (ray, distance, mask, out hit) and
@@ -603,16 +688,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let closest = |e: &Engine, vm: &mut Runtime, p: &Value, ids: Vec<i32>, out: &Value| -> R<Option<Value>> {
         let p = e.layouts.vec2(vm, p)?;
         let cols = colliders(e)?;
-        let mut best: Option<(f32, Vec2)> = None;
-        for c in cols.iter().filter(|c| ids.contains(&c.id)) {
-            for q in &c.prims {
-                let (d, point) = if distance(p, q) <= 0.0 { (0.0, p) } else { let x = closest_point(p, q); (p.distance(x), x) };
-                if best.is_none_or(|b| d < b.0) {
-                    best = Some((d, point));
-                }
-            }
-        }
-        e.layouts.put_vec2(vm, out, best.map_or(p, |b| b.1))?;
+        e.layouts.put_vec2(vm, out, closest_on_colliders(&cols, &ids, p))?;
         Ok(None)
     };
     on(vm, e, P2, &["ClosestPoint_Collider_Injected"], 3, true, move |e, vm, a| {
@@ -626,36 +702,23 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
 
     // ---- Touching and contacts ----
-    let touch = |e: &Engine, x: i32, y: Option<i32>, f: Option<&Filter>, mask: Option<i32>| -> R<bool> {
-        let cols = colliders(e)?;
-        let Some(cx) = collider_shape(&cols, x) else { return Ok(false) };
-        for cy in cols.iter().filter(|c| y.is_none_or(|y| c.id == y)) {
-            if f.is_some_and(|f| !f.accepts(cy)) || mask.is_some_and(|m| m & (1 << cy.layer) == 0) {
-                continue;
-            }
-            if touching(cx, cy) && !ignored(e, cx.id, cy.id)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
     on(vm, e, P2, &["IsTouching"], 2, true, move |e, _, a| {
         let (x, y) = { let w = e.world()?; (w.id(&a[0])?, w.id(&a[1])?) };
-        Ok(boolean(touch(e, x, Some(y), None, None)?))
+        Ok(boolean(touch_any(e, &[x], Some(y), None, None)?))
     });
     on(vm, e, P2, &["IsTouching_TwoCollidersWithFilter_Injected"], 3, true, move |e, vm, a| {
         let (x, y) = { let w = e.world()?; (w.id(&a[0])?, w.id(&a[1])?) };
         let f = filter(e, vm, &a[2])?;
-        Ok(boolean(touch(e, x, Some(y), Some(&f), None)?))
+        Ok(boolean(touch_any(e, &[x], Some(y), Some(&f), None)?))
     });
     on(vm, e, P2, &["IsTouching_SingleColliderWithFilter_Injected"], 2, true, move |e, vm, a| {
         let x = e.world()?.id(&a[0])?;
         let f = filter(e, vm, &a[1])?;
-        Ok(boolean(touch(e, x, None, Some(&f), None)?))
+        Ok(boolean(touch_any(e, &[x], None, Some(&f), None)?))
     });
     on(vm, e, P2, &["IsTouchingLayers"], 2, true, move |e, _, a| {
         let x = e.world()?.id(&a[0])?;
-        Ok(boolean(touch(e, x, None, None, Some(a[1].as_i32()?))?))
+        Ok(boolean(touch_any(e, &[x], None, None, Some(a[1].as_i32()?))?))
     });
     // Contact queries: (owner, filter, results) for colliders and bodies;
     // `Collider` variants pair two colliders.
@@ -669,42 +732,78 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         (&["GetRigidbodyContactsCollidersOnly_Injected", "GetRigidbodyContactsCollidersOnlyArray_Injected", "INTERNAL_CALL_GetRigidbodyContactsCollidersOnly"], true, true, false),
         (&["GetRigidbodyContactsCollidersOnlyList_Injected"], true, true, true),
     ] {
-        on(vm, e, P2, names, 3, true, move |e, vm, a| {
+        for &name in names {
+            on(vm, e, P2, &[name], 3, true, move |e, vm, a| {
+                validate_argument(vm, e, P2, name, 3, 1, &a[0])?;
+                validate_results(vm, e, P2, name, 3, &a[2])?;
+                let id = e.world()?.id(&a[0])?;
+                let mine = if body { body_colliders(e, id)? } else { vec![id] };
+                let f = filter(e, vm, &a[1])?;
+                let values = contacts(e, vm, &mine, None, &f, colliders_only)?;
+                if list_out { list(vm, &a[2], values) } else { fill_buffer(vm, &a[2], values) }
+            });
+        }
+    }
+    for (name, list_out) in [
+        ("GetColliderColliderContacts_Injected", false),
+        ("GetColliderColliderContactsArray_Injected", false),
+        ("INTERNAL_CALL_GetColliderColliderContacts", false),
+        ("GetColliderColliderContactsList_Injected", true),
+    ] {
+        on(vm, e, P2, &[name], 4, true, move |e, vm, a| {
+            validate_argument(vm, e, P2, name, 4, 1, &a[0])?;
+            validate_argument(vm, e, P2, name, 4, 2, &a[1])?;
+            validate_results(vm, e, P2, name, 4, &a[3])?;
+            let (x, y) = { let w = e.world()?; (w.id(&a[0])?, w.id(&a[1])?) };
+            let f = filter(e, vm, &a[2])?;
+            let values = contacts(e, vm, &[x], Some(y), &f, false)?;
+            if list_out { list(vm, &a[3], values) } else { fill_buffer(vm, &a[3], values) }
+        });
+    }
+
+    for (name, body, colliders_only) in [
+        ("GetColliderContactsPhysicsBuffer", false, false),
+        ("GetColliderContactsCollidersOnlyPhysicsBuffer", false, true),
+        ("GetRigidbodyContactsPhysicsBuffer", true, false),
+        ("GetRigidbodyContactsCollidersOnlyPhysicsBuffer", true, true),
+    ] {
+        on(vm, e, P2, &[name], 3, true, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
             let mine = if body { body_colliders(e, id)? } else { vec![id] };
             let f = filter(e, vm, &a[1])?;
-            let values = contacts(e, vm, &mine, Some(&f), colliders_only)?;
-            if list_out { list(vm, &a[2], values) } else { fill_buffer(vm, &crate::native::math::deref(vm, &a[2])?, values) }
-        });
-    }
-    for (names, list_out) in [(&["GetColliderColliderContacts_Injected", "GetColliderColliderContactsArray_Injected", "INTERNAL_CALL_GetColliderColliderContacts"][..], false), (&["GetColliderColliderContactsList_Injected"], true)] {
-        on(vm, e, P2, names, 4, true, move |e, vm, a| {
-            let (x, y) = { let w = e.world()?; (w.id(&a[0])?, w.id(&a[1])?) };
-            let f = filter(e, vm, &a[2])?;
-            let cols = colliders(e)?;
-            let mut values = Vec::new();
-            if let (Some(cx), Some(cy)) = (collider_shape(&cols, x), collider_shape(&cols, y))
-                && f.accepts(cy)
-                && touching(cx, cy)
-                && !ignored(e, x, y)?
-                && let Some(c) = contact(e, vm, cx, cy)?
-            {
-                values.push(c);
+            let values = contacts(e, vm, &mine, None, &f, colliders_only)?;
+            if !colliders_only {
+                return buffer(e, vm, &a[2], CONTACT, values);
             }
-            if list_out { list(vm, &a[3], values) } else { fill_buffer(vm, &crate::native::math::deref(vm, &a[3])?, values) }
+            let ids = { let w = e.world()?; values.iter().map(|v| w.id(v)).collect::<R<Vec<_>>>()? };
+            collider_buffer(e, vm, &a[2], &ids)
         });
     }
+    on(vm, e, P2, &["GetColliderColliderContactsPhysicsBuffer"], 4, true, |e, vm, a| {
+        let (x, y) = { let w = e.world()?; (w.id(&a[0])?, w.id(&a[1])?) };
+        let f = filter(e, vm, &a[2])?;
+        let values = contacts(e, vm, &[x], Some(y), &f, false)?;
+        buffer(e, vm, &a[3], CONTACT, values)
+    });
 
     // ---- Collision pairs and layers ----
     on(vm, e, P2, &["IgnoreCollision"], 3, true, |e, _, a| {
         let (x, y) = { let w = e.world()?; (w.id(&a[0])?, w.id(&a[1])?) };
         let key = (x.min(y), x.max(y));
-        let mut s = state()?;
+        let mut slot = sim(e)?;
+        let dt = e.clock()?.fixed_delta;
+        let s = prepare(&mut slot, e, dt, false)?;
+        {
+            let w = e.world()?;
+            if !active_collider(&w, x) || !active_collider(&w, y) { return Ok(None); }
+        }
         if bool_arg(&a[2])? { s.ignored.insert(key); } else { s.ignored.remove(&key); }
+        s.world.set_pair_ignored(x as u32, y as u32, s.ignored.contains(&key) || s.passes.contains_key(&key));
         Ok(None)
     });
     on(vm, e, P2, &["GetIgnoreCollision"], 2, true, |e, _, a| {
         let (x, y) = { let w = e.world()?; (w.id(&a[0])?, w.id(&a[1])?) };
+        clear_inactive_pairs(e)?;
         Ok(boolean(ignored(e, x, y)?))
     });
     on(vm, e, P2, &["GetLayerCollisionMask_Internal"], 1, true, |e, _, a| {
@@ -745,12 +844,12 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
 
     // ---- Simulation ----
-    on(vm, e, P2, &["Simulate"], 1, true, |e, _, a| {
-        simulate(e, f32_arg(&a[0])?)?;
+    on(vm, e, P2, &["Simulate"], 1, true, |e, vm, a| {
+        simulate(e, vm, f32_arg(&a[0])?)?;
         Ok(boolean(true))
     });
-    on(vm, e, P2, &["Simulate_Internal_Injected"], 2, true, |e, _, a| {
-        simulate(e, f32_arg(&a[1])?)?;
+    on(vm, e, P2, &["Simulate_Internal_Injected"], 2, true, |e, vm, a| {
+        simulate(e, vm, f32_arg(&a[1])?)?;
         Ok(boolean(true))
     });
     // Queries read collider transforms directly and simulation syncs on
@@ -761,7 +860,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // managed extension validates the Scene first and checks IsValid on
     // the returned physics scene. No independent local worlds here.
     on(vm, e, "UnityEngine.PhysicsSceneExtensions2D", &["GetPhysicsScene_Internal_Injected"], 2, true, |e, vm, a| {
-        let handle = member(vm, &a[0], "m_Handle")?.as_i32()?;
+        let handle = member(vm, &a[0], "m_Handle")?;
+        let handle = crate::native::bind::entity_ids::decode(vm, &handle)?;
         if e.world()?.scene(handle).is_none() {
             return Err(host("PhysicsScene2D lookup requires a live scene"));
         }
@@ -789,21 +889,37 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(boolean(colliders(e)?.is_empty()))
     });
     install_components(vm, e);
+    contact_queries::install_legacy(vm, e);
+    release2023::install(vm, e);
+    composited::install(vm, e);
 }
 
 /// Sweep every primitive of `mine` along `dir`, skipping `mine` (and, with
 /// `siblings`, every collider on the same body); hits nearest first.
 fn self_cast(cols: &[Collider2], mine: &[i32], f: &Filter, dir: Vec2, max: f32, siblings: bool) -> Vec<Hit2> {
-    let bodies: Vec<Option<i32>> = cols.iter().filter(|c| mine.contains(&c.id)).map(|c| c.body).collect();
-    let others: Vec<Collider2> = cols
-        .iter()
-        .filter(|c| !mine.contains(&c.id) && !(siblings && c.body.is_some() && bodies.contains(&c.body)))
-        .map(|c| Collider2 { id: c.id, body: c.body, layer: c.layer, trigger: c.trigger, z: c.z, prims: c.prims.clone() })
-        .collect();
+    self_cast_with_pairs(cols, mine, f, dir, max, siblings, None)
+}
+
+fn self_cast_with_pairs(
+    cols: &[Collider2],
+    mine: &[i32],
+    f: &Filter,
+    dir: Vec2,
+    max: f32,
+    siblings: bool,
+    ignored_pairs: Option<&std::collections::BTreeSet<(i32, i32)>>,
+) -> Vec<Hit2> {
     let mut best: Vec<Hit2> = Vec::new();
     for c in cols.iter().filter(|c| mine.contains(&c.id)) {
+        // IgnoreCollision is pairwise. Another fixture on the same body can
+        // still reach a target ignored by the nearest source fixture.
+        let targets = cols.iter().filter(|other| {
+            !mine.contains(&other.id)
+                && !(siblings && c.body.is_some() && c.body == other.body)
+                && !ignored_pairs.is_some_and(|pairs| pairs.contains(&(c.id.min(other.id), c.id.max(other.id))))
+        });
         for p in &c.prims {
-            for h in sweep(&others, f, p, dir, max) {
+            for h in sweep_targets(targets.clone(), f, p, dir, max) {
                 match best.iter_mut().find(|b| b.collider == h.collider) {
                     Some(b) if h.distance < b.distance => *b = h,
                     Some(_) => {}
@@ -817,25 +933,22 @@ fn self_cast(cols: &[Collider2], mine: &[i32], f: &Filter, dir: Vec2, max: f32, 
 }
 
 fn overlap_of(cols: &[Collider2], mine: &[i32], f: &Filter) -> Vec<i32> {
-    let mut ids: Vec<i32> = Vec::new();
-    for c in cols.iter().filter(|c| mine.contains(&c.id)) {
-        for p in &c.prims {
-            for id in overlap(cols, f, p, None) {
-                if !mine.contains(&id) && !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
-    }
-    ids
+    let sources: Vec<_> = cols.iter().filter(|c| mine.contains(&c.id)).collect();
+    // Visit targets once even when multiple fixtures from the same body
+    // intersect them. Depth ordering applies to the union of all sources.
+    overlap_targets(cols, f, |other| {
+        !mine.contains(&other.id) && sources.iter().any(|src| {
+            prims_separation(&src.prims, &other.prims).is_some_and(|s| s.0 <= 0.)
+        })
+    })
 }
 
 fn default_filter(e: &Engine) -> R<Filter> {
-    Ok(Filter { triggers: flag2d(e, "m_QueriesHitTriggers", true)?, mask: None, depth: None })
+    Ok(Filter { triggers: flag2d(e, "m_QueriesHitTriggers", true)?, mask: None, depth: None, normal: None })
 }
 
 /// The body's position and rotation (radians).
-fn body_pose(e: &Engine, id: i32) -> R<(Vec2, f32)> {
+pub(super) fn body_pose(e: &Engine, id: i32) -> R<(Vec2, f32)> {
     let state = with_body(e, id, |s, h| Ok(h.map(|h| s.world.state(h).map(|st| (st.pose.translation.truncate(), angle_of(st.pose.rotation)))).transpose().map_err(anyhow_err)?))?;
     Ok(match state {
         Some(p) => p,
@@ -867,13 +980,18 @@ fn world_vector(v: Vec2, _: Vec2, angle: f32) -> Vec2 {
 
 fn point_velocity(e: &Engine, id: i32, point: Vec2, relative: bool) -> R<Vec2> {
     with_body(e, id, |s, h| {
-        let Some(h) = h else { return Ok(Vec2::ZERO) };
+        let h = h.ok_or_else(|| host("Rigidbody2D has no live velocity"))?;
         let sample = if relative {
             let pose = s.world.state(h).map_err(anyhow_err)?.pose;
             world_point(point, pose.translation.truncate(), angle_of(pose.rotation))
         } else {
             point
         };
+        if s.pending.get(&id).is_some_and(|p| p.velocity.is_some() || p.angular.is_some()) {
+            let (linear, angular) = body_velocity(s, id, h)?;
+            let center = s.world.center_of_mass(h).map_err(anyhow_err)?.truncate();
+            return Ok(linear + angular * (sample - center).perp());
+        }
         s.world.point_velocity(h, sample.extend(0.0)).map(Vec3::truncate).map_err(anyhow_err)
     })
 }
@@ -887,24 +1005,36 @@ fn vec2_values(e: &Engine, vm: &mut Runtime, points: &[Vec2]) -> R<Vec<Value>> {
     points.iter().map(|p| e.layouts.new_vec2(vm, *p)).collect()
 }
 
-fn path(e: &Engine, id: i32, field: &str, index: i32) -> R<Vec<Vec2>> {
-    super::super::props::with_fields(e, id, |f, _| match super::super::props::field(f, field) {
-        Some(managed::Value::Array(paths)) => usize::try_from(index).ok().and_then(|i| paths.get(i)).map(|p| points(Some(p))).unwrap_or_default(),
-        _ => Vec::new(),
-    })
-}
-
-fn path_count(e: &Engine, id: i32, field: &str) -> R<Vec<usize>> {
-    super::super::props::with_fields(e, id, |f, _| match super::super::props::field(f, field) {
-        Some(managed::Value::Array(paths)) => paths.iter().map(|p| points(Some(p)).len()).collect(),
-        _ => Vec::new(),
-    })
-}
+#[path = "paths.rs"]
+mod paths;
 
 fn install_components(vm: &mut Runtime, e: &Shared) {
     const C2: &str = "UnityEngine.Collider2D";
     fn me(e: &Engine, a: &[Value]) -> R<i32> { e.world()?.id(&a[0]) }
     // ---- Collider2D casts and raycasts ----
+    on(vm, e, C2, &["INTERNAL_CALL_Cast"], 5, true, |e, vm, a| {
+        let id = me(e, a)?;
+        let dir = e.layouts.vec2(vm, &a[1])?;
+        let max = f32_arg(&a[3])?;
+        let cols = colliders(e)?;
+        let mut filter = default_filter(e)?;
+        if let Some(c) = cols.iter().find(|c| c.id == id) {
+            filter.mask = Some(layer_filter(&auto::static_fields(e, P2)?.0, c.layer));
+        }
+        let hits = self_cast(&cols, &[id], &filter, dir, max, bool_arg(&a[4])?);
+        hits_out(e, vm, Out::Buffer, hits, Some(&a[2]))
+    });
+    on(vm, e, C2, &["INTERNAL_CALL_Raycast"], 7, true, |e, vm, a| {
+        let id = me(e, a)?;
+        let origin = {let w=e.world()?;w.world_position(w.transform_of(w.owner(id)?)?)?.truncate()};
+        let cols: Vec<_> = colliders(e)?.into_iter().filter(|c|c.id != id).collect();
+        let mut f = default_filter(e)?;
+        f.mask = Some(a[4].as_i32()? as u32);
+        let (a0, a1) = (f32_arg(&a[5])?, f32_arg(&a[6])?);
+        f.depth = Some((a0.min(a1),a0.max(a1),false));
+        let hits = cast(&cols, &f, origin, e.layouts.vec2(vm, &a[1])?, f32_arg(&a[3])?, 0.);
+        hits_out(e, vm, Out::Buffer, hits, Some(&a[2]))
+    });
     for (name, out) in [("Cast_Internal_Injected", Out::Buffer), ("CastArray_Internal_Injected", Out::Buffer), ("CastList_Internal_Injected", Out::List)] {
         on(vm, e, C2, &[name], 5, false, move |e, vm, a| {
             let id = me(e, a)?;
@@ -926,9 +1056,12 @@ fn install_components(vm: &mut Runtime, e: &Shared) {
         let cols: Vec<Collider2> = colliders(e)?.into_iter().filter(|c| c.id != id).collect();
         Ok(cast(&cols, &f, origin, dir, max, 0.0))
     };
-    for (name, out) in [("Raycast_Internal_Injected", Out::Buffer), ("RaycastArray_Internal_Injected", Out::Buffer), ("RaycastList_Internal_Injected", Out::List)] {
+    for (name, out) in [("Raycast_Internal_Injected", Out::Buffer), ("RaycastArray_Internal_Injected", Out::Buffer), ("RaycastList_Internal_Injected", Out::List), ("RaycastNativeArray_Internal", Out::Native)] {
         on(vm, e, C2, &[name], 4, false, move |e, vm, a| {
             let id = me(e, a)?;
+            if out == Out::Buffer {
+                validate_results(vm, e, C2, name, 4, &a[4])?;
+            }
             let hits = collider_ray(e, vm, id, &a[1], &a[2], &a[3])?;
             hits_out(e, vm, out, hits, Some(&a[4]))
         });
@@ -939,20 +1072,6 @@ fn install_components(vm: &mut Runtime, e: &Shared) {
         hits_out(e, vm, Out::Buffer, hits, Some(&a[4]))
     });
     // ---- Touching, overlap and bounds ----
-    let touch_any = |e: &Engine, mine: &[i32], other: Option<i32>, f: Option<&Filter>, mask: Option<i32>| -> R<bool> {
-        let cols = colliders(e)?;
-        for x in cols.iter().filter(|c| mine.contains(&c.id)) {
-            for y in cols.iter().filter(|y| !mine.contains(&y.id) && other.is_none_or(|o| y.id == o)) {
-                if f.is_some_and(|f| !f.accepts(y)) || mask.is_some_and(|m| m & (1 << y.layer) == 0) {
-                    continue;
-                }
-                if touching(x, y) && !ignored(e, x.id, y.id)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    };
     for (owner, body) in [(C2, false), (RB, true)] {
         let mine = move |e: &Engine, a: &[Value]| -> R<Vec<i32>> {
             let id = me(e, a)?;
@@ -976,7 +1095,7 @@ fn install_components(vm: &mut Runtime, e: &Shared) {
             let ids = mine(e, a)?;
             let p = e.layouts.vec2(vm, &a[1])?;
             let cols = colliders(e)?;
-            Ok(boolean(cols.iter().filter(|c| ids.contains(&c.id)).any(|c| c.prims.iter().any(|q| distance(p, q) <= 0.0))))
+            Ok(boolean(cols.iter().filter(|c| ids.contains(&c.id)).any(|c| contains_point(c, p))))
         });
     }
     on(vm, e, C2, &["get_bounds_Injected"], 1, false, |e, vm, a| {
@@ -1023,9 +1142,8 @@ fn install_components(vm: &mut Runtime, e: &Shared) {
         let id = me(e, a)?;
         let (_, angle) = body_pose(e, id)?;
         let v = rotate(e.layouts.vec2(vm, &a[1])?, angle);
-        let dt = e.clock()?.fixed_delta;
-        let scale = if a[2].as_i32()? == 0 { dt } else { 1.0 };
-        pend(e, id, |p| p.impulse += v * scale)?;
+        let impulse = a[2].as_i32()? != 0;
+        pend(e, id, |p| p.add_force(v, None, impulse))?;
         Ok(None)
     });
     let legacy_pose = legacy_rays::verified(vm, e)
@@ -1073,7 +1191,8 @@ fn install_components(vm: &mut Runtime, e: &Shared) {
     for (names, out) in [(&["GetAttachedColliders", "GetAttachedCollidersArray_Internal"][..], Out::Buffer), (&["GetAttachedCollidersList_Internal"], Out::List)] {
         on(vm, e, RB, names, 1, false, move |e, vm, a| {
             let id = me(e, a)?;
-            let values = collider_values(e, &body_colliders(e, id)?)?;
+            let ids: Vec<_> = collider_shapes(e, true)?.into_iter().filter(|c| c.body == Some(id)).map(|c| c.id).collect();
+            let values = collider_values(e, &ids)?;
             if out == Out::List { list(vm, &a[1], values) } else { fill_buffer(vm, &crate::native::math::deref(vm, &a[1])?, values) }
         });
     }
@@ -1130,33 +1249,18 @@ fn install_components(vm: &mut Runtime, e: &Shared) {
         on(vm, e, RB, &[name], 2, false, move |e, vm, a| {
             let id = me(e, a)?;
             let f = filter(e, vm, &a[1])?;
+            if out == Out::Buffer {
+                validate_results(vm, e, RB, name, 2, &a[2])?;
+            }
             let ids = overlap_of(&colliders(e)?, &body_colliders(e, id)?, &f);
-            let values = collider_values(e, &ids)?;
-            if out == Out::List { list(vm, &a[2], values) } else { fill_buffer(vm, &crate::native::math::deref(vm, &a[2])?, values) }
+            overlaps_out(e, vm, out, &ids, Some(&a[2]))
         });
     }
     on(vm, e, RB, &["INTERNAL_CALL_OverlapCollider"], 3, true, |e, vm, a| {
         let id = me(e, a)?;
         let f = filter(e, vm, &a[1])?;
         let ids = overlap_of(&colliders(e)?, &body_colliders(e, id)?, &f);
-        let values = collider_values(e, &ids)?;
-        fill_buffer(vm, &a[2], values)
-    });
-    let set_rotation = |e: &Engine, id: i32, degrees: f32| -> R<()> {
-        pend(e, id, |p| p.rotation = Some(degrees))?;
-        let mut w = e.world()?;
-        let tr = w.transform_of(w.owner(id)?)?;
-        let q = w.world_rotation(tr)?;
-        let (x, y, _) = q.to_euler(glam::EulerRot::XYZ);
-        w.set_world_rotation(tr, Quat::from_euler(glam::EulerRot::XYZ, x, y, degrees.to_radians()))?;
-        Ok(())
-    };
-    on(vm, e, RB, &["SetRotation_Angle"], 1, false, move |e, _, a| { let id = me(e, a)?; set_rotation(e, id, f32_arg(&a[1])?)?; Ok(None) });
-    on(vm, e, RB, &["SetRotation_Quaternion_Injected"], 1, false, move |e, vm, a| {
-        let id = me(e, a)?;
-        let q = e.layouts.quat(vm, &a[1])?;
-        set_rotation(e, id, angle_of(q).to_degrees())?;
-        Ok(None)
+        fill_colliders(e, vm, &a[2], &ids)
     });
     on(vm, e, RB, &["MoveRotation_Quaternion_Injected"], 1, false, |e, vm, a| {
         let id = me(e, a)?;
@@ -1169,7 +1273,7 @@ fn install_components(vm: &mut Runtime, e: &Shared) {
 
     // ---- Materials and collider geometry ----
     const PM: &str = "UnityEngine.PhysicsMaterial2D";
-    on(vm, e, PM, &["Create_Internal"], 2, true, |e, vm, a| {
+    on(vm, e, PM, &["Create_Internal", "Internal_Create"], 2, true, |e, vm, a| {
         let name = if a[1].is_null() { String::new() } else { crate::native::text(vm, &a[1])? };
         let mut f = managed::Fields::default();
         super::super::props::set_field(&mut f, "friction", managed::Value::Float(0.4));
@@ -1179,6 +1283,8 @@ fn install_components(vm: &mut Runtime, e: &Shared) {
     });
     super::super::props::table(vm, e, PM, &[
         ("friction", "friction", super::super::props::P::Float(0.4)),
+        ("frictionCombine", "m_FrictionCombine", super::super::props::P::Int(1)),
+        ("bounceCombine", "m_BounceCombine", super::super::props::P::Int(4)),
         ("bounciness", "bounciness", super::super::props::P::Float(0.0)),
     ]);
     const EC: &str = "UnityEngine.EdgeCollider2D";
@@ -1195,74 +1301,7 @@ fn install_components(vm: &mut Runtime, e: &Shared) {
         super::super::props::update_fields(e, id, |f| super::super::props::set_field(f, "m_Points", pts))?;
         Ok(None)
     });
-    const PC: &str = "UnityEngine.PolygonCollider2D";
-    on(vm, e, PC, &["GetPath", "GetPath_Internal"], 1, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let pts = path(e, id, "m_Points.m_Paths", a[1].as_i32()?)?;
-        let values = vec2_values(e, vm, &pts)?;
-        array(e, vm, "UnityEngine.Vector2", values)
-    });
-    on(vm, e, PC, &["get_points"], 0, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let pts = path(e, id, "m_Points.m_Paths", 0)?;
-        let values = vec2_values(e, vm, &pts)?;
-        array(e, vm, "UnityEngine.Vector2", values)
-    });
-    on(vm, e, PC, &["set_points"], 1, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let pts = vec2_array(e, vm, &a[1])?;
-        super::super::props::update_fields(e, id, |f| super::super::props::set_field(f, "m_Points.m_Paths", managed::Value::Array(vec![pts])))?;
-        Ok(None)
-    });
-    on(vm, e, PC, &["GetTotalPointCount"], 0, false, |e, _, a| {
-        let id = me(e, a)?;
-        Ok(Some(Value::I32(path_count(e, id, "m_Points.m_Paths")?.iter().sum::<usize>() as i32)))
-    });
-    on(vm, e, PC, &["GetPathList_Internal"], 2, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let pts = path(e, id, "m_Points.m_Paths", a[1].as_i32()?)?;
-        let values = vec2_values(e, vm, &pts)?;
-        list(vm, &a[2], values)
-    });
-    on(vm, e, PC, &["SetPathList_Internal"], 2, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let index = a[1].as_i32()?.max(0) as usize;
-        let items = if a[2].is_null() { Vec::new() } else { vm.list_values(a[2].as_object()?)? };
-        let mut pts = Vec::with_capacity(items.len());
-        for v in items {
-            let p = e.layouts.vec2(vm, &v)?;
-            pts.push(managed::Value::Floats(vec![p.x, p.y]));
-        }
-        super::super::props::update_fields(e, id, |f| {
-            let mut paths = match super::super::props::field(f, "m_Points.m_Paths") { Some(managed::Value::Array(p)) => p.clone(), _ => Vec::new() };
-            if paths.len() <= index {
-                paths.resize(index + 1, managed::Value::Array(Vec::new()));
-            }
-            paths[index] = managed::Value::Array(pts);
-            super::super::props::set_field(f, "m_Points.m_Paths", managed::Value::Array(paths));
-        })?;
-        Ok(None)
-    });
-    const CC: &str = "UnityEngine.CompositeCollider2D";
-    // Composite geometry is the serialized m_CompositePaths; regeneration
-    // from child colliders is not performed.
-    on(vm, e, CC, &["GenerateGeometry"], 0, false, |e, _, _| {
-        e.warn("CompositeCollider2D.GenerateGeometry: composite paths are not regenerated");
-        Ok(None)
-    });
-    on(vm, e, CC, &["GetPathPointCount_Internal"], 1, false, |e, _, a| {
-        let id = me(e, a)?;
-        let counts = path_count(e, id, "m_CompositePaths.m_Paths")?;
-        Ok(Some(Value::I32(usize::try_from(a[1].as_i32()?).ok().and_then(|i| counts.get(i)).copied().unwrap_or(0) as i32)))
-    });
-    for (names, out) in [(&["GetPath_Internal", "GetPathArray_Internal", "Internal_GetPath"][..], Out::Buffer), (&["GetPathList_Internal"], Out::List)] {
-        on(vm, e, CC, names, 2, false, move |e, vm, a| {
-            let id = me(e, a)?;
-            let pts = path(e, id, "m_CompositePaths.m_Paths", a[1].as_i32()?)?;
-            let values = vec2_values(e, vm, &pts)?;
-            if out == Out::List { list(vm, &a[2], values) } else { fill_buffer(vm, &crate::native::math::deref(vm, &a[2])?, values) }
-        });
-    }
+    paths::install(vm, e);
 }
 
 #[cfg(test)]
@@ -1273,11 +1312,11 @@ mod tests {
     fn separations_are_exact_for_boxes_circles_and_capsules() {
         let a = rotated_box(Vec2::ZERO, Vec2::new(2.0, 2.0), 0.0);
         let b = rotated_box(Vec2::new(3.0, 0.0), Vec2::new(2.0, 2.0), 0.0);
-        assert!((separation(&a, &b).0 - 1.0).abs() < 1e-5);
+        assert!((separation(&a, &b).unwrap().0 - 1.0).abs() < 1e-5);
         let c = Prim::Capsule(Vec2::new(0.0, 3.5), Vec2::new(0.0, 3.5), 0.5);
-        assert!((separation(&a, &c).0 - 2.0).abs() < 1e-5);
+        assert!((separation(&a, &c).unwrap().0 - 2.0).abs() < 1e-5);
         let rotated = rotated_box(Vec2::new(2.0, 0.0), Vec2::new(2.0, 2.0), 45.0);
-        assert!(separation(&a, &rotated).0 < 0.0);
+        assert!(separation(&a, &rotated).unwrap().0 < 0.0);
         let v = capsule(Vec2::ZERO, Vec2::new(1.0, 3.0), 0, 0.0);
         let Prim::Capsule(p, q, r) = v else { unreachable!() };
         assert!((r - 0.5).abs() < 1e-6 && (p.y + 1.0).abs() < 1e-6 && (q.y - 1.0).abs() < 1e-6);
@@ -1286,7 +1325,7 @@ mod tests {
     #[test]
     fn box_sweep_stops_at_first_contact() {
         let target = Collider2 { id: 7, body: None, layer: 0, trigger: false, z: 0.0, prims: vec![rotated_box(Vec2::new(5.0, 0.0), Vec2::new(2.0, 2.0), 0.0)] };
-        let f = Filter { triggers: true, mask: None, depth: None };
+        let f = Filter { triggers: true, mask: None, depth: None, normal: None };
         let hits = sweep(std::slice::from_ref(&target), &f, &rotated_box(Vec2::ZERO, Vec2::new(1.0, 1.0), 0.0), Vec2::X, 10.0);
         assert_eq!(hits.len(), 1);
         assert!((hits[0].distance - 3.5).abs() < 1e-3, "{}", hits[0].distance);
@@ -1300,5 +1339,14 @@ mod tests {
 mod legacy_pose_tests;
 
 #[cfg(test)]
+#[path = "distance_query_tests.rs"]
+mod distance_query_tests;
+
+#[cfg(test)]
 #[path = "point_velocity_tests.rs"]
 mod point_velocity_tests;
+
+
+#[cfg(test)]
+#[path = "query_output_tests.rs"]
+mod query_output_tests;

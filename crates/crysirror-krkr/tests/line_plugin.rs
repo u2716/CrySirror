@@ -9,11 +9,14 @@ use serde_json::json;
 #[path = "../../crysirror-launch/src/input_track.rs"]
 mod input_track;
 fn fixture(source: &str) -> (tempfile::TempDir, Runtime) {
+    fixture_args(source, json!({}))
+}
+fn fixture_args(source: &str, arguments: serde_json::Value) -> (tempfile::TempDir, Runtime) {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join("assets")).unwrap();
     std::fs::write(d.path().join("assets/startup.tjs"), source).unwrap();
     let path = d.path().join("project.json");
-    let p=serde_json::from_value(json!({"schema":2,"name":"line plugin","content_revision":"1","canvas":[32,32],"assets":"assets","clients":[{"name":"native","adapter":"krkr","game":"synthetic-line","config":{"canvas":[32,32]}}]})).unwrap();
+    let p=serde_json::from_value(json!({"schema":2,"name":"line plugin","content_revision":"1","canvas":[32,32],"assets":"assets","clients":[{"name":"native","adapter":"krkr","game":"synthetic-line","config":{"canvas":[32,32],"arguments":arguments}}]})).unwrap();
     std::fs::write(&path, serde_json::to_vec(&p).unwrap()).unwrap();
     let mut registry = AdapterRegistry::default();
     crysirror_krkr::register(&mut registry).unwrap();
@@ -432,6 +435,14 @@ fn ext_kag_executes_native_loops_locals_multiline_macros_and_call_scopes() {
         if(p.lf.saved.nested[0]!=1||!p.ignoreCR||!p.multiLineTagEnabled||p.fuzzyReturn!==1||saved.FuzzyReturn!==void)throw new Exception('original Ext native quiescent save');
         var missing=false;try{var invalid=p.prelf;}catch(e){missing=true;}if(!missing)throw new Exception('prelf underflow');
         p.clearCallStack();if(p.localVariablesDepth!=1||p.lf.saved!==void)throw new Exception('clear locals');
+        if(p.enableNP!==0)throw new Exception('enableNP default');
+        p.ignoreCR=false;p.enableNP=true;
+        global.source='*start\n[macro name=np][page][endmacro]A\n\nB';p.loadScenario('np.ks');
+        if(p.getNextTag().text!='A')throw new Exception('paragraph start');
+        saved=p.store();p.enableNP=false;p.restore(saved);
+        // Original KAG stores a label, so the first character is replayed.
+        if(saved.EnableNP!==1||p.enableNP!==1||p.getNextTag().text!='A'||
+           p.getNextTag().tagname!='page'||p.getNextTag().text!='B')throw new Exception('paragraph macro');
         Debug.message('ext-kag-native-complete');
     "#,
     );
@@ -615,7 +626,12 @@ fn ext_original_call_macro_save_roundtrips_typed_values_and_label_rewind() {
             if(this.callStackDepth!=1||this.localVariablesDepth!=2||this.mp.alias.list[0]!=7)throw new Exception('restore callback ownership');
             global.restoreCallbacks++;
         };
+        // A save inside a callee macro drops just that scope on label rewind.
+        saved.macroArgs.add(%[alias:%[list:[123]]]);
+        saved.macroArgStackDepth=3;
         parser.restore(saved);
+        var rewound=parser.store();
+        if(rewound.macroArgStackDepth!=2||rewound.macroArgs.count!=2||saved.macroArgs.count!=3)throw "macro scope rewind";
         if(global.restoreCallbacks!=1||!parser.multiLineTagEnabled||!parser.ignoreCR||parser.lf.localData[0]!=3)throw new Exception('restored owner values');
         var names=[];
         while((tag=parser.getNextTag())!==void){
@@ -626,7 +642,30 @@ fn ext_original_call_macro_save_roundtrips_typed_values_and_label_rewind() {
         if(names.join('|')!='callee|inner-after|outer-after|done'||parser.callStackDepth!=0||parser.localVariablesDepth!=1)throw new Exception('native restored continuation '+names.join('|'));
         delete parser.onScenarioLoaded;
         parser.loadScenario('while.ks');parser.getNextTag();
-        var failed=false;try{parser.store();}catch(e){failed=e.message.indexOf('while-loop')>=0;}if(!failed)throw new Exception('unknown active while save must fail');
+        var loopSave=parser.store();
+        if(loopSave.whileStack.count!=1 || loopSave.WhileLevelExp!="true" ||
+           loopSave.whileStack[0].WhileLevelExp!="" || loopSave.IfLevel!=1 ||
+           loopSave.IfLevelExecutedStack!="")throw "while checkpoint";
+        parser.clear();
+        parser.restore(loopSave);
+        if(parser.localVariablesDepth!=1 || parser.whileStackDepth!=0 || parser.getNextTag().name!="loop" ||
+           parser.whileStackDepth!=1)throw "label loop reentry";
+        parser.clear();
+        global.loopIndex=0;
+        parser.loadScenario("loop-call.ks");
+        if(parser.getNextTag().name!="callee")throw "loop call";
+        var nested=parser.store();
+        if(nested.whileStack.count!=3 || nested.callStack[0].WhileStackDepth!=3 ||
+           nested.whileStack[1].WhileLevelExp!="global.loopIndex<2" ||
+           nested.whileStack[2].WhileLevelExp!="true")throw "nested checkpoint";
+        parser.clear();
+        parser.restore(nested);
+        var visits=0;
+        while((tag=parser.getNextTag())!==void) {
+            if(tag.name=="callee")visits++;
+            if(visits>2)throw "unbounded caller loop";
+        }
+        if(visits!=2 || global.loopIndex!=2 || parser.whileStackDepth!=0)throw "loop return";
         Debug.message('native-active-save-complete');
     "#,
     );
@@ -642,7 +681,13 @@ fn ext_original_call_macro_save_roundtrips_typed_values_and_label_rewind() {
     .unwrap();
     std::fs::write(
         dir.path().join("assets/while.ks"),
-        "[while exp=true][item name=loop][endwhile]",
+        "[pushlocalvar value=inner][while exp=true][item name=loop][endwhile][poplocalvar]",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("assets/loop-call.ks"),
+        r#"*begin
+[while exp="global.loopIndex<2" each="global.loopIndex++"][if exp=true][while exp=true][call storage=callee.ks target=*save][break][endwhile][endif][endwhile]"#,
     )
     .unwrap();
     for _ in 0..100 {
@@ -661,7 +706,7 @@ fn ext_original_call_macro_save_roundtrips_typed_values_and_label_rewind() {
 }
 
 #[test]
-fn native_font_class_keeps_nominal_metrics_and_reports_portable_rasterizer_mapping() {
+fn native_font_class_keeps_nominal_metrics_and_shares_rasterizer_selection() {
     let (_dir, mut runtime) = fixture(
         r#"
         if(Font.rasterizer!=frGDI)throw new Exception('original default profile');
@@ -677,16 +722,12 @@ fn native_font_class_keeps_nominal_metrics_and_reports_portable_rasterizer_mappi
     );
     runtime.tick(0, InputFrame::default()).unwrap();
     let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(
-        log.contains("portable-font-complete")
-            && log.contains("native GDI/FreeType raster pixels are not implemented"),
-        "{log}"
-    );
+    assert!(log.contains("portable-font-complete"), "{log}");
 }
 
 #[test]
 #[ignore = "requires CRYSIRROR_CODEC_FIXTURES with locally generated Opus/Vorbis sine fixtures"]
-fn native_codec_modules_use_shared_decoders_and_reject_unmapped_replay_gain() {
+fn native_codec_modules_use_shared_decoders_and_apply_replay_gain() {
     let root = std::path::PathBuf::from(
         std::env::var_os("CRYSIRROR_CODEC_FIXTURES").expect("explicit authored codec fixture path"),
     );
@@ -725,30 +766,36 @@ fn native_codec_modules_use_shared_decoders_and_reject_unmapped_replay_gain() {
         assert!(std::time::Instant::now() < until, "{}", runtime.inspect());
         std::thread::yield_now();
     }
-    let (dir, mut runtime) = fixture(
-        "Plugins.link('wuvorbis.dll');var sound=new WaveSoundBuffer();sound.open('gain.ogg');throw new Exception('ReplayGain should fail before playback');",
-    );
-    std::fs::copy(root.join("gain.ogg"), dir.path().join("assets/gain.ogg")).unwrap();
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        match runtime.tick(10, InputFrame::default()) {
-            Err(e) => {
-                assert!(format!("{e:#}").contains("ReplayGain-tagged"), "{e:#}");
-                break;
+    // gain.ogg uses the same signal, track -6.0206 dB, album -12.0412 dB.
+    let peak = |args| {
+        let (dir, mut runtime) = fixture_args(
+            "Plugins.link('wuvorbis.dll');var sound=new WaveSoundBuffer();sound.open('gain.ogg');sound.play();Debug.message('playing');",
+            args,
+        );
+        std::fs::copy(root.join("gain.ogg"), dir.path().join("assets/gain.ogg")).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut peak = 0f32;
+        let mut heard = 0;
+        while heard < 12000 {
+            runtime.tick(10, InputFrame::default()).unwrap();
+            for frame in runtime.host.channel_audio.take_output() {
+                if frame[0].abs() > 0.001 {
+                    heard += 1;
+                    peak = peak.max(frame[0].abs());
+                }
             }
-            Ok(_) => {}
+            assert!(std::time::Instant::now() < until, "{}", runtime.inspect());
+            std::thread::yield_now();
         }
-        assert!(std::time::Instant::now() < until);
-        std::thread::yield_now();
-    }
-    assert!(
-        runtime
-            .host
-            .channel_audio
-            .take_output()
-            .iter()
-            .all(|sample| sample[0] == 0.0 && sample[1] == 0.0)
-    );
+        peak
+    };
+    let base = peak(json!({"-vorbis_rg":"none"}));
+    let track = peak(json!({}));
+    let album = peak(json!({"-vorbis_rg":"album","-vorbis_pcm_format":"f32"}));
+    let adjusted = peak(json!({"-vorbis_rg":"no","-vorbis_gain":"-6.0206"}));
+    assert!((track/base-0.5).abs()<0.03, "track {track} base {base}");
+    assert!((album/base-0.25).abs()<0.03, "album {album} base {base}");
+    assert!((adjusted/base-0.5).abs()<0.03, "gain {adjusted} base {base}");
 }
 
 #[test]
@@ -924,11 +971,11 @@ fn native_application_focus_defaults_are_null_and_edges_use_shared_host_focus() 
     runtime.tick(0, InputFrame::default()).unwrap();
     let logs = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert!(
-        logs.contains("system-focus 2") && logs.contains("window-focus 2"),
+        logs.contains("system-focus, 2") && logs.contains("window-focus, 2"),
         "{logs}"
     );
     assert!(
-        !logs.contains("system-focus 3") && !logs.contains("window-focus 3"),
+        !logs.contains("system-focus, 3") && !logs.contains("window-focus, 3"),
         "{logs}"
     );
 }
@@ -1094,10 +1141,15 @@ fn positive_native_alpha_hits_use_prepared_shared_image_coverage() {
         runtime.tick(1,InputFrame{buttons_down:buttons::MOUSE_LEFT,buttons_pressed:0,pointer_x:x,pointer_y:0}).unwrap();
         runtime.tick(1,InputFrame{buttons_down:0,buttons_pressed:0,pointer_x:x,pointer_y:0}).unwrap();
     }
-    // Input is delivered through the inbox one frame later: drain the release.
-    for _ in 0..8 {
-        if runtime.inspect()["sessions"][0]["native"]["queued_input"]==0 {break;}
+    // The inbox can already be empty while the last edge is parked on
+    // asynchronous coverage. Drain both stages without assuming worker speed.
+    loop {
+        let state = runtime.inspect();
+        let native = &state["sessions"][0]["native"];
+        if native["queued_input"] == 0 && native["input_delivery_pending"] == false { break; }
+        assert!(std::time::Instant::now() < deadline, "alpha hit delivery timeout: {native}");
         runtime.tick(1,InputFrame{buttons_down:0,buttons_pressed:0,pointer_x:1,pointer_y:0}).unwrap();
+        std::thread::yield_now();
     }
     let log=runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert_eq!(log.matches("alpha-click").count(),1,"{log}");
@@ -1186,7 +1238,7 @@ fn temporary_image_alpha_preparation_preserves_copied_immutable_asset() {
     }
     let log=runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert_eq!(log.matches("replacement-alpha-click").count(), 1, "{log}");
-    assert!(log.contains("replacement-alpha-click 0"), "B's opaque first pixel: {log}");
+    assert!(log.contains("replacement-alpha-click, 0"), "B's opaque first pixel: {log}");
 }
 
 fn mouse_fixture(extra: &str) -> (tempfile::TempDir, Runtime) {
@@ -1322,8 +1374,6 @@ fn layer_movie_metadata_frames_loop_stop_and_retirement_use_shared_media() {
             function onStopMovie(){stops++;Debug.message("movie-stop");}
         }
         var m=new Movie(w,root);
-        var rejected=false;try{m.openMovie("movie.mpg",true);}catch(e){rejected=true;}
-        if(!rejected)throw new Exception("side-by-side alpha was silently admitted");
         m.openMovie("movie.mpg",false);
         if(m.imageWidth!=64||m.imageHeight!=48||m.type!=ltOpaque)throw new Exception("movie metadata geometry");
         m.startMovie(true);if(!m.isPlayingMovie()||m.starts!=1)throw new Exception("movie start state");
@@ -1634,4 +1684,34 @@ fn save_layer_image_writes_the_requested_bitmap_depths() {
     assert!(scaled_capture_requested, "stretchCopy read back the previous layer image");
     let scaled = image::open(find_file(&state, "scaled.bmp").unwrap()).unwrap().to_rgb8();
     assert_eq!(scaled.get_pixel(0, 0).0, [16, 32, 48]);
+}
+
+#[test]
+fn movie_side_alpha_halves_width_and_publishes_alpha_frames() {
+    let (dir, mut runtime) = fixture(r#"
+        Plugins.link("layerExMovie.dll");
+        var w=new Window();w.visible=true;var root=new Layer(w,null);
+        class SplitMovie extends Layer {
+            function SplitMovie(w,p){super.Layer(w,p);}
+            function onUpdateMovie(){
+                if(imageWidth!=32 || imageHeight!=48 || type!=ltAlpha)
+                    throw new Exception("wrong split frame");
+                Debug.message("split-frame");
+            }
+        }
+        var movie=new SplitMovie(w,root);
+        movie.openMovie("movie.mpg",true);
+        if(movie.imageWidth!=32 || movie.imageHeight!=48 || movie.type!=ltAlpha)
+            throw new Exception("wrong split metadata");
+        movie.startMovie(false);
+    "#);
+    std::fs::write(dir.path().join("assets/movie.mpg"),
+        include_bytes!("../../crysirror-video/tests/fixtures/red_blue.mpg")).unwrap();
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+    loop {
+        runtime.tick(16, InputFrame::default()).unwrap();
+        if runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string().contains("split-frame") {break;}
+        assert!(std::time::Instant::now()<deadline, "{}",runtime.inspect()["media"]);
+        std::thread::yield_now();
+    }
 }

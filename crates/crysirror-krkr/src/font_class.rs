@@ -1,9 +1,7 @@
 //! Native Font objects use the shared engine measurement/drawing path.
 //! Reference: krkrz fd5c4baa6a2ef5978db1bd043634351f48667daf,
 //! LayerIntf.cpp:9897-10272, LayerBitmapImpl.cpp:59-100.
-//! Native rasterizer indices remain compatibility preferences; both route to
-//! CrySirror's portable outline backend. This does not implement Win32 GDI or
-//! promise GDI/FreeType pixel identity. A selection reports that distinction.
+//! The shared outline renderer uses the selected native missing-glyph policy.
 use super::*;
 
 pub(super) fn install(rt: &mut Rt) {
@@ -40,7 +38,7 @@ pub(super) fn initialize(rt: &mut Rt, font: ObjectHandle) {
             for (i, run) in runs.into_iter().enumerate() {
                 let [bold, underline, strikeout] = if run.mapped { [false; 3] } else { styled };
                 let px = f32::from(run.raster.draw);
-                let ink = measurement.ink_bounds_simple(&run.alias, px, run.text, bold, underline, strikeout)
+                let ink = measurement.ink_bounds_simple(&run.alias, px, &run.text, bold, underline, strikeout)
                     .map_err(|e| TjsError::runtime(e.to_string()))?;
                 if ink != [0; 4] {
                     let x = pen.round() as i32;
@@ -52,7 +50,7 @@ pub(super) fn initialize(rt: &mut Rt, font: ObjectHandle) {
                     ]));
                 }
                 if i + 1 < run_count {
-                    pen += measurement.measure_simple(&run.alias, px, run.text)
+                    pen += measurement.measure_simple(&run.alias, px, &run.text)
                         .map_err(|e| TjsError::runtime(e.to_string()))?.advance;
                 }
             }
@@ -181,7 +179,6 @@ pub(super) fn initialize(rt: &mut Rt, font: ObjectHandle) {
                 return Err(unsupported("Font.rasterizer", "known frFreeType/frGDI compatibility preference"));
             }
             rt.host_mut().font_rasterizer_preference = preference;
-            rt.host_mut().push_log(format!("Font.rasterizer={preference}: CrySirror portable outline compatibility profile; native GDI/FreeType raster pixels are not implemented"));
             Ok(())
         });
 }

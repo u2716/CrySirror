@@ -3,6 +3,8 @@
 Start with the code and tests for the task. Use [the documentation index](docs/README.md)
 to find the relevant contract; read architecture or adapter sections only when the
 change touches them. Maintain one page per engine in the [Engine Wiki](docs/wiki/README.md).
+Use the [Engine Wiki skill](.agents/skills/crysirror-engine-wiki/SKILL.md)
+when creating, editing or reviewing an engine page.
 Old examples and notes describe the build they were written for; check the
 current code.
 
@@ -66,10 +68,10 @@ current code.
 - Run Python tooling tests and cargo checks/tests when the environment permits.
   Use `cargo check/test --release` for local validation (owner preference).
 - Current contracts belong in adapter docs and native findings beside their
-  code; unfinished work is a short comment at the code plus the engine wiki's
-  known gaps. Do not write validation notes, status logs, debt ledgers or
-  coordination notes; report run results in the session. An ignored GPU test
-  is not a pass.
+  code. Keep unfinished work in a short code comment and describe relevant
+  limitations in the adapter guide. Do not write validation notes, status logs,
+  debt ledgers or coordination notes. Report run results in the session.
+  An ignored GPU test is not a pass.
 - After public API changes, regenerate docs/api (docs/api/README.md).
 
 ## Reference guides

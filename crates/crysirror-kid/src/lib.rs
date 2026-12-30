@@ -9,6 +9,7 @@
 pub mod adapter;
 pub mod adx;
 pub mod afs;
+mod append;
 pub mod bip;
 pub mod bytes;
 pub mod code;
@@ -22,6 +23,7 @@ pub mod lnd;
 pub mod lnk;
 pub mod lzss;
 pub mod machine;
+mod map;
 pub mod player;
 pub mod profile;
 pub mod program;

@@ -1,0 +1,18 @@
+{
+  "research": [
+    {
+      "program": "Comic Player 1.41 and 2.02, Comic Maker 3 Runtime 3.10 and 3.12",
+      "author": "Masaya Hikida",
+      "scope": "file formats, commands and behaviour, from the freely distributed Windows players and the manual of Comic Maker 3. No code or data of them is included."
+    },
+    {
+      "document": "MAG (MAKI02) picture format",
+      "scope": "the decoder in crysirror-image, from the public description of the format"
+    }
+  ],
+  "local": {
+    "implementation": "written in Rust over CrySirror services",
+    "license": "MPL-2.0",
+    "tests": "constructed files; no game data is included"
+  }
+}

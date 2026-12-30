@@ -58,11 +58,20 @@ fn coverage(hit:RayIntersection)->f32 {
 }
 
 fn visible(origin:vec3<f32>,direction:vec3<f32>,t_max:f32)->f32 {
+    return visibility_masked(origin,direction,t_max,1u);
+}
+
+// Include casters excluded from the sun but not from local lights.
+fn visible_local(origin:vec3<f32>,direction:vec3<f32>,t_max:f32)->f32 {
+    return visibility_masked(origin,direction,t_max,5u);
+}
+
+fn visibility_masked(origin:vec3<f32>,direction:vec3<f32>,t_max:f32,mask:u32)->f32 {
     var t_min=0.0001;
     for (var layer=0u; layer<MAX_LAYERS; layer++) {
         if t_min>=t_max {return 1.0;}
         var query:ray_query;
-        rayQueryInitialize(&query,scene,RayDesc(1u,1u,t_min,t_max,origin,direction));
+        rayQueryInitialize(&query,scene,RayDesc(1u,mask,t_min,t_max,origin,direction));
         let done=rayQueryProceed(&query);
         let hit=rayQueryGetCommittedIntersection(&query);
         if hit.kind!=1u {return 1.0;}

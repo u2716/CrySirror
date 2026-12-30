@@ -10,6 +10,7 @@ use crate::vm::{JumpTable, SuspendedCallStack, Vm};
 
 pub(crate) mod builtins;
 mod date_api;
+mod native_dispatch;
 mod gc;
 pub mod object;
 pub(crate) mod symbol_table;
@@ -111,6 +112,17 @@ pub(crate) fn split_loaded_lines(text: &str) -> Vec<Variant> {
 }
 
 pub trait TjsHost {
+    /// External dispatch objects can supply their own DeleteMember and
+    /// EnumMembers implementations. None selects ordinary object storage.
+    fn external_delete(_rt: &mut Runtime<Self>, _h: ObjectHandle, _key: &str) -> Result<Option<bool>>
+    where Self: Sized + 'static {
+        Ok(None)
+    }
+    fn external_entries(_rt: &mut Runtime<Self>, _h: ObjectHandle) -> Result<Option<Vec<(String, Variant)>>>
+    where Self: Sized + 'static {
+        Ok(None)
+    }
+
     /// Objects the host keeps alive outside the script heap (native instance
     /// state, queued callbacks). The collector treats them as roots.
     fn gc_roots(&self, _roots: &mut Vec<ObjectHandle>) {}
@@ -317,6 +329,9 @@ pub struct Runtime<H: TjsHost = NoHost> {
     /// `@set` values shared by every script this instance compiles.
     pub pp_values: crate::frontend::diagnostic::PreprocessorValues,
     pub(crate) heap: Vec<Object>,
+    // Initial symbols are local to this runtime's native handles and extensions.
+    // None disables reuse when installing an extension can change the elements.
+    array_templates: Option<Vec<Option<symbol_table::SymbolTable>>>,
     pub(crate) array_extensions: BTreeMap<String, Variant>,
     /// Built-in instance methods (Array/Dictionary), allocated once and shared
     /// by every instance instead of one native object per instance.
@@ -341,6 +356,9 @@ pub struct Runtime<H: TjsHost = NoHost> {
     /// `this` of the script frame that issued the current call (krkr passes
     /// it as objthis to static native members such as scriptsEx functions).
     pub(crate) native_caller_this: Option<ObjectHandle>,
+    pub(crate) native_real_outputs: Option<(usize, Vec<f64>)>,
+    pub(crate) trace_sites: Vec<(usize, ObjectHandle, usize)>,
+    messages: BTreeMap<String,String>,
     native_result_needed: bool,
     pub(crate) suspended_call: Option<SuspendedCallStack>,
     pub(crate) parked_calls: Vec<SuspendedCallStack>,
@@ -396,6 +414,7 @@ impl<H: TjsHost + 'static> Runtime<H> {
                 crate::frontend::diagnostic::initial_preprocessor_values(),
             )),
             heap: vec![Object::default()],
+            array_templates: Some(Vec::new()),
             array_extensions: BTreeMap::new(),
             shared_natives: BTreeMap::new(),
             this_proxies: BTreeMap::new(),
@@ -412,6 +431,9 @@ impl<H: TjsHost + 'static> Runtime<H> {
             max_call_depth: 1024,
             suspend_requested: false,
             native_caller_this: None,
+            native_real_outputs: None,
+            trace_sites: Vec::new(),
+            messages: BTreeMap::new(),
             native_result_needed: true,
             suspended_call: None,
             parked_calls: Vec::new(),
@@ -565,6 +587,13 @@ impl<H: TjsHost + 'static> Runtime<H> {
     /// Keeps VM allocation paths (literals, split, host results) equivalent to
     /// constructor-created instances when a plugin extends the native class.
     pub fn register_array_extension(&mut self, name: &str, value: Variant) {
+        // An extension named like an index or length mutates the item list
+        // during installation. Such arrays always need the full setter path.
+        if matches!(name, "count" | "length") || object::parse_array_index_name(name).is_some() {
+            self.array_templates = None;
+        } else if let Some(templates) = &mut self.array_templates {
+            templates.clear();
+        }
         self.array_extensions.insert(name.to_owned(), value.clone());
         for object in &mut self.heap {
             if object.array_elements().is_some() {
@@ -574,9 +603,31 @@ impl<H: TjsHost + 'static> Runtime<H> {
     }
 
     pub fn alloc_array_object(&mut self, elements: Vec<Variant>) -> ObjectHandle {
+        // Structured scene data can contain hundreds of thousands of short
+        // arrays. Share only their initial symbols, never their elements.
+        const TEMPLATE_COUNT: usize = 32;
+        let len = elements.len();
+        if let Some(template) = self.array_template(len) {
+            let mut object = Object::new(ObjectKind::Array { elements });
+            object.members = template.fresh_array_members();
+            // Like a new Dictionary, a template array starts with just
+            // its native class. Keep per-instance capacity proportional.
+            object.class_infos = vec!["Array".to_owned()];
+            return self.alloc_object(object);
+        }
         let handle = self.alloc_object(Object::array(elements));
         builtins::install_array_methods(self, handle);
+        if len < TEMPLATE_COUNT
+            && let Some(templates) = &mut self.array_templates
+        {
+            templates.resize_with(TEMPLATE_COUNT, || None);
+            templates[len] = Some(self.heap[handle.0].members.array_template());
+        }
         handle
+    }
+
+    fn array_template(&self, len: usize) -> Option<&symbol_table::SymbolTable> {
+        self.array_templates.as_ref()?.get(len)?.as_ref()
     }
 
     /// Allocates a TJS Dictionary: an ordinary object carrying the `Dictionary`
@@ -1075,6 +1126,86 @@ impl<H: TjsHost + 'static> Runtime<H> {
         vm.get_object_member_probe(object, name)
     }
 
+    /// Report live script callers, innermost first, including nested execStorage.
+    /// Source lines are resolved only on request (tjsDebug.cpp GetTraceString).
+    pub fn script_trace(&self, limit: usize) -> String {
+        use crate::bytecode::BytecodeContextType::*;
+        let count = if limit == 0 { usize::MAX } else { limit };
+        self.trace_sites.iter().rev().take(count).filter_map(|&(file_id,handle,offset)| {
+            let script = self.script_files.get(file_id)?;
+            let index = script.code_handles.iter().position(|h| *h == handle)?;
+            let file = &script.file;
+            let object = file.objects.get(index)?;
+            let source = file.debug_info.sources.first();
+            let storage = source.map_or("anonymous", |s| s.name.as_str());
+            let pos = object.source_positions.iter().rev().find(|p| p.code_pos as usize <= offset);
+            let line = pos.zip(source.and_then(|s| s.text.as_deref())).map_or(1, |(p,text)|
+                crate::vm::line_column_for_utf16_offset(text,p.source_pos as usize).0);
+            let kind = match object.context_type {
+                TopLevel => "top level script",
+                Function => "function",
+                ExprFunction => "function expression",
+                Property => "property",
+                PropertySetter => "property setter",
+                PropertyGetter => "property getter",
+                Class => "class",
+                SuperClassGetter => "super class getter proxy",
+            };
+            let owner = if matches!(object.context_type,PropertySetter|PropertyGetter) {
+                object.parent.and_then(|i| file.objects.get(i)).unwrap_or(object)
+            } else { object };
+            let name = owner.name(file).unwrap_or_default();
+            Some(format!("{storage}({line})[({kind}){name}]"))
+        }).collect::<Vec<_>>().join(" <-- ")
+    }
+
+    /// Replace a diagnostic template in this script engine only (tjsErrorInc.h).
+    pub fn assign_message(&mut self, id: &str, message: String) -> bool {
+        if !matches!(id, "TJSMemberNotFound" | "TJSMemberNotFoundNoNameGiven" |
+            "TJSNotImplemented" | "TJSInvalidParam" | "TJSBadParamCount" | "TJSInvalidType" |
+            "TJSInvalidObject" | "TJSAccessDenyed" | "TJSNativeClassCrash" |
+            "TJSRangeError" | "TJSNullAccess") {
+            return false;
+        }
+        self.messages.insert(id.to_owned(), message);
+        true
+    }
+
+    pub(crate) fn localize_error(&self, error: &mut TjsError) {
+        use crate::error::TjsErrorKind::*;
+        if self.messages.is_empty() || error.exception_object.is_some() {
+            return;
+        }
+        let mut arg = None;
+        let id = match error.kind {
+            MemberNotFound if error.message == "Member does not exist" => "TJSMemberNotFoundNoNameGiven",
+            MemberNotFound => {
+                arg = error.message.strip_prefix("Member \"").and_then(|s| s.strip_suffix("\" does not exist"));
+                if arg.is_none() { return; }
+                "TJSMemberNotFound"
+            }
+            NotImpl => "TJSNotImplemented",
+            InvalidParam => "TJSInvalidParam",
+            BadParamCount => "TJSBadParamCount",
+            InvalidType => "TJSInvalidType",
+            InvalidObject => "TJSInvalidObject",
+            AccessDenied => "TJSAccessDenyed",
+            NativeClassCrash => "TJSNativeClassCrash",
+            Runtime if error.message == "The value is out of the range" => "TJSRangeError",
+            Runtime if error.message == "Accessing to null object" => "TJSNullAccess",
+            _ => return,
+        };
+        if let Some(template) = self.messages.get(id) {
+            error.message = arg.map_or_else(|| template.clone(), |v| template.replace("%1", v));
+        }
+    }
+
+    /// String count and UTF-8 payload bytes retained by loaded script pools.
+    pub fn script_string_stats(&self) -> (usize, usize) {
+        self.script_files.iter().flat_map(|s| &s.file.data.strings)
+            .fold((0,0), |(count,bytes),s| (count+1,bytes+s.len()))
+    }
+
     /// Diagnostic: object count by kind/first class name (top entries).
     pub fn heap_histogram(&self) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -1116,6 +1247,31 @@ impl<H: TjsHost + 'static> Runtime<H> {
         let object = self.heap.get(object.0)?;
         (object.valid && matches!(object.kind, ObjectKind::Ordinary))
             .then(|| object.members.content_revision())
+    }
+
+    /// Revision of a live ordinary object's ordered member list. Pair this
+    /// with the object handle. Unlike the content revision alone this also
+    /// detects rehashing and a read moving a member to the head of its chain.
+    pub fn object_enumeration_revision(&self, object: ObjectHandle) -> Option<(u64, u64)> {
+        let object = self.heap.get(object.0)?;
+        (object.valid && matches!(object.kind, ObjectKind::Ordinary))
+            .then(|| object.members.enumeration_revision())
+    }
+
+    pub(crate) fn enumerable_entries(&mut self, object: ObjectHandle) -> Result<Vec<(String, Variant)>> {
+        if self.heap[object.0].call_missing
+            && let Some(members) = H::external_entries(self, object)? {
+            return Ok(members);
+        }
+        Ok(self.object_members(object))
+    }
+
+    pub(crate) fn dispatch_delete(&mut self, object: ObjectHandle, key: &str) -> Result<bool> {
+        if self.heap[object.0].call_missing
+            && let Some(deleted) = H::external_delete(self, object, key)? {
+            return Ok(deleted);
+        }
+        Ok(self.delete_object_member(object, key))
     }
 
     pub fn object_members(&self, object: ObjectHandle) -> Vec<(String, Variant)> {
@@ -1295,6 +1451,13 @@ impl<H: TjsHost + 'static> Runtime<H> {
     /// `this` of the script frame whose call reached the running native.
     pub fn native_caller_this(&self) -> Option<ObjectHandle> {
         self.native_caller_this
+    }
+
+    /// Replace consecutive numeric arguments in the calling bytecode frame.
+    /// A failed call discards the staged writes. Expressions that were
+    /// evaluated into temporaries remain temporaries.
+    pub fn write_native_reals(&mut self, first: usize, values: &[f64]) {
+        self.native_real_outputs = Some((first, values.to_vec()));
     }
 
     /// Whether the active native call received a result slot from its caller.

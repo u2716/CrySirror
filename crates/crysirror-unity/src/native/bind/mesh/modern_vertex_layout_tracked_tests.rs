@@ -31,11 +31,13 @@ fn original_native_array_descriptors_configure_live_mesh_layout() -> anyhow::Res
     } else {
         asm
     };
-    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(wrong_target));
     bind::install(&mut vm, &wrong);
     assert!(!vm.has_any_binding(OWNER, CONFIGURE_TRACKED, 4, true));
 
-    let e = session::empty_engine_for_target(&version, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&version, [640, 480], Some(target));
     bind::install(&mut vm, &e);
     assert!(vm.has_any_binding(OWNER, CONFIGURE_TRACKED, 4, true));
     let owner = vm.find_type(asm, OWNER)?;

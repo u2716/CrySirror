@@ -191,7 +191,7 @@
       "ignored_external": 2
     },
     "external_tests": {
-      "command": "ARC_UNPACKER_SOURCE=/absolute/path/to/complete/pinned/arc_unpacker cargo test -p crysirror-formats-arc --test images_a -- --ignored --nocapture",
+      "command": "ARC_UNPACKER_SOURCE=/absolute/path/to/pinned/checkout cargo test -p crysirror-formats-arc --test images_a -- --ignored --nocapture",
       "passed": 2,
       "pixel_comparisons": 38,
       "exact_rgba_comparisons": 37,

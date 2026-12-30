@@ -15,6 +15,10 @@ pub struct RuntimeStorage {
     #[cfg(not(target_arch = "wasm32"))]
     disk: Option<crate::vfs::DiskVfs>,
     clients: BTreeMap<ClientId, Arc<dyn ClientStorage>>,
+    // Keep the archive itself, before loose-file fallback or patch precedence.
+    // These handles have the same lifetime and count limit as the disk mounts.
+    #[cfg(not(target_arch = "wasm32"))]
+    archives: BTreeMap<ClientId, Vec<Arc<dyn VfsProvider>>>,
     redirected: std::sync::RwLock<BTreeMap<ClientId, Arc<crysirror_resource::redirect::RedirectStorage>>>,
 }
 impl RuntimeStorage {
@@ -22,6 +26,8 @@ impl RuntimeStorage {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             disk: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            archives: BTreeMap::new(),
             clients,
             redirected: Default::default(),
         }
@@ -39,6 +45,20 @@ impl RuntimeStorage {
         }
         self.clients.get(&client).cloned().ok_or(Error::NotFound)
     }
+    /// Host-only scoped installation before archive and loose-file overlays.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn installation(&self, client: ClientId) -> Result<Arc<dyn ClientStorage>> {
+        match &self.disk {
+            Some(disk) => disk.installation(client),
+            None => self.base_storage(client),
+        }
+    }
+    /// Host-only view of this client's indexed containers in mounting order.
+    /// Listing and opening members belong on a worker after taking the snapshot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn archive_providers(&self, client: ClientId) -> Vec<Arc<dyn VfsProvider>> {
+        self.archives.get(&client).cloned().unwrap_or_default()
+    }
     pub fn mount_provider(
         &mut self,
         client: ClientId,
@@ -47,7 +67,11 @@ impl RuntimeStorage {
     ) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(disk) = &mut self.disk {
-            return disk.mount_provider(client, point, provider);
+            disk.mount_provider(client, point, provider.clone())?;
+            if provider.kind() == "archive" {
+                self.archives.entry(client).or_default().push(provider);
+            }
+            return Ok(());
         }
         // Provider-aware injected roots own their container routing. Reject
         // before mutation rather than acknowledging an uninstalled archive.
@@ -62,7 +86,11 @@ impl RuntimeStorage {
     ) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(disk) = &mut self.disk {
-            return disk.mount_fallback_provider(client, point, provider);
+            disk.mount_fallback_provider(client, point, provider.clone())?;
+            if provider.kind() == "archive" {
+                self.archives.entry(client).or_default().push(provider);
+            }
+            return Ok(());
         }
         let _ = (self.storage(client)?, point, provider);
         Err(Error::Unsupported(
@@ -124,6 +152,7 @@ impl From<crate::vfs::DiskVfs> for RuntimeStorage {
     fn from(disk: crate::vfs::DiskVfs) -> Self {
         Self {
             disk: Some(disk),
+            archives: BTreeMap::new(),
             clients: BTreeMap::new(),
             redirected: Default::default(),
         }

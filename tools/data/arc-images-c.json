@@ -4,7 +4,6 @@
   "upstream": {
     "repository": "https://github.com/vn-tools/arc_unpacker",
     "commit": "456834ecf2e5686813802c37efd829310485c57d",
-    "local_reference": "local/reference/arc_unpacker",
     "license": "GPL-3.0-or-later",
     "source_files": [
       {

@@ -2,6 +2,7 @@
 //! The Unity 2017.4.24f1 Mono forward HumanPose path for checked mode-1 rigs.
 use super::*;
 use crate::native::{math::boolean, world::World};
+pub(in crate::native::bind::animation) mod clip;
 mod get2017;
 mod math;
 mod tdof;

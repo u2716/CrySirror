@@ -87,6 +87,14 @@ pub(crate) fn sjis(bytes: &[u8]) -> Result<String> {
     ensure!(!errors, "invalid CP932 archive filename");
     Ok(text.into_owned())
 }
+/// A name of an AliceSoft archive. The Chinese releases write theirs in GBK.
+pub(crate) fn sjis_or_gbk(bytes: &[u8]) -> Result<String> {
+    if let Ok(text) = sjis(bytes) {
+        return Ok(text);
+    }
+    let text = encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(bytes);
+    Ok(text.context("invalid CP932 or GBK archive filename")?.into_owned())
+}
 pub(crate) fn utf16(bytes: &[u8]) -> Result<String> {
     ensure!(bytes.len().is_multiple_of(2), "odd UTF16 filename size");
     let units: Vec<_> = bytes
@@ -131,11 +139,17 @@ pub(crate) enum EntryPlan {
         offset: u64,
         decode: DecodeFn,
     },
+    /// Stored bytes behind a reader that decodes the asked range only.
+    View {
+        offset: u64,
+        view: ViewFn,
+    },
     Profile {
         offset: u64,
     },
     Unsupported(&'static str),
 }
+pub(crate) type ViewFn = Arc<dyn Fn(Arc<dyn AssetReader>) -> Arc<dyn AssetReader> + Send + Sync>;
 pub(crate) type DecodeFn =
     Arc<dyn Fn(&[u8], &ArchiveEntry, &DecodeContext) -> Result<Vec<u8>> + Send + Sync>;
 /// XP3 index facts of one entry, kept typed: a JSON object per entry costs
@@ -215,7 +229,7 @@ impl Archive for ParsedArchive {
         // Raw entries stay zero-copy ranges of the source; only decoded
         // entries are bounded by the decoded-entry limit.
         ensure!(
-            matches!(self.plans[id as usize], EntryPlan::Raw { .. })
+            matches!(self.plans[id as usize], EntryPlan::Raw { .. } | EntryPlan::View { .. })
                 || entry.size <= context.limits.max_entry_size,
             "archive entry decoded byte limit"
         );
@@ -275,6 +289,10 @@ impl Archive for ParsedArchive {
                 }
                 (reader, false)
             }
+            EntryPlan::View { offset, view } => (
+                view(subrange(self.source.clone(), *offset, entry.stored_size)?),
+                false,
+            ),
             EntryPlan::Decode { offset, decode } => {
                 let input = read_all(
                     subrange(self.source.clone(), *offset, entry.stored_size)?.as_ref(),

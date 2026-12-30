@@ -405,7 +405,7 @@ mod tests {
         ]);
         keywords.insert("VERTEXLIGHT_ON".to_string());
         let translated = programs
-            .translate(&e, 1, &keywords, None)
+            .translate(&e, 1, &keywords, super::super::PassChoice::Forward)
             .context("SpeedTree ForwardBase translation")?;
         let names: Vec<_> = translated
             .vs
@@ -496,8 +496,11 @@ mod tests {
         let mut host = Capture(Vec::new());
         let camera = Vec3::new(0., 7., 16.);
         let frame = Frame {
+            object_lights: Default::default(),
             wind: Vec::new(),
             points: vec![lights::test_light()],
+            shadowmask_mode: None,
+            shadow_distance: None,
             anisotropic: 1,
             soft_particles: false,
             scene: 0,
@@ -513,7 +516,7 @@ mod tests {
             directionals: {
                 let mut lights = super::super::super::Directionals::default();
                 lights.insert(u32::MAX, super::super::super::DirectionalLight {
-                    id: 1, forward: -Vec3::Y, color: Vec3::ONE, intensity: 1., shadow: None,
+                    id: 1, forward: -Vec3::Y, color: Vec3::ONE, intensity: 1., shadow: None, shadowmask_channel: None, shadowmask_non_lightmapped_only: false, direct_min_roughness: 0., filter: None,
                 });
                 lights
             },
@@ -523,6 +526,7 @@ mod tests {
             radiance: None,
             fog_color: Vec4::ZERO,
             fog_params: Vec4::ZERO,
+            fog_keyword: None,
             linear: true,
             keywords: 0,
         };
@@ -538,10 +542,11 @@ mod tests {
             &m,
             data,
             1,
-            0,
-            false,
+            (0, 0),
+            None,
             false,
             None,
+            super::super::PassChoice::Forward,
             Default::default(),
         )?
         .context("wind test package")?;
@@ -577,7 +582,7 @@ mod tests {
                     samplers: r.samplers.clone(),
                     state: r.state.clone(),
                     queue: r.queue,
-                    skin: None,
+                    shared: Vec::new(), skin: None,
                 };
                 let project = json!({"schema":2,"name":"wind","content_revision":"1","canvas":[384,384],"assets":"assets","background":[0,0,0,255],
                 "clients":[{"name":"test","adapter":"crysirror-script-v1","game":"static","systems":{

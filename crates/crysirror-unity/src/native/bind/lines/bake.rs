@@ -3,11 +3,15 @@
 //! Width and gradient sample distance, independent of texture repetition.
 use super::*;
 use crate::native::{
-    bind::{camera, values},
+    bind::{auto, camera, values},
     gfx::{MeshData, SubMesh},
     math::bool_arg,
 };
 use glam::{Mat4, Vec4};
+
+mod uv;
+#[cfg(test)]
+mod legacy_tests;
 
 /// Width endpoint access and mesh sampling must share the serialized multiplier.
 pub(super) fn width_multiplier(f: &Fields) -> f32 {
@@ -32,6 +36,7 @@ struct Ribbon {
     curve: values::Curve,
     color: GradientData,
     mode: i32,
+    texture_scale: Option<glam::Vec2>,
     tile_basis: Option<Mat4>,
     closed: bool,
     light: bool,
@@ -39,7 +44,7 @@ struct Ribbon {
     round: usize,
 }
 impl Ribbon {
-    fn read(f: &Fields, trail: bool) -> Self {
+    fn read(f: &Fields, trail: bool) -> R<Self> {
         let parameters = f.fields("m_Parameters");
         let n = |name: &str, d: f64| {
             let mut pascal = name.to_owned();
@@ -52,32 +57,72 @@ impl Ribbon {
             .and_then(|p| p.fields("widthCurve"))
             .map(values::curve_from_fields)
             .or_else(|| {
-                // Through 5.4 a line had two widths, not a curve.
-                let width = |name| props::num(parameters.and_then(|p| p.get(name))).map(|w| w as f32);
-                Some(width_line(width("startWidth")?, width("endWidth")?))
+                // The original trail stores widths at the component root.
+                // The line stores the same endpoints inside LineParameters.
+                let (start, end) = if trail {
+                    (f.float("m_StartWidth")?, f.float("m_EndWidth")?)
+                } else {
+                    (parameters?.float("startWidth")?, parameters?.float("endWidth")?)
+                };
+                Some(width_line(start as f32, end as f32))
             })
             .unwrap_or_default();
-        let color = parameters
-            .and_then(|p| p.fields("colorGradient"))
-            .map(values::gradient_from_fields)
-            .or_else(|| {
-                let color = |name| parameters.and_then(|p| props::floats(p.get(name), 4)).filter(|c| c.len() == 4);
-                Some(color_line(&color("m_StartColor")?, &color("m_EndColor")?))
-            })
-            .unwrap_or_default();
-        Self {
+        let color = if let Some(gradient) = parameters.and_then(|p| p.fields("colorGradient")) {
+            values::gradient_from_fields(gradient)
+        } else if trail && f.get("m_Colors").is_some() {
+            legacy::trail_gradient(f)?
+        } else {
+            let color = |name| {
+                let raw = parameters?.get(name)?;
+                auto::packed_color("UnityEngine.Color", Some(raw))
+                    .or_else(|| props::floats(Some(raw), 4)?.try_into().ok())
+            };
+            match (color("m_StartColor"), color("m_EndColor")) {
+                (Some(start), Some(end)) => color_line(&start, &end),
+                (None, None) => GradientData::default(),
+                _ => return Err(host("incomplete LineRenderer color endpoints")),
+            }
+        };
+        Ok(Self {
             width: width_multiplier(f),
             curve,
             color,
             mode: n("textureMode", 0.) as i32,
+            texture_scale: uv::scale(f)?,
             tile_basis: None,
             closed: !trail && f.bool("m_Loop").unwrap_or(false),
             light: n("generateLightingData", 0.) != 0.,
             caps: n("numCapVertices", 0.).clamp(0., 256.) as usize,
             round: n("numCornerVertices", 0.).clamp(0., 256.) as usize,
-        }
+        })
     }
-    fn mesh(&self, mut pts: Vec<Vec3>, facing: Vec3, transform: Mat4) -> R<MeshData> {
+    fn for_bake(f: &Fields, trail: bool, absolute: bool, basis: Mat4) -> R<Self> {
+        let mut strip = Self::read(f, trail)?;
+        // Tile counts units of world distance even when the requested
+        // output vertices remain local. World points already include scale.
+        if !absolute && strip.mode == 1 {
+            strip.tile_basis = Some(basis);
+        }
+        Ok(strip)
+    }
+    fn mesh(&self, pts: Vec<Vec3>, facing: Vec3, transform: Mat4) -> R<MeshData> {
+        self.mesh_with(pts, facing, transform, |t| {
+            let factor = if self.curve.keys.is_empty() {
+                1.
+            } else {
+                self.curve.evaluate(t)
+            };
+            (self.width * factor, self.color.evaluate(t))
+        })
+    }
+
+    fn mesh_with(
+        &self,
+        mut pts: Vec<Vec3>,
+        facing: Vec3,
+        transform: Mat4,
+        profile: impl Fn(f32) -> (f32, [f32; 4]),
+    ) -> R<MeshData> {
         let mut data = MeshData::default();
         if pts.iter().any(|p| !p.is_finite()) || !transform.is_finite() {
             return Err(host("invalid line geometry"));
@@ -135,14 +180,8 @@ impl Ribbon {
             } else {
                 before
             };
-            let width = self.width
-                * 0.5
-                * if self.curve.keys.is_empty() {
-                    1.
-                } else {
-                    self.curve.evaluate(t)
-                };
-            let color = self.color.evaluate(t);
+            let (width, color) = profile(t);
+            let width = width * 0.5;
             let start = i == 0 && !self.closed;
             let end = i == segments && !self.closed;
             let caps = (start || end) && self.caps > 0;
@@ -175,7 +214,7 @@ impl Ribbon {
                 for (pos, v) in [(center - half, 0.), (center + half, 1.)] {
                     data.positions.push(transform.transform_point3(pos));
                     data.colors.push(color);
-                    data.uv[0].push(Vec4::new(u, v, 0., 0.));
+                    data.uv[0].push(uv::coordinate(self.texture_scale, u, v)?);
                     if self.light {
                         let d = transform.transform_vector3(tangent).normalize_or_zero();
                         let normal = d
@@ -200,6 +239,22 @@ impl Ribbon {
         Ok(data)
     }
 }
+/// Particle trails share topology with TrailRenderer but use the system's
+/// MinMax curves for width and colour, evaluated along each individual strip.
+pub(in crate::native::bind) fn particle_strip(
+    points: Vec<Vec3>,
+    facing: Vec3,
+    transform: Mat4,
+    texture_mode: i32,
+    light: bool,
+    profile: impl Fn(f32) -> (f32, [f32; 4]),
+) -> R<MeshData> {
+    let mut strip = Ribbon::read(&Fields::default(), true)?;
+    strip.mode = texture_mode;
+    strip.light = light;
+    strip.mesh_with(points, facing, transform, profile)
+}
+
 pub(super) fn bake(
     e: &Engine,
     id: i32,
@@ -207,7 +262,6 @@ pub(super) fn bake(
     camera: Option<i32>,
     use_transform: bool,
     trail: bool,
-    checked_modes: bool,
 ) -> R<()> {
     let matrix = {
         let w = e.world()?;
@@ -217,17 +271,14 @@ pub(super) fn bake(
     let absolute = trail || f.bool("m_UseWorldSpace").unwrap_or(true);
     let mut rs = matrix;
     rs.w_axis = Vec4::W;
-    let mut data = Ribbon::read(&f, trail);
-    if checked_modes && !absolute && data.mode == 1 {
-        data.tile_basis = Some(rs);
-    }
+    let data = Ribbon::for_bake(&f, trail, absolute, rs)?;
     let align = f
         .int("m_Alignment")
         .or_else(|| f.fields("m_Parameters")?.int("alignment"))
         .unwrap_or(0);
     // Static trail UVs depend on per-emission distance. The explicit point
     // buffer does not model that history; never silently bake Stretch instead.
-    if checked_modes && (!(0..=3).contains(&data.mode) || !(0..=1).contains(&align)) {
+    if !(0..=3).contains(&data.mode) || !(0..=1).contains(&align) {
         return Err(host("unsupported ribbon texture mode or alignment"));
     }
     let face = if align == 1 {
@@ -268,14 +319,56 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 }
                 (id, mesh, w.try_id(&a[2]))
             };
-            bake(e, id, mesh, cam, bool_arg(&a[3])?, ty == TR, false)?;
+            bake(e, id, mesh, cam, bool_arg(&a[3])?, ty == TR)?;
             Ok(None)
         });
     }
 }
 #[test]
+fn trail_width_endpoints_use_the_component_fields() -> anyhow::Result<()> {
+    let trail = Fields(vec![
+        ("m_StartWidth".into(), managed::Value::Float(4.)),
+        ("m_EndWidth".into(), managed::Value::Float(1.)),
+    ]);
+    let strip = Ribbon::read(&trail, true)?;
+    let data = strip.mesh(vec![Vec3::ZERO, Vec3::X, Vec3::X * 4.], Vec3::Z, Mat4::IDENTITY)?;
+    let width = |i: usize| data.positions[i].distance(data.positions[i + 1]);
+    assert_eq!([width(0), width(2), width(4)], [4., 3.25, 1.]);
+    Ok(())
+}
+
+#[test]
+fn packed_line_endpoints_and_gradient_keys_reach_vertices() -> anyhow::Result<()> {
+    use managed::Value as F;
+    let packed = |rgba| F::Struct(Fields(vec![("rgba".into(), F::Int(rgba))]));
+    let line = |parameters| Fields(vec![("m_Parameters".into(), F::Struct(Fields(parameters)))]);
+    let endpoints = line(vec![
+        ("m_StartColor".into(), packed(0x000000ff)),
+        ("m_EndColor".into(), packed(0xff00ff00)),
+    ]);
+    let gradient = line(vec![("colorGradient".into(), F::Struct(Fields(vec![
+        ("m_NumColorKeys".into(), F::Int(2)),
+        ("m_NumAlphaKeys".into(), F::Int(2)),
+        ("key0".into(), packed(0x000000ff)),
+        ("key1".into(), packed(0xff00ff00)),
+        ("ctime0".into(), F::Int(0)),
+        ("ctime1".into(), F::Int(65535)),
+        ("atime0".into(), F::Int(0)),
+        ("atime1".into(), F::Int(65535)),
+    ])))]);
+    for fields in [endpoints, gradient] {
+        let r = Ribbon::read(&fields, false)?;
+        let data = r.mesh(vec![Vec3::ZERO, Vec3::X, 2. * Vec3::X], Vec3::Z, Mat4::IDENTITY)?;
+        assert_eq!(data.colors[0], [1., 0., 0., 0.]);
+        assert_eq!(data.colors[2], [0.5, 0.5, 0., 0.5]);
+        assert_eq!(data.colors[4], [0., 1., 0., 1.]);
+    }
+    Ok(())
+}
+
+#[test]
 fn geometry_width_gradient_and_seams() -> anyhow::Result<()> {
-    let mut r = Ribbon::read(&Fields::default(), false);
+    let mut r = Ribbon::read(&Fields::default(), false)?;
     r.width = 2.;
     r.light = true;
     r.color.colors = vec![([1., 0., 0.], 0.), ([0., 1., 0.], 1.)];
@@ -377,12 +470,12 @@ fn unity6_line_controls_reach_ribbon_geometry() -> anyhow::Result<()> {
         props::num(props::field(&fields, "m_Parameters.numCornerVertices")),
         Some(2.)
     );
-    let m = Ribbon::read(&fields, false).mesh(positions(&e, id)?, Vec3::Z, Mat4::IDENTITY)?;
+    let m = Ribbon::read(&fields, false)?.mesh(positions(&e, id)?, Vec3::Z, Mat4::IDENTITY)?;
     assert_eq!((m.positions.len(), m.submeshes[0].indices.len()), (24, 66));
     assert!((m.positions[6].distance(m.positions[7]) - 3.).abs() < 1e-6);
 
     pair(&mut vm, "loop", Value::I32(0), Value::I32(1))?;
-    let m = Ribbon::read(&props::component_fields(&e, id)?.0, false).mesh(
+    let m = Ribbon::read(&props::component_fields(&e, id)?.0, false)?.mesh(
         positions(&e, id)?,
         Vec3::Z,
         Mat4::IDENTITY,

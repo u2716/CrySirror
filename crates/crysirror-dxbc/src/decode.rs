@@ -352,6 +352,7 @@ pub fn decode(code: &[u8]) -> Result<Program> {
         }
         let mut operands = Vec::new();
         let mut extra = Vec::new();
+        let read = (|| -> Result<()> {
         match opcode {
             DCL_TEMPS | DCL_GLOBAL_FLAGS | 147..=155 | 92..=94 | 143 | 206 => {
                 while r.at < r.end {
@@ -369,18 +370,31 @@ pub fn decode(code: &[u8]) -> Result<Program> {
                 operands.push(operand(&mut r)?);
                 extra.push(r.next()?);
             }
-            // dcl_resource: operand then return-type token; SM5.1 adds space.
-            88 => {
+            // dcl_resource, dcl_uav_typed: operand then return-type token;
+            // SM5.1 adds space.
+            88 | 156 => {
                 operands.push(operand(&mut r)?);
                 while r.at < r.end {
                     extra.push(r.next()?);
                 }
             }
             // dcl_resource_structured / dcl_uav_structured: operand, stride.
-            162 | 158 | 160 => {
+            162 | 158 | 159 | 160 => {
                 operands.push(operand(&mut r)?);
                 while r.at < r.end {
                     extra.push(r.next()?);
+                }
+            }
+            // SAMPLE_POS has exactly three operands. Some D3D11 compilers
+            // count a trailing zero word in the instruction length. It is
+            // padding, not an unindexed temporary register. Do not consume
+            // a nonzero extension, or a word belonging to the next opcode.
+            110 => {
+                for _ in 0..3 {
+                    operands.push(operand(&mut r)?);
+                }
+                if r.at != r.end {
+                    ensure!(r.end - r.at == 1 && r.next()? == 0, "invalid sample_pos padding");
                 }
             }
             _ => {
@@ -389,6 +403,9 @@ pub fn decode(code: &[u8]) -> Result<Program> {
                 }
             }
         }
+        Ok(())
+        })();
+        read.with_context(|| format!("opcode {opcode} tokens {:x?}", &tokens[at..at + len]))?;
         instructions.push(Instruction {
             opcode,
             controls: (t >> 11) & 0x1fff,

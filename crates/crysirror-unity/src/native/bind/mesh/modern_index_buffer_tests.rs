@@ -31,7 +31,9 @@ fn original_mesh_index_buffer_publishes_two_real_submeshes() -> anyhow::Result<(
     } else {
         asm
     };
-    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(wrong_target));
     bind::install(&mut vm, &wrong);
     for (name, n) in [(CONFIG, 3), (MANAGED, 7), (TRACKED, 7), (SET, 4), (GET, 3)] {
         assert!(
@@ -40,7 +42,7 @@ fn original_mesh_index_buffer_publishes_two_real_submeshes() -> anyhow::Result<(
         );
     }
 
-    let engine = session::empty_engine_for_target(&version, [640, 480], Some(24));
+    let engine = session::empty_engine_for_target(&version, [640, 480], Some(target));
     bind::install(&mut vm, &engine);
     for (name, n) in [(CONFIG, 3), (MANAGED, 7), (TRACKED, 7), (SET, 4), (GET, 3)] {
         assert!(
@@ -233,10 +235,9 @@ fn original_mesh_index_buffer_publishes_two_real_submeshes() -> anyhow::Result<(
                 .context("real GetSubMesh descriptor")?;
             vm.write_byref(&byref, result)?;
             let d = Value::ByRef(byref);
-            assert_eq!(
-                vm.invoke(first_vertex.clone(), &[d.clone()])?.unwrap(),
-                Value::I32(*first)
-            );
+            let relative = vm.invoke(first_vertex.clone(), &[d.clone()])?.unwrap().as_i32()?;
+            assert_eq!(relative, *expected.iter().min().unwrap() as i32);
+            assert_eq!(relative + *base, *first, "absolute first vertex");
             assert_eq!(
                 vm.invoke(vertex_count.clone(), &[d])?.unwrap(),
                 Value::I32(*vertices)

@@ -319,3 +319,34 @@ impl crate::Archive for InstalledArchive {
         self.catalog.read(id as usize, cx)
     }
 }
+
+/// A program that unpacks itself holds its cabinet in this many bytes.
+const PROGRAM: u64 = 64 << 20;
+/// One file of a cabinet that stands by itself or behind a program that
+/// unpacks it. Names are compared without case.
+pub fn cabinet_file(source: &dyn AssetReader, name: &str, cx: &DecodeContext) -> Result<Option<Vec<u8>>> {
+    let bytes = crate::read_all(source, PROGRAM.min(cx.limits.max_entry_size))?;
+    let mut from = 0;
+    while let Some(at) = bytes[from..].windows(4).position(|w| w == b"MSCF").map(|at| from + at) {
+        cx.check_cancelled()?;
+        from = at + 4;
+        // Two reserved words around the size, and the version 1.3.
+        let word = |i: usize| bytes.get(at + i..at + i + 4);
+        if word(4) != Some(&[0; 4]) || word(12) != Some(&[0; 4]) || bytes.get(at + 24..at + 26) != Some(&[3, 1]) {
+            continue;
+        }
+        let mut cabinet = cab::Cabinet::new(std::io::Cursor::new(&bytes[at..]))?;
+        let own = cabinet
+            .folder_entries()
+            .flat_map(|folder| folder.file_entries())
+            .find(|file| file.name().eq_ignore_ascii_case(name))
+            .map(|file| (file.name().to_owned(), u64::from(file.uncompressed_size())));
+        let Some((own, size)) = own else { continue };
+        ensure!(size <= cx.limits.max_entry_size, "cabinet entry size budget");
+        let mut out = Vec::new();
+        cabinet.read_file(&own)?.take(size + 1).read_to_end(&mut out)?;
+        ensure!(out.len() as u64 == size, "cabinet entry size");
+        return Ok(Some(out));
+    }
+    Ok(None)
+}

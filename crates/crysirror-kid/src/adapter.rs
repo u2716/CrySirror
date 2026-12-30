@@ -95,11 +95,29 @@ impl Assets {
         };
         for name in &names {
             let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".dat") {
+            if lower.ends_with(".dat") || lower == "ever17pc.exe" {
                 open("", name)?;
-            } else if lower == "movie" {
+            } else if lower == "append" {
+                for entry in list(name)? {
+                    if entry.to_ascii_lowercase().ends_with(".snr") {
+                        open(name, &entry)?;
+                    } else if !entry.contains('.') {
+                        let folder = join(&[name, &entry]);
+                        if let Ok(parts) = list(&folder) {
+                            for file in parts {
+                                if file.to_ascii_lowercase().ends_with(".snr") {
+                                    open(&folder, &file)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if matches!(lower.as_str(), "movie" | "cdda") {
                 for file in list(name)? {
-                    if file.to_ascii_lowercase().ends_with(".e17") {
+                    if [".e17", ".avi", ".pcm"]
+                        .iter()
+                        .any(|ext| file.to_ascii_lowercase().ends_with(ext))
+                    {
                         open(name, &file)?;
                     }
                 }
@@ -114,6 +132,13 @@ impl Assets {
 }
 
 impl Files for Assets {
+    fn append_files(&self) -> Vec<String> {
+        self.0
+            .keys()
+            .filter(|s| s.starts_with("append/") && s.ends_with(".snr"))
+            .cloned()
+            .collect()
+    }
     fn size(&self, name: &str) -> Result<Option<u64>> {
         let reader = self.reader(name);
         Ok(reader.map(|reader| reader.len()).transpose()?)
@@ -309,7 +334,11 @@ impl Host for Services<'_> {
             audio: true,
             gain: 1.0,
         };
-        let reader = Arc::new(Movie(reader.clone()));
+        let reader: Arc<dyn AssetReader> = if file.ends_with(".e17") {
+            Arc::new(Movie(reader.clone()))
+        } else {
+            reader.clone()
+        };
         let picture = self
             .host
             .media_reader(self.client, MOVIE, reader, options)?;
@@ -512,8 +541,11 @@ impl KidVm {
             || std::env::var_os("CRYSIRROR_KID_NATIVE").is_some_and(|value| value == "1");
         if native && !profile.program.is_empty() {
             let mut player = ProgramPlayer::new(profile, game, seed)?;
+            player.machine.native_store = Some(Arc::new(Saves(storage)));
             player.machine.encoding = self.config.encoding;
-            return Ok(Some(Running::Program(ProgramSession::new(player, FIRST))));
+            let mut session = ProgramSession::new(player, FIRST);
+            session.font = self.config.font.clone();
+            return Ok(Some(Running::Program(session)));
         }
         let mut player = Player::new(profile, game, Box::new(Saves(storage)), seed)?;
         player.machine.encoding = self.config.encoding;

@@ -34,7 +34,7 @@ fn circle(c: Vec2, r: f32) -> Vec<Vec2> {
 }
 
 /// The outlines of one shape (BAF400 for a rounded segment).
-fn outlines(p: &Prim) -> Vec<Vec<Vec2>> {
+pub(super) fn outlines(p: &Prim) -> Vec<Vec<Vec2>> {
     match *p {
         Prim::Poly(ref v) => vec![v.iter().map(|&x| snap(x)).collect()],
         Prim::Capsule(a, b, r) if r > 0. && a == b => vec![circle(a, r)],

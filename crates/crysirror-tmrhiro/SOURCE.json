@@ -1,0 +1,23 @@
+{
+  "profile": "tmrhiro-win32-line-2006",
+  "references": [
+    {
+      "repository": "https://github.com/morkt/GARbro",
+      "commit": "b09ee4570ccb1daf6ac56710ee8934dc0b8baeb0",
+      "scope": "ArcFormats/Tmr-Hiro/ArcPAC.cs, ImageGRD.cs and AudioTmr.cs. Format reference only."
+    },
+    {
+      "repository": "https://github.com/arcusmaximus/VNTranslationTools",
+      "commit": "36fbe909d02f2e9bb187443e03e2df595f56bfec",
+      "scope": "VNTextPatch.Shared/Scripts/TmrHiroAdvSystem describes a different length-prefixed SRP profile. Used to distinguish formats."
+    }
+  ],
+  "script_profiles": [
+    {
+      "game": "妹巫女・萌 (2006)",
+      "executable": "MAIMIKO.exe",
+      "executable_sha256": "834501d2a40fa91f5c59a74f9f749ae8960d1a17a8ab5045478c6b55c2a6d5bf",
+      "scope": "Win32 line loader, dispatcher, input and regular save layouts"
+    }
+  ]
+}

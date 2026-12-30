@@ -81,6 +81,12 @@ fn voice_actor(key: u8) -> usize {
 pub(crate) fn music_loops(storage: &dyn crysirror_core::service::ClientStorage)
     -> Result<std::collections::BTreeMap<String, crysirror_resource::WaveLoop>>
 {
+    member_loops(storage, "KIMA_")
+}
+
+pub(crate) fn member_loops(storage: &dyn crysirror_core::service::ClientStorage, prefix: &str)
+    -> Result<std::collections::BTreeMap<String, crysirror_resource::WaveLoop>>
+{
     let mut loops = std::collections::BTreeMap::new();
     let members = match storage.list(Mount::Asset, "silky/music") {
         Ok(members) => members,
@@ -89,7 +95,7 @@ pub(crate) fn music_loops(storage: &dyn crysirror_core::service::ClientStorage)
     };
     for name in members {
         let member = name.to_ascii_uppercase();
-        if !member.starts_with("KIMA_") || !member.ends_with(".WAV") { continue; }
+        if !member.starts_with(prefix) || !member.ends_with(".WAV") { continue; }
         let path = VfsPath::new(Mount::Asset, &format!("silky/music/{name}"))?;
         let reader = storage.open_asset(&path)?;
         if let Some(range) = crysirror_resource::wave_forward_loop(reader.as_ref())? {
@@ -100,6 +106,31 @@ pub(crate) fn music_loops(storage: &dyn crysirror_core::service::ClientStorage)
 }
 
 impl Sound {
+    pub(crate) fn play_music_member(&mut self, host: &mut dyn HostServices, client: ClientId, member: &str) -> Result<()> {
+        crate::profile::check_asset(member, "music", ".WAV")?;
+        self.start(host, client, 0, member, true, None)
+    }
+    pub(crate) fn play_member_once(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        member: &str,
+    ) -> Result<()> {
+        crate::profile::check_asset(member, "music", ".WAV")?;
+        self.start(host, client, 0, member, false, None)
+    }
+    pub(crate) fn fade_in_member(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        member: &str,
+        steps: u32,
+    ) -> Result<()> {
+        crate::profile::check_asset(member, "music", ".WAV")?;
+        let gain = self.gain[0].unwrap_or(1.);
+        let envelope = (gain > 0.).then(|| music_envelope(-5000, db100(gain), steps));
+        self.start(host, client, 0, member, true, envelope)
+    }
     fn retire(
         &mut self,
         host: &mut dyn HostServices,
@@ -142,6 +173,18 @@ impl Sound {
         looping: bool,
         gain_envelope: Option<AudioGainEnvelopeSpec>,
     ) -> Result<()> {
+        self.start_at(host, client, channel, path, looping, gain_envelope, None)
+    }
+    fn start_at(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        channel: usize,
+        path: &str,
+        looping: bool,
+        gain_envelope: Option<AudioGainEnvelopeSpec>,
+        start_frame: Option<u64>,
+    ) -> Result<()> {
         self.retire(host, client, channel)?;
         let streamed_voice = channel == 1 && !looping && path.rsplit_once('.')
             .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("ogg"));
@@ -156,6 +199,7 @@ impl Sound {
                 },
                 intro: None,
                 parameters: AudioParameters {
+                    start_frame,
                     gain_envelope,
                     looping,
                     retain_on_finish: streamed_voice,
@@ -278,7 +322,7 @@ impl Sound {
         Ok(())
     }
 
-    fn fade_channel(
+    pub(crate) fn fade_channel(
         &mut self, host: &mut dyn HostServices, client: ClientId, channel: usize, steps: u32,
     ) -> Result<()> {
         self.retire(host, client, channel)?;
@@ -293,6 +337,33 @@ impl Sound {
         )?;
         Ok(())
     }
+    // A one-shot owned by the history overlay. Do not evict a pending
+    // primary voice, alter its stream cursor or share an effect channel.
+    pub(crate) fn history_voice(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        path: Option<&str>,
+        settings: &super::settings::Settings,
+    ) -> Result<()> {
+        let channel = FIRST_BACKGROUND + 1;
+        self.stop(host, client, channel)?;
+        if let Some(path) = path {
+            crate::profile::check_asset(path, "voice", ".OGG")?;
+            let actor = voice_key(path).map_or(6, voice_actor);
+            self.background[1].actor = Some(actor);
+            self.gain[channel] = Some(settings.gain(1, actor));
+            self.start(host, client, channel, path, false, None)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn history_busy(
+        &self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+    ) -> Result<bool> {
+        self.channel_busy(host, client, FIRST_BACKGROUND + 1)
+    }
     pub fn voice(
         &mut self,
         host: &mut dyn HostServices,
@@ -300,19 +371,29 @@ impl Sound {
         path: Option<&str>,
         settings: &super::settings::Settings,
     ) -> Result<()> {
+        self.voice_at(host, client, path, settings, None)
+    }
+    pub(crate) fn voice_at(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        path: Option<&str>,
+        settings: &super::settings::Settings,
+        frame: Option<u64>,
+    ) -> Result<()> {
         self.stop(host, client, 1)?;
         if let Some(path) = path {
             self.primary_key = voice_key(path);
             self.actor = self.primary_key.map_or(6, voice_actor);
             self.gain[1] = Some(settings.gain(1, self.actor));
-            self.start(host, client, 1, path, false, None)?;
+            self.start_at(host, client, 1, path, false, None, frame)?;
         }
         Ok(())
     }
     pub(super) fn room_effect_busy(&self, host: &mut dyn HostServices, client: ClientId, lane: u8) -> Result<bool> {
         self.channel_busy(host, client, 2 + usize::from(lane))
     }
-    fn channel_busy(&self, host: &mut dyn HostServices, client: ClientId, channel: usize) -> Result<bool> {
+    pub(crate) fn channel_busy(&self, host: &mut dyn HostServices, client: ClientId, channel: usize) -> Result<bool> {
         Ok(self.pending[channel].is_some()
             || host
                 .audio_info(client, channel as u32)?
@@ -378,6 +459,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct AudioHost {
         starts: Vec<f32>,
+        positions: Vec<Option<u64>>,
         pub(crate) music: Vec<AudioParameters>,
         effects: Vec<String>,
         background: Vec<(u32, String, AudioParameters)>,
@@ -440,6 +522,7 @@ pub(crate) mod tests {
             }
             assert_eq!(channel, 1);
             self.starts.push(parameters.gain);
+            self.positions.push(parameters.start_frame);
             Ok(self.starts.len() as u64)
         }
         fn audio_info(&self, _: ClientId, _: u32) -> HostResult<Option<AudioPlaybackInfo>> {
@@ -468,6 +551,57 @@ pub(crate) mod tests {
         assert_eq!((whole.loop_start, whole.loop_end, whole.loop_passes), (0, None, None));
         Ok(())
     }
+    #[test]
+    fn restored_voice_uses_source_position_only_on_the_requested_play() -> Result<()> {
+        let mut host = AudioHost::default();
+        let mut sound = Sound::default();
+        let path = Some("silky/voice/TEST.OGG");
+        sound.voice_at(
+            &mut host,
+            ClientId(1),
+            path,
+            &Settings::default(),
+            Some(4567),
+        )?;
+        sound.voice(&mut host, ClientId(1), path, &Settings::default())?;
+        assert_eq!(host.positions, [Some(4567), None]);
+        Ok(())
+    }
+    #[test]
+    fn a_voice_offset_never_leaks_into_music_background_or_the_next_speaker() -> Result<()> {
+        let mut host = AudioHost::default();
+        let mut sound = Sound::default();
+        let settings = Settings::default();
+        let client = ClientId(1);
+        sound.voice_at(
+            &mut host,
+            client,
+            Some("silky/voice/KT_A0001.OGG"),
+            &settings,
+            Some(4567),
+        )?;
+        sound.bgm(&mut host, client, Some(21))?;
+        sound.background_voices(
+            &mut host,
+            client,
+            [(0, Some("silky/voice/KT_B0001.OGG".into()))],
+            &settings,
+        )?;
+        sound.voice(
+            &mut host,
+            client,
+            Some("silky/voice/KT_C0001.OGG"),
+            &settings,
+        )?;
+        assert_eq!(host.positions, [Some(4567), None]);
+        assert_eq!(host.music.len(), 1);
+        assert_eq!(host.music[0].start_frame, None);
+        assert_eq!(host.background.len(), 1);
+        assert_eq!(host.background[0].2.start_frame, None);
+        assert_eq!(host.released, [1]);
+        Ok(())
+    }
+
     #[test]
     fn story_replay_arms_one_retained_voice_without_restarting_it_on_each_poll() -> Result<()> {
         use crate::play::{Play, Screen};
@@ -582,6 +716,25 @@ pub(crate) mod tests {
         assert!(!sound.voice_busy(&mut host, client)?);
         sound.silence_speech(&mut host, client)?;
         assert_eq!(host.released, [1, 101]);
+        Ok(())
+    }
+
+    #[test]
+    fn log_voice_does_not_replace_music_or_the_pending_story_voice() -> Result<()> {
+        let mut host = AudioHost::default();
+        let mut sound = Sound::default();
+        let id = ClientId(1);
+        let settings = Settings::default();
+        sound.play_music_member(&mut host, id, "silky/music/03.WAV")?;
+        sound.voice(&mut host, id, Some("silky/voice/VB0001.OGG"), &settings)?;
+        sound.history_voice(&mut host, id, Some("silky/voice/VA0002.OGG"), &settings)?;
+        assert_eq!(host.background[0].0, 9);
+        assert!(!host.background[0].2.looping);
+        assert!(sound.history_busy(&mut host, id)?);
+        sound.history_voice(&mut host, id, None, &settings)?;
+        assert_eq!(host.released, [101]);
+        assert!(sound.channel_busy(&mut host, id, 0)? && sound.channel_busy(&mut host, id, 1)?);
+        assert!(!sound.history_busy(&mut host, id)?);
         Ok(())
     }
 

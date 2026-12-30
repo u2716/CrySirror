@@ -15,10 +15,36 @@ use crate::native::{Engine, R, Shared, host};
 use crysirror_dotnet::clr::{Runtime, Value};
 use glam::{Vec3, Vec4};
 
+mod billboard5;
+mod lod;
 mod probe_group55;
+mod proxy_bounds;
 
 fn me(e: &Engine, a: &[Value]) -> R<i32> {
     e.world()?.id(&a[0])
+}
+
+fn force_curve(e: &Engine, vm: &mut Runtime, a: &[Value], path: &'static str) -> R<Value> {
+    let id = me(e, a)?;
+    let stored = props::with_fields(e, id, |f, _| props::field(f, path).cloned())?;
+    // An absent curve is the constant 0.
+    let stored = stored.unwrap_or_else(|| {
+        managed::Value::Struct(managed::Fields(vec![
+            ("minMaxState".into(), managed::Value::Int(0)),
+            ("scalar".into(), managed::Value::Float(0.0)),
+            ("minScalar".into(), managed::Value::Float(0.0)),
+        ]))
+    });
+    let ty = e.managed_type(vm, "UnityEngine.ParticleSystem/MinMaxCurve")?;
+    super::particles::from_serialized(e, vm, &ty, &stored, false)?.ok_or_else(|| host("MinMaxCurve value"))
+}
+
+fn set_force_curve(e: &Engine, vm: &mut Runtime, a: &[Value], path: &'static str) -> R<Option<Value>> {
+    let id = me(e, a)?;
+    let v = crate::native::math::deref(vm, &a[1])?;
+    let stored = super::particles::to_serialized(e, vm, &v, path)?.ok_or_else(|| host("MinMaxCurve value"))?;
+    props::update_fields(e, id, |f| props::set_field(f, path, stored))?;
+    Ok(None)
 }
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
@@ -34,7 +60,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         ("backSortingOrder", "m_BackSortingOrder", P::Int(0)),
         ("isCustomRangeActive", "m_IsCustomRangeActive", P::Bool(false)),
         ("spriteSortPoint", "m_SpriteSortPoint", P::Int(0)),
+        ("maskSource", "m_MaskSource", P::Int(0)),
     ]);
+    // Masks shaped by another renderer do not mask, like sprite masks.
+    on(vm, e, SM, &["get_cachedSupportedRenderer"], 0, false, |_, _, _| Ok(Some(Value::Null)));
     // Bounds of the mask sprite in local space (its rect around the pivot).
     for (name, arity, is_static) in [("GetSpriteBounds_Injected", 1, false), ("INTERNAL_CALL_GetSpriteBounds", 2, true)] {
         on(vm, e, SM, &[name], arity, is_static, |e, vm, a| {
@@ -74,8 +103,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         (["get_sizeCustom_Injected", "INTERNAL_get_sizeCustom"], ["set_sizeCustom_Injected", "INTERNAL_set_sizeCustom"], "m_BoundingBoxSize", Vec3::ONE),
     ] {
         on(vm, e, LP, &get, 1, false, move |e, vm, a| {
-            let f = props::get_floats(e, me(e, a)?, field, &default.to_array())?;
-            e.layouts.put_vec3(vm, &a[1], Vec3::new(f[0], f[1], f[2]))?;
+            let value = proxy_bounds::custom_vector(e, me(e, a)?, field, default)?;
+            e.layouts.put_vec3(vm, &a[1], value)?;
             Ok(None)
         });
         on(vm, e, LP, &set, 1, false, move |e, vm, a| {
@@ -85,26 +114,10 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    // Custom boxes are local to the transform; automatic modes derive the
-    // box from renderer bounds, which is not implemented.
     on(vm, e, LP, &["get_boundsGlobal_Injected", "INTERNAL_get_boundsGlobal"], 1, false, |e, vm, a| {
-        let id = me(e, a)?;
-        if props::get_num(e, id, "m_BoundingBoxMode", 0.0)? as i32 != 2 {
-            return Err(host("LightProbeProxyVolume.boundsGlobal: automatic bounding box modes are not implemented"));
-        }
-        let o = props::get_floats(e, id, "m_BoundingBoxOrigin", &[0.0; 3])?;
-        let s = props::get_floats(e, id, "m_BoundingBoxSize", &[1.0; 3])?;
-        let m = { let w = e.world()?; let tr = w.transform_of(w.owner(id)?)?; w.world_matrix(tr)? };
-        let (c, h) = (Vec3::new(o[0], o[1], o[2]), Vec3::new(s[0], s[1], s[2]) * 0.5);
-        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        for i in 0..8 {
-            let corner = c + h * Vec3::new(if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 });
-            let p = m.transform_point3(corner);
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        let (center, ext) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
-        e.layouts.write(vm, "UnityEngine.Bounds", &a[1], &[center.x, center.y, center.z, ext.x, ext.y, ext.z])?;
+        let (center, extent) = proxy_bounds::global(e, vm, me(e, a)?)?;
+        let bounds = super::mesh::bounds_value(e, vm, center, extent)?;
+        crate::native::math::put(vm, &a[1], bounds)?;
         Ok(None)
     });
     on(vm, e, LP, &["get_isFeatureSupported"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
@@ -124,123 +137,37 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         ("multiplyDragByParticleVelocity", "m_Parameters.m_MultiplyDragByParticleVelocity", P::Bool(true)),
         ("vectorField", "m_Parameters.m_VectorField", P::Object),
     ]);
-    for (prop, field) in [
-        ("directionX", "m_DirectionCurveX"), ("directionY", "m_DirectionCurveY"), ("directionZ", "m_DirectionCurveZ"),
-        ("gravity", "m_GravityCurve"), ("rotationSpeed", "m_RotationSpeedCurve"), ("rotationAttraction", "m_RotationAttractionCurve"),
-        ("drag", "m_DragCurve"), ("vectorFieldSpeed", "m_VectorFieldSpeedCurve"), ("vectorFieldAttraction", "m_VectorFieldAttractionCurve"),
-    ] {
-        let path: &'static str = Box::leak(format!("m_Parameters.{field}").into_boxed_str());
+    for (prop, path) in super::particles::force_field::CURVES {
+        if super::particles::force_field::install_pair(vm, e, prop, path) {
+            continue;
+        }
         let get: &'static str = Box::leak(format!("get_{prop}_Injected").into_boxed_str());
         let set: &'static str = Box::leak(format!("set_{prop}_Injected").into_boxed_str());
         on(vm, e, FF, &[get], 1, false, move |e, vm, a| {
-            let id = me(e, a)?;
-            let stored = props::with_fields(e, id, |f, _| props::field(f, path).cloned())?;
-            // An absent curve is the constant 0.
-            let stored = stored.unwrap_or_else(|| managed::Value::Struct(managed::Fields(vec![
-                ("minMaxState".into(), managed::Value::Int(0)),
-                ("scalar".into(), managed::Value::Float(0.0)),
-                ("minScalar".into(), managed::Value::Float(0.0)),
-            ])));
-            let ty = e.managed_type(vm, "UnityEngine.ParticleSystem/MinMaxCurve")?;
-            let v = super::particles::from_serialized(e, vm, &ty, &stored, false)?.ok_or_else(|| host("MinMaxCurve value"))?;
+            let v = force_curve(e, vm, a, path)?;
             crate::native::math::put(vm, &a[1], v)?;
             Ok(None)
         });
-        on(vm, e, FF, &[set], 1, false, move |e, vm, a| {
-            let id = me(e, a)?;
-            let v = crate::native::math::deref(vm, &a[1])?;
-            let stored = super::particles::to_serialized(e, vm, &v, path)?.ok_or_else(|| host("MinMaxCurve value"))?;
-            props::update_fields(e, id, |f| props::set_field(f, path, stored))?;
-            Ok(None)
-        });
+        on(vm, e, FF, &[set], 1, false, move |e, vm, a| set_force_curve(e, vm, a, path));
+        // Older instance ABI without the two static pointer calls.
+        if e.since(2023, 1) {
+            use crysirror_dotnet::clr::runtime::MethodKey;
+            let engine = e.clone();
+            vm.bind(MethodKey::new(FF, &format!("get_{prop}"), &[], false), move |vm, a| force_curve(&engine, vm, a, path).map(Some));
+            let engine = e.clone();
+            vm.bind(MethodKey::new(FF, &format!("set_{prop}"), &["UnityEngine.ParticleSystem/MinMaxCurve"], false), move |vm, a| set_force_curve(&engine, vm, a, path));
+        }
     }
 
     // ---- LODGroup: levels (m_LODs) as LOD structs ----
     const LG: &str = "UnityEngine.LODGroup";
-    on(vm, e, LG, &["GetLODs"], 0, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let (levels, file) = props::with_fields(e, id, |f, file| (match props::field(f, "m_LODs") { Some(managed::Value::Array(v)) => v.clone(), _ => Vec::new() }, file))?;
-        let lod_ty = e.managed_type(vm, "UnityEngine.LOD")?;
-        let renderer_ty = e.managed_type(vm, "UnityEngine.Renderer")?;
-        let mut out = Vec::with_capacity(levels.len());
-        for level in levels {
-            let managed::Value::Struct(l) = level else { continue };
-            let mut renderers = Vec::new();
-            if let Some(managed::Value::Array(rs)) = props::field(&l, "renderers") {
-                for r in rs {
-                    let managed::Value::Struct(r) = r else { continue };
-                    let v = match props::field(r, "renderer") {
-                        Some(managed::Value::PPtr(p)) if p.file_id == props::INSTANCE_FILE => e.world()?.wrapper_opt(Some(p.path_id as i32)),
-                        Some(managed::Value::PPtr(p)) if p.path_id != 0 => match file { Some(f) => crate::native::loader::load_pptr(e, vm, f, *p)?, None => Value::Null },
-                        _ => Value::Null,
-                    };
-                    renderers.push(v);
-                }
-            }
-            let array = Value::Object(vm.new_array(renderer_ty.clone(), renderers)?);
-            let Value::Struct(mut rec) = vm.default_value(&lod_ty)? else { return Err(host("LOD layout")) };
-            let fields: Vec<_> = rec.fields.iter().map(|(f, _)| f.clone()).collect();
-            for f in fields {
-                let v = match vm.assembly(f.assembly)?.field(f.token)?.name.as_str() {
-                    "screenRelativeTransitionHeight" => Value::F32(props::num(props::field(&l, "screenRelativeHeight")).unwrap_or(0.0) as f32),
-                    "fadeTransitionWidth" => Value::F32(props::num(props::field(&l, "fadeTransitionWidth")).unwrap_or(0.0) as f32),
-                    "renderers" => array.clone(),
-                    _ => continue,
-                };
-                rec.fields.insert(f, v);
-            }
-            out.push(Value::Struct(rec));
-        }
-        Ok(Some(Value::Object(vm.new_array(lod_ty, out)?)))
-    });
-    on(vm, e, LG, &["SetLODs"], 1, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let items = if a[1].is_null() { Vec::new() } else { vm.array_values(&a[1])? };
-        let mut levels = Vec::with_capacity(items.len());
-        for item in &items {
-            let height = crate::native::math::f32_arg(&super::extras::get_field(vm, item, "screenRelativeTransitionHeight")?)?;
-            let fade = crate::native::math::f32_arg(&super::extras::get_field(vm, item, "fadeTransitionWidth")?)?;
-            let rs = super::extras::get_field(vm, item, "renderers")?;
-            let rs = if rs.is_null() { Vec::new() } else { vm.array_values(&rs)? };
-            let renderers = {
-                let w = e.world()?;
-                rs.iter().map(|r| {
-                    let p = w.try_id(r).map_or(crate::PPtr::default(), |t| crate::PPtr { file_id: props::INSTANCE_FILE, path_id: i64::from(t) });
-                    managed::Value::Struct(managed::Fields(vec![("renderer".into(), managed::Value::PPtr(p))]))
-                }).collect()
-            };
-            levels.push(managed::Value::Struct(managed::Fields(vec![
-                ("screenRelativeHeight".into(), managed::Value::Float(f64::from(height))),
-                ("fadeTransitionWidth".into(), managed::Value::Float(f64::from(fade))),
-                ("renderers".into(), managed::Value::Array(renderers)),
-            ])));
-        }
-        props::update_fields(e, id, |f| props::set_field(f, "m_LODs", managed::Value::Array(levels)))?;
-        Ok(None)
-    });
+    lod::install(vm, e, LG);
     // RecalculateBounds: the level renderers' world bounds, as the group's
     // local reference point and its largest world dimension over the
     // largest lossy scale axis.
     on(vm, e, LG, &["RecalculateBounds"], 0, false, |e, vm, a| {
         let id = me(e, a)?;
-        let (levels, file) = props::with_fields(e, id, |f, file| (match props::field(f, "m_LODs") { Some(managed::Value::Array(v)) => v.clone(), _ => Vec::new() }, file))?;
-        let mut renderers = Vec::new();
-        for level in &levels {
-            let managed::Value::Struct(l) = level else { continue };
-            let Some(managed::Value::Array(rs)) = props::field(l, "renderers") else { continue };
-            for r in rs {
-                let managed::Value::Struct(r) = r else { continue };
-                let rid = match props::field(r, "renderer") {
-                    Some(managed::Value::PPtr(p)) if p.file_id == props::INSTANCE_FILE => Some(p.path_id as i32),
-                    Some(managed::Value::PPtr(p)) if p.path_id != 0 => match file {
-                        Some(f) => { let v = crate::native::loader::load_pptr(e, vm, f, *p)?; e.world()?.try_id(&v) }
-                        None => None,
-                    },
-                    _ => None,
-                };
-                renderers.extend(rid);
-            }
-        }
+        let renderers = lod::renderer_ids(e, vm, id)?;
         let mut bounds: Option<(glam::Vec3, glam::Vec3)> = None;
         for r in renderers {
             let Ok((c, x)) = super::renderer::world_bounds(e, vm, r) else { continue };
@@ -265,13 +192,24 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     // box is not scaled, as the probe the renderer publishes).
     on(vm, e, "UnityEngine.ReflectionProbe", &["get_bounds_Injected", "INTERNAL_get_bounds"], 1, false, |e, vm, a| {
         let id = me(e, a)?;
-        let (offset, size) = props::with_fields(e, id, |f, _| {
-            let v = |k: &str, d: [f32; 3]| props::floats(props::field(f, k), 3).map_or(glam::Vec3::from(d), |v| glam::Vec3::new(v[0], v[1], v[2]));
-            (v("m_BoxOffset", [0.; 3]), v("m_BoxSize", [10.; 3]))
-        })?;
-        let center = { let w = e.world()?; w.world_matrix(w.transform_of(w.owner(id)?)?)?.transform_point3(offset) };
-        let b = super::mesh::bounds_value(e, vm, center, size.abs() * 0.5)?;
+        let matrix = { let w = e.world()?; w.world_matrix(w.transform_of(w.owner(id)?)?)? };
+        let (center, extent) = props::with_fields(e, id, |f, _| super::probes::bounds(f, matrix))??;
+        let b = super::mesh::bounds_value(e, vm, center, extent)?;
         crate::native::math::put(vm, &a[1], b)?;
+        Ok(None)
+    });
+    // Reflection cubes hold linear radiance: (scale, exponent, 0, 0).
+    on(vm, e, "UnityEngine.ReflectionProbe", &["get_defaultTextureHDRDecodeValues_Injected", "INTERNAL_get_defaultTextureHDRDecodeValues"], 1, true, |e, vm, a| {
+        let intensity = super::auto::static_fields(e, "UnityEngine.RenderSettings")?.0.float("m_ReflectionIntensity").unwrap_or(1.);
+        let v = e.layouts.make(vm, "UnityEngine.Vector4", &[intensity.max(0.) as f32, 1., 0., 0.])?;
+        crate::native::math::put(vm, &a[0], v)?;
+        Ok(None)
+    });
+    on(vm, e, "UnityEngine.ReflectionProbe", &["get_textureHDRDecodeValues_Injected", "INTERNAL_get_textureHDRDecodeValues"], 1, false, |e, vm, a| {
+        let id = me(e, a)?;
+        let intensity = props::with_fields(e, id, |f, _| super::probes::intensity(f))?;
+        let v = e.layouts.make(vm, "UnityEngine.Vector4", &[intensity, 1., 0., 0.])?;
+        crate::native::math::put(vm, &a[1], v)?;
         Ok(None)
     });
     // Original Win64 5.5.6f1 Player ignores the editor-only positions;
@@ -341,6 +279,12 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     // ---- SortingGroup settings ----
     const SG: &str = "UnityEngine.Rendering.SortingGroup";
     super::misc_core::bind_sorting(vm, e, SG);
+    props::table(vm, e, SG, &[("sortAtRoot", "m_SortAtRoot", props::P::Bool(false))]);
+    on(vm, e, SG, &["GetSortingGroupByIndex"], 1, true, |e, _, a| {
+        let w = e.world()?;
+        let found = super::sorting::group_at(&w, a[0].as_i32()?);
+        Ok(Some(w.wrapper_opt(found)))
+    });
     on(vm, e, SG, &["UpdateAllSortingGroups"], 0, true, |e, _, _| { super::sorting::refresh(e)?; Ok(None) });
 
     // ---- AvatarMask: body parts (m_Mask) and transform paths (m_Elements) ----
@@ -629,10 +573,52 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
-    // The billboard's shader inputs are not produced (assets are not drawn).
-    on(vm, e, BA, &["MakeMaterialProperties"], 2, false, |_, _, _| {
-        Err(host("BillboardAsset.MakeMaterialProperties: billboard rendering is not implemented"))
-    });
+    if e.unity_version.starts_with("5.") {
+        for (method,n) in [("MakePreviewMesh",1),("MakeRenderMesh",1),("MakeRenderMesh",4)] {
+            on(vm,e,BA,&[method],n,false,move |e,_,a|{
+                let id=me(e,a)?;
+                let mesh=e.world()?.id(&a[1])?;
+                let vertices=read_list(e,id,"vertices",2)?;
+                let indices=read_list(e,id,"indices",1)?;
+                let dimensions=props::with_fields(e,id,|f,_| ["width","height","bottom"].map(|k|props::num(props::field(f,k)).unwrap_or(0.) as f32))?;
+                let params = if n==4 {
+                    Some(Vec4::new(a[2].as_f32()?,a[3].as_f32()?,a[4].as_f32()?,0.))
+                }else{None};
+                let geometry=billboard5::make(&vertices,&indices,dimensions,method=="MakePreviewMesh",params)?;
+                e.gfx()?.store_mesh(mesh,geometry);
+                Ok(None)
+            });
+        }
+    }
+    if e.unity_version.starts_with("5.") {
+        let instance = e.unity_version.starts_with("5.0.") || e.unity_version.starts_with("5.1.");
+        let legacy = instance || e.unity_version.starts_with("5.2.");
+        on(vm, e, BA, &["MakeMaterialProperties"], if instance { 5 } else { 2 }, false, move |e, vm, a| {
+            let id = me(e, a)?;
+            let ptr = super::renderer::block(e, vm, &a[1])?.0;
+            let camera = e.world()?.id(&a[2])?;
+            let camera_to_world = super::camera::view(e, camera)?.world_to_camera.inverse();
+            let images = read_list(e, id, "imageTexCoords", 4)?;
+            let (dimensions, rotated) = props::with_fields(e, id, |f, _| {
+                let rotated = match f.get("rotated") {
+                    Some(managed::Value::Array(items)) => items.iter().map(|v| props::num(Some(v)).unwrap_or(0.) != 0.).collect(),
+                    Some(managed::Value::Bytes(items)) => items.iter().map(|&v| v != 0).collect(),
+                    _ => Vec::new(),
+                };
+                (["width", "height", "bottom"].map(|k| props::num(f.get(k)).unwrap_or(0.) as f32), rotated)
+            })?;
+            let scale = if instance {
+                Some(Vec4::new(a[3].as_f32()?, a[4].as_f32()?, a[5].as_f32()?, 0.))
+            } else { None };
+            let block = billboard5::properties(camera_to_world, dimensions, &images, &rotated, legacy, scale)?;
+            e.native_set(ptr, super::values::NativeValue::Block(block))?;
+            Ok(None)
+        });
+    } else {
+        on(vm, e, BA, &["MakeMaterialProperties"], 2, false, |_, _, _| {
+            Err(host("BillboardAsset.MakeMaterialProperties: unsupported shader property layout"))
+        });
+    }
     super::substance::install(vm, e);
     let _ = Vec4::ZERO;
 }

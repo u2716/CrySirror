@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "upstream_pin": "456834ecf2e5686813802c37efd829310485c57d",
-  "authority": "Fixed reviewed support metadata. inventory_arc_unpacker.py reads these explicit entries; it never infers support from upstream registrations, Rust filenames, templates, or string matches. Native FORMATS/registrations are checked only for agreement.",
+  "authority": "Fixed reviewed support metadata. The inventory tool reads these explicit entries; it never infers support from upstream registrations, Rust filenames, templates, or string matches. Native FORMATS/registrations are checked only for agreement.",
   "status_meaning": {
     "ported": "Named native image variants have a concrete registered Rust implementation; listed limits and evidence still apply. This does not mean every title/layout is supported.",
     "partial": "Registered concrete implementation with an explicit variant/resource/codec or evidence boundary. Do not erase limits when regenerating inventory.",
@@ -32,7 +32,7 @@
         "ignored_external": 2
       },
       "external_validation_summary": {
-        "command": "ARC_UNPACKER_SOURCE=/absolute/path/to/complete/pinned/arc_unpacker cargo test -p crysirror-formats-arc --test images_a -- --ignored --nocapture",
+        "command": "ARC_UNPACKER_SOURCE=/absolute/path/to/pinned/checkout cargo test -p crysirror-formats-arc --test images_a -- --ignored --nocapture",
         "passed": 2,
         "pixel_comparisons": 38,
         "exact_rgba_comparisons": 37,
@@ -597,7 +597,7 @@
         "Only listed native variants are implemented; malformed, truncated or unsupported layouts fail.",
         "Safe CPU ImageSurface output only: no original-VM, full-game, animation/pivot or console-host compatibility claim.",
         "Encoded and decoded byte/dimension limits apply; sibling dependencies and keys remain client-scoped.",
-        "This is reuse of the existing native decoder, not a newly completed arc_unpacker CBG port.",
+        "This reuses the existing native CBG decoder.",
         "This round has one self-authored CBGv1 registered-service smoke; CBGv2 has no new external pixel comparison. Previous BGI gameplay evidence is separate and not counted here."
       ],
       "evidence": {

@@ -8,7 +8,8 @@ runtime that maps i386 guest images can use it through the same `Bus` seam.
 ## Contract
 
 - `Cpu::run(bus, budget, trap)` executes from guest memory through a `Bus`
-  (checked reads and writes; an error is an access fault). It never produces
+  (checked reads and writes; an error is an access fault). `Bus::code` may
+  give 16 bytes at once for faster decoding. It never produces
   host machine code and has no unsafe code.
 - It stops with `Stop::Trap(eip)` before executing an address the caller
   reserves (import thunks, return sentinels), `Stop::Budget` after `budget`

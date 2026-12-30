@@ -1,15 +1,19 @@
 # BGI integrated runtime
 
-Mode: `integrated`. The default desktop registers this crate as `bgi`.
-The complete native core, archive/image readers, BP interpreter, graphics,
-text/effects, audio and original saves are maintained as internal modules.
-The upstream source revision and per-file digests are in [SOURCE.json](SOURCE.json).
+Mode: `integrated`. CrySirror registers `bgi` and uses `ethornell-vm`
+with `embedded, flash` on Windows, Linux and macOS.
+Desktop playback uses the upstream HostRuntime with CrySirror resource and save callbacks. The workspace runtime remains available on other platforms.
+
+The host indexes resources and restores the save overlay before boot. A session holds an exclusive writer lock. The index allows 100,000 entries per tree, depth 64 and 256 MiB of restored user files.
+
+See the [desktop update procedure](../../docs/INTEGRATED_ENGINES.md) and
+[retained source provenance](UPSTREAM.md).
 
 ## Host boundary
 
 `adapter.rs` creates and drives the runtime on a session worker. CrySirror owns
 the window/event loop, presentation and audio device. The default
-`crysirror-host` path returns immutable completed CPU-composed RGBA frames and
+`crysirror-host` path returns immutable completed RGBA frames and
 session-owned Kira stereo float PCM at 48 kHz. It does not enable the original
 standalone desktop event loop or CPAL device. PCM is drained between bounded
 clock catch-up slices; the native buffer rejects more than two seconds of
@@ -21,14 +25,14 @@ Original archives stay in place, including the installed `Install/` view.
 Native writes to the logical primary root use a private writable overlay;
 subsequent native reads see that overlay before read-only installed resources.
 This includes `BGI.gdb` and keeps the existing broader configuration/save policy.
-Upstream's narrower writable-name whitelist is not substituted for this policy.
+The injected user store opts into the installation-root overlay.
 Native saves remain runtime-owned; framework snapshots are unsupported.
 NLS follows the native profile, optional host `gbk` policy and native UTF-8 mode
 selectors. No game data, game-specific key or font is bundled.
 
 ## Standalone Flash movies
 
-Mode: `integrated`. [`flash.rs`](src/flash.rs) registers a second adapter,
+Mode: `integrated`. [`crysirror-flash`](../crysirror-flash/src/lib.rs) registers a second adapter,
 `flash`, over the Ruffle player this runtime embeds for its ActiveX Flash
 controls (`native_app/graph_flash.rs`; Ruffle pin `f64085ef`). `crysirror play
 movie.swf` (or a folder that no engine claims and that holds an SWF, the

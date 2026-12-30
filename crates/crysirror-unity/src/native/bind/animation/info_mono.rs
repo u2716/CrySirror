@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exact standalone Linux Mono layer and state query entrypoints. State info
+//! Mono layer and state query entrypoints. State info
 //! reads the same outgoing/incoming cursors used for the evaluator's pose.
 use super::{ANIMATOR, Engine, R, STATE, Shared, host, prepare, state_sample};
 use crate::native::{
     bind::{
-        managed_utf16,
         binding_spans::Allocator,
+        managed_utf16,
         props::mono6::{component_receiver, matches_call},
     },
     math::{Layout, put},
@@ -25,7 +25,8 @@ const MAX_LAYER_NAME_UNITS: usize = 4096;
 #[derive(Clone)]
 enum Op {
     Count,
-    Index(TypeHandle),
+    Index(Option<TypeHandle>),
+    DirectName,
     Name(TypeHandle, Allocator),
     ReadWeight,
     WriteWeight,
@@ -77,34 +78,12 @@ fn state_layout(e: &Engine, vm: &mut Runtime, asm: usize, def: &MethodDef) -> Op
     Some(layout)
 }
 
-fn linux_span(
-    e: &Engine,
-    vm: &mut Runtime,
-    asm: usize,
-    sig: &TypeSig,
-) -> Option<(TypeSig, TypeHandle)> {
-    let (shape, span) = managed_utf16::parameter(vm, asm, sig)?;
-    let module = vm.assembly(span.assembly).ok()?;
-    let verified = match e.unity_version.as_str() {
-        "6000.7.0f1" => {
-            module.name == "UnityEngine.ScriptingModule"
-                && u128::from_le_bytes(module.module_version_id)
-                    == 0x1bb006f45e425f8a4c5c41c79045a295
-        }
-        _ => {
-            module.name == "UnityEngine.CoreModule"
-                && crate::native::bind::props::mono6::verified_linux_core(
-                    e,
-                    module.module_version_id,
-                )
-        }
-    };
-    verified.then_some((shape, span))
-}
-
-fn install_hash(vm: &mut Runtime, e: &Engine, asm: usize, owner: &TypeHandle, token: u32) {
+fn install_hash(vm: &mut Runtime, asm: usize, owner: &TypeHandle) {
     const HASH: &str = "StringToHash_Injected";
-    let Ok(def) = vm.assembly(asm).and_then(|a| a.method(token)) else {
+    let Ok(hash) = vm.find_method(asm, ANIMATOR, HASH, 1) else {
+        return;
+    };
+    let Ok(def) = vm.assembly(asm).and_then(|a| a.method(hash.token)) else {
         return;
     };
     let def = def.clone();
@@ -118,7 +97,7 @@ fn install_hash(vm: &mut Runtime, e: &Engine, asm: usize, owner: &TypeHandle, to
     {
         return;
     }
-    let Some((sig, span)) = linux_span(e, vm, asm, sig) else {
+    let Some((sig, span)) = managed_utf16::parameter(vm, asm, sig) else {
         return;
     };
     if !matches_call(&def, &[sig], &TypeSig::I4) {
@@ -138,35 +117,30 @@ fn install_hash(vm: &mut Runtime, e: &Engine, asm: usize, owner: &TypeHandle, to
     );
 }
 
-pub(in crate::native::bind) fn install(
-    vm: &mut Runtime,
-    e: &Shared,
-    allocator: Allocator,
-) {
-    let Some(asm) = super::super::parameters::verified_linux_animation(vm, e) else {
+pub(in crate::native::bind) fn install(vm: &mut Runtime, e: &Shared, allocator: Option<Allocator>) {
+    let Some(asm) = super::super::parameters::animator_module(vm, e) else {
         return;
     };
     let Ok(animator) = vm.find_type(asm, ANIMATOR) else {
         return;
     };
-    let (start, has_state) = if e.unity_version == "6000.7.0f1" {
-        (0x0600_028b, 0x0600_02be)
-    } else {
-        (0x0600_0259, 0x0600_028b)
-    };
-    install_hash(vm, e, asm, &animator, has_state + 1);
-    for (name, token, argc) in [
-        ("get_layerCount_Injected", start, 1),
-        ("GetLayerName_Injected", start + 1, 3),
-        ("GetLayerIndex_Injected", start + 2, 2),
-        ("GetLayerWeight_Injected", start + 3, 2),
-        ("SetLayerWeight_Injected", start + 4, 3),
-        ("GetAnimatorStateInfo_Injected", start + 5, 4),
-        ("GetAnimatorClipInfoCount_Injected", start + 7, 3),
-        ("IsInTransition_Injected", start + 11, 2),
-        ("HasState_Injected", has_state, 3),
+    install_hash(vm, asm, &animator);
+    for (name, argc) in [
+        ("get_layerCount_Injected", 1),
+        ("GetLayerName_Injected", 3),
+        ("GetLayerName_Injected", 2),
+        ("GetLayerIndex_Injected", 2),
+        ("GetLayerWeight_Injected", 2),
+        ("SetLayerWeight_Injected", 3),
+        ("GetAnimatorStateInfo_Injected", 4),
+        ("GetAnimatorClipInfoCount_Injected", 3),
+        ("IsInTransition_Injected", 2),
+        ("HasState_Injected", 3),
     ] {
-        let Ok(def) = vm.assembly(asm).and_then(|a| a.method(token)) else {
+        let Ok(method) = vm.find_method(asm, ANIMATOR, name, argc) else {
+            continue;
+        };
+        let Ok(def) = vm.assembly(asm).and_then(|a| a.method(method.token)) else {
             continue;
         };
         if def.owner != animator.token
@@ -182,12 +156,28 @@ pub(in crate::native::bind) fn install(
             "get_layerCount_Injected" => {
                 (Op::Count, &["System.IntPtr"], vec![TypeSig::I], TypeSig::I4)
             }
+            "GetLayerName_Injected" if argc == 2 => (
+                Op::DirectName,
+                &["System.IntPtr", "System.Int32"],
+                vec![TypeSig::I, TypeSig::I4],
+                TypeSig::String,
+            ),
+            "GetLayerIndex_Injected" if def.signature.params[1] == TypeSig::String => (
+                Op::Index(None),
+                &["System.IntPtr", "System.String"],
+                vec![TypeSig::I, TypeSig::String],
+                TypeSig::I4,
+            ),
             "GetLayerName_Injected" | "GetLayerIndex_Injected" => {
-                let Some((shape, span)) = linux_span(e, vm, asm, &def.signature.params[argc - 1])
+                let Some((shape, span)) =
+                    managed_utf16::parameter(vm, asm, &def.signature.params[argc - 1])
                 else {
                     continue;
                 };
                 if argc == 3 {
+                    let Some(allocator) = &allocator else {
+                        continue;
+                    };
                     (
                         Op::Name(span, allocator.clone()),
                         &["System.IntPtr", "System.Int32", BYTE_SPAN],
@@ -196,7 +186,7 @@ pub(in crate::native::bind) fn install(
                     )
                 } else {
                     (
-                        Op::Index(span),
+                        Op::Index(Some(span)),
                         &["System.IntPtr", BYTE_SPAN],
                         vec![TypeSig::I, shape],
                         TypeSig::I4,
@@ -284,7 +274,11 @@ fn dispatch(op: &Op, e: &Engine, vm: &mut Runtime, id: i32, a: &[Value]) -> R<Op
             Some(Value::I32(n as i32))
         }
         Op::Index(span) => {
-            let text = managed_utf16::read(vm, &a[0], span, MAX_LAYER_NAME_UNITS)?;
+            let text = match span {
+                Some(span) => managed_utf16::read(vm, &a[0], span, MAX_LAYER_NAME_UNITS)?,
+                None if a[0].is_null() => None,
+                None => Some(crate::native::text(vm, &a[0])?),
+            };
             let hash = crate::animator::crc32(text.as_deref().unwrap_or(""));
             let n = if prepared()? {
                 e.animators()?.instances[&id]
@@ -298,9 +292,8 @@ fn dispatch(op: &Op, e: &Engine, vm: &mut Runtime, id: i32, a: &[Value]) -> R<Op
             };
             Some(Value::I32(n))
         }
-        Op::Name(span, allocator) => {
+        Op::Name(..) | Op::DirectName => {
             let layer = i(0)? as usize;
-            managed_utf16::typed_referenced_value(vm, &a[1], span)?;
             let name = if prepared()? {
                 e.animators()?.instances[&id]
                     .motion
@@ -310,8 +303,14 @@ fn dispatch(op: &Op, e: &Engine, vm: &mut Runtime, id: i32, a: &[Value]) -> R<Op
             } else {
                 None
             };
-            allocator.write_string(vm, &a[1], name.as_deref().unwrap_or(""))?;
-            None
+            let name = name.as_deref().unwrap_or("");
+            if let Op::Name(span, allocator) = op {
+                managed_utf16::typed_referenced_value(vm, &a[1], span)?;
+                allocator.write_string(vm, &a[1], name)?;
+                None
+            } else {
+                Some(Value::Object(vm.string(name)?))
+            }
         }
         Op::ReadWeight => {
             let layer = i(0)? as usize;
@@ -376,12 +375,15 @@ fn dispatch(op: &Op, e: &Engine, vm: &mut Runtime, id: i32, a: &[Value]) -> R<Op
                 match slot {
                     None => 0,
                     Some(idx) => {
-                        let Some(clip) = inst.motion.clips.get(idx) else {
-                            return Err(host(
-                                "Animator blend-tree port counting is not implemented",
-                            ));
-                        };
-                        i32::from(clip.is_some() && inst.playback.state_weight(layer, next) != 0.)
+                        let mut leaves = Vec::new();
+                        inst.motion.clip_weights(
+                            idx,
+                            &inst.params,
+                            inst.playback.state_weight(layer, next),
+                            &mut leaves,
+                        );
+                        i32::try_from(leaves.len())
+                            .map_err(|_| host("Animator clip count overflow"))?
                     }
                 }
             };

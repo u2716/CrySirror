@@ -34,8 +34,21 @@ fn append(
     matrix: Mat4,
     atlas: [Option<Vec4>; 2],
 ) -> R<()> {
+    append_range(dst, src, extra, matrix, atlas, 0..src.positions.len())
+}
+
+/// CombineMeshes copies a submesh's contiguous vertex range. Static
+/// batching uses the entire stream and may supply an extra stream.
+pub(super) fn append_range(
+    dst: &mut MeshData,
+    src: &MeshData,
+    extra: Option<&MeshData>,
+    matrix: Mat4,
+    atlas: [Option<Vec4>; 2],
+    range: std::ops::Range<usize>,
+) -> R<()> {
     let base = dst.positions.len();
-    let n = src.positions.len();
+    let n = range.len();
     if base.saturating_add(n) > 16_777_216 || !matrix.is_finite() {
         return Err(host("invalid static batch geometry"));
     }
@@ -43,13 +56,22 @@ fn append(
     let linear = Mat3::from_mat4(matrix);
     let normal = linear.inverse().transpose();
     let sign = linear.determinant().signum();
+    fn selected<'a, T>(data: &'a [T], range: &std::ops::Range<usize>, total: usize) -> R<&'a [T]> {
+        if data.is_empty() {
+            return Ok(data);
+        }
+        if data.len() != total {
+            return Err(host("static batch channel length mismatch"));
+        }
+        data.get(range.clone()).ok_or_else(|| host("Mesh vertex range out of bounds"))
+    }
     macro_rules! stream {
         ($field:ident) => {
-            if !extra.$field.is_empty() {
+            selected(if !extra.$field.is_empty() {
                 &extra.$field
             } else {
                 &src.$field
-            }
+            }, &range, src.positions.len())?
         };
     }
     channel(
@@ -99,6 +121,7 @@ fn append(
                 &src.uv[0]
             };
         }
+        let uv = selected(uv, &range, src.positions.len())?;
         channel(&mut dst.uv[i], uv, base, n, Vec4::ZERO, |mut v| {
             if let Some(t) = transform {
                 v.x = v.x * t.x + t.z;
@@ -170,13 +193,13 @@ fn install_owner(vm: &mut Runtime, e: &Shared, owner: &str) {
                     continue;
                 }
                 let stream =
-                    member(vm, &item, "additionalVertexStreamsMeshInstanceID")?.as_i32()?;
+                    crate::native::bind::entity_ids::field(vm, &item, &["additionalVertexStreamsMeshInstanceID"])?;
                 let extra = if stream != 0 {
                     Some(mesh(e, stream)?)
                 } else {
                     None
                 };
-                let renderer = member(vm, &item, "rendererInstanceID")?.as_i32()?;
+                let renderer = crate::native::bind::entity_ids::field(vm, &item, &["rendererInstanceID"])?;
                 let mut atlas = [None; 2];
                 for (i, (key, name)) in [
                     ("m_LightmapIndex", "lightmapScaleOffset"),
@@ -203,6 +226,13 @@ fn install_owner(vm: &mut Runtime, e: &Shared, owner: &str) {
             Ok(Some(Value::Object(obj)))
         },
     );
+    on(vm, e, owner, &["IsMeshBatchable"], 1, true, |e, _, a| {
+        let id = e.world()?.try_id(&a[0]);
+        Ok(crate::native::math::boolean(match id {
+            Some(id) => !mesh(e, id)?.script_access_disabled,
+            None => false,
+        }))
+    });
     on(vm, e, owner, &["InternalCombineIndices"], 2, true, |e, vm, a| {
         combine_indices(e, vm, &a[0], &a[1])
     });
@@ -217,7 +247,7 @@ fn install_owner(vm: &mut Runtime, e: &Shared, owner: &str) {
 /// The source mesh: an instance ID, or the object itself through 4.0.
 fn source_mesh(e: &Engine, vm: &mut Runtime, item: &Value) -> R<i32> {
     match member(vm, item, "meshInstanceID") {
-        Ok(id) => id.as_i32(),
+        Ok(id) => crate::native::bind::entity_ids::decode(vm, &id),
         Err(_) => {
             let object = member(vm, item, "mesh")?;
             e.world()?.id(&object)

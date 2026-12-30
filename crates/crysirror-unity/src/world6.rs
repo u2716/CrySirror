@@ -45,6 +45,8 @@ pub struct UnityMaterial {
     /// resolve against it); empty when decoded without one.
     pub file: String,
     pub shader: String,
+    /// Runtime shader identity, absent for standalone asset conversion.
+    pub shader_id: Option<i32>,
     pub textures: HashMap<String, TexEnv>,
     pub floats: HashMap<String, f32>,
     pub colors: HashMap<String, [f32; 4]>,
@@ -94,10 +96,23 @@ pub fn shader_name(f: &Fields) -> String {
     f.fields("m_ParsedForm").and_then(|p| p.string("m_Name")).or_else(|| f.string("m_Name")).unwrap_or("").to_owned()
 }
 
+/// The split Material layout stores inactive names in m_InvalidKeywords.
+/// An empty valid list is authoritative, even if an old string is present.
+pub(crate) fn material_keywords(f: &Fields) -> Vec<String> {
+    if let Some(valid) = f.array("m_ValidKeywords") {
+        return valid.iter().filter_map(|k| match k {
+            Value::String(name) => Some(name.clone()),
+            _ => None,
+        }).collect();
+    }
+    f.string("m_ShaderKeywords").unwrap_or_default()
+        .split_whitespace().map(str::to_owned).collect()
+}
+
 impl UnityMaterial {
     pub fn decode(f: &Fields, shader: String) -> Self {
         let mut m = UnityMaterial { name: f.string("m_Name").unwrap_or("").to_owned(), shader, render_queue: f.int("m_CustomRenderQueue").unwrap_or(-1) as i32, ..Default::default() };
-        m.keywords = f.array("m_ValidKeywords").unwrap_or(&[]).iter().filter_map(|k| if let Value::String(s) = k { Some(s.clone()) } else { None }).collect();
+        m.keywords = material_keywords(f);
         let Some(props) = f.fields("m_SavedProperties") else { return m };
         let entries = |list: &str| -> Vec<(String, Value)> {
             props
@@ -160,10 +175,15 @@ pub enum TexUse {
     /// Unity metallic (R) / smoothness (A) at `smoothness` ×1000, as glTF
     /// roughness (G) / metalness (B).
     MetallicGloss { smoothness_milli: u16 },
+    /// HDRP mask (metal/occlusion/detail/smoothness) to glTF ORM. Preserve
+    /// the exact per-material remap endpoints in the texture cache key.
+    HdMask { ranges: [[u32; 2]; 3] },
     /// Occlusion in G (Unity) as R.
     Occlusion,
     /// Linear diffuse light, stored as RGB without color-space conversion.
     BakedRadiance,
+    /// Four independent, linear baked visibility lanes.
+    BakedShadowMask,
     /// Direction in Unity world coordinates, alpha carries normalization.
     BakedDirection,
 }
@@ -204,9 +224,31 @@ pub fn engine_material(m: &UnityMaterial, image: &mut dyn FnMut(&TexEnv, TexUse)
     if skipped {
         return Ok((PbrMaterial::default(), ShaderSupport::Skipped));
     }
-    let mut out = PbrMaterial { specular_factor: 0.5, ..Default::default() };
+    // Standard's metallic workflow and the Lit shaders use 0.04 linear
+    // dielectric F0. The shared BRDF already supplies this value at unit
+    // strength. Halving its weight here also darkened the Fresnel input.
+    let metallic_workflow = match lower.as_str() {
+        "standard" => true,
+        "universal render pipeline/lit" | "universal render pipeline/complex lit" =>
+            !m.keyword("_SPECULAR_SETUP") && m.float("_WorkflowMode") != Some(0.),
+        "hdrp/lit" | "hdrp/littessellation" =>
+            !m.keyword("_MATERIAL_FEATURE_SPECULAR_COLOR") && m.float("_MaterialID") != Some(4.),
+        _ => false,
+    };
+    let mut out = PbrMaterial {
+        specular_factor: if metallic_workflow { 1. } else { 0.5 },
+        ..Default::default()
+    };
     let mut support = ShaderSupport::Mapped;
-    let base_slot = ["_BaseMap", "_MainTex", "_BaseColorMap", "_AlbedoMap"].into_iter().find(|n| m.texture(n).is_some());
+    // HDRP Lit keeps legacy _MainTex and _Cutoff for the GI baker.
+    let hd = lower.starts_with("hdrp/") || (m.float("_SurfaceType").is_some()
+        && (m.float("_AlphaCutoffEnable").is_some() || m.texture("_BaseColorMap").is_some()));
+    let slots = if hd {
+        ["_BaseColorMap", "_BaseMap", "_MainTex", "_AlbedoMap"]
+    } else {
+        ["_BaseMap", "_MainTex", "_BaseColorMap", "_AlbedoMap"]
+    };
+    let base_slot = slots.into_iter().find(|n| m.texture(n).is_some());
     let color = m.color("_BaseColor").or_else(|| m.color("_Color")).unwrap_or([1.; 4]);
     out.base_color_factor = linear_color(color);
     if let Some(slot) = base_slot {
@@ -221,28 +263,57 @@ pub fn engine_material(m: &UnityMaterial, image: &mut dyn FnMut(&TexEnv, TexUse)
     let float = |n: &str| m.float(n);
     // Surface type / alpha clipping (URP: _Surface 1 transparent,
     // _AlphaClip 1 cutout; legacy: _Mode 1 cutout, 2/3 fade/transparent).
-    let transparent = float("_Surface") == Some(1.) || matches!(float("_Mode"), Some(m) if m >= 2.);
-    let clip = float("_AlphaClip") == Some(1.) || float("_Mode") == Some(1.) || m.keyword("_ALPHATEST_ON");
-    out.alpha_cutoff = float("_Cutoff").or_else(|| float("_AlphaCutoff")).unwrap_or(0.5).clamp(0., 1.);
+    let transparent = if hd {
+        float("_SurfaceType") == Some(1.) || m.keyword("_SURFACE_TYPE_TRANSPARENT")
+    } else {
+        float("_Surface") == Some(1.) || matches!(float("_Mode"), Some(m) if m >= 2.)
+    };
+    let clip = m.keyword("_ALPHATEST_ON") || if hd {
+        float("_AlphaCutoffEnable") == Some(1.)
+    } else {
+        float("_AlphaClip") == Some(1.) || float("_Mode") == Some(1.)
+    };
+    out.alpha_cutoff = if hd { float("_AlphaCutoff") } else {
+        float("_Cutoff").or_else(|| float("_AlphaCutoff"))
+    }.unwrap_or(0.5).clamp(0., 1.);
     out.alpha_mode = if transparent {
-        if float("_Blend") == Some(2.) { AlphaMode::Additive } else { AlphaMode::Blend }
+        let additive = if hd { float("_BlendMode") == Some(1.) } else { float("_Blend") == Some(2.) };
+        if additive { AlphaMode::Additive } else { AlphaMode::Blend }
     } else if clip {
         AlphaMode::Mask
     } else {
         AlphaMode::Opaque
     };
-    out.double_sided = float("_Cull").or_else(|| float("_CullMode")) == Some(0.) || float("_TwoSided").is_some_and(|t| t != 2.);
+    out.double_sided = (hd && float("_DoubleSidedEnable") == Some(1.)) || float("_Cull").or_else(|| float("_CullMode")) == Some(0.) || float("_TwoSided").is_some_and(|t| t != 2.);
     let smoothness = float("_Smoothness").or_else(|| float("_Glossiness")).unwrap_or(0.5).clamp(0., 1.);
     out.metallic_factor = float("_Metallic").unwrap_or(0.).clamp(0., 1.);
     out.roughness_factor = 1. - smoothness;
-    if let Some(t) = m.texture("_BumpMap").or_else(|| m.texture("_NormalMap")).or_else(|| m.texture("_Normal_map")).cloned() {
+    let normal = if hd { m.texture("_NormalMap") } else {
+        m.texture("_BumpMap").or_else(|| m.texture("_NormalMap")).or_else(|| m.texture("_Normal_map"))
+    };
+    if let Some(t) = normal.cloned() {
         if let Some(i) = image(&t, TexUse::Normal)? {
             out.normal_texture = Some(i);
             out.normal_encoding = NormalEncoding::Rgb;
-            out.normal_scale = float("_BumpScale").unwrap_or(1.).clamp(-4., 4.);
+            out.normal_scale = if hd { float("_NormalScale").unwrap_or(1.).clamp(0., 8.) }
+                else { float("_BumpScale").unwrap_or(1.).clamp(-4., 4.) };
         }
     }
-    if let Some(t) = m.texture("_MetallicGlossMap").cloned() {
+    if hd && let Some(mask) = m.texture("_MaskMap") {
+        let range = |lo, hi| [float(lo).unwrap_or(0.).to_bits(), float(hi).unwrap_or(1.).to_bits()];
+        let ranges = [
+            range("_AORemapMin", "_AORemapMax"),
+            range("_SmoothnessRemapMin", "_SmoothnessRemapMax"),
+            range("_MetallicRemapMin", "_MetallicRemapMax"),
+        ];
+        if let Some(i) = image(mask, TexUse::HdMask { ranges })? {
+            out.occlusion_texture = Some(i);
+            out.occlusion_strength = 1.;
+            out.metallic_roughness_texture = Some(i);
+            out.metallic_factor = 1.;
+            out.roughness_factor = 1.;
+        }
+    } else if let Some(t) = m.texture("_MetallicGlossMap").cloned() {
         let scale = float("_GlossMapScale").unwrap_or(smoothness).clamp(0., 1.);
         if let Some(i) = image(&t, TexUse::MetallicGloss { smoothness_milli: (scale * 1000.) as u16 })? {
             out.metallic_roughness_texture = Some(i);
@@ -250,13 +321,18 @@ pub fn engine_material(m: &UnityMaterial, image: &mut dyn FnMut(&TexEnv, TexUse)
             out.roughness_factor = 1.;
         }
     }
-    if let Some(t) = m.texture("_OcclusionMap").cloned() {
+    if out.occlusion_texture.is_none() && let Some(t) = m.texture("_OcclusionMap").cloned() {
         if let Some(i) = image(&t, TexUse::Occlusion)? {
             out.occlusion_texture = Some(i);
             out.occlusion_strength = float("_OcclusionStrength").unwrap_or(1.).clamp(0., 1.);
         }
     }
-    if m.keyword("_EMISSION") {
+    if hd && let Some(c) = m.color("_EmissiveColor") {
+        out.emissive_factor = [c[0].max(0.), c[1].max(0.), c[2].max(0.)];
+        if out.emissive_factor != [0.; 3] && let Some(t) = m.texture("_EmissiveColorMap") {
+            out.emissive_texture = image(t, TexUse::Color)?;
+        }
+    } else if m.keyword("_EMISSION") {
         let e = m.color("_EmissionColor").unwrap_or([0.; 4]);
         out.emissive_factor = [e[0].max(0.), e[1].max(0.), e[2].max(0.)];
         if let Some(t) = m.texture("_EmissionMap").cloned() {
@@ -314,6 +390,11 @@ pub fn engine_material(m: &UnityMaterial, image: &mut dyn FnMut(&TexEnv, TexUse)
         support = ShaderSupport::Approximated;
     } else if !family_mapped {
         support = ShaderSupport::Approximated;
+    }
+    // Alpha clipping is independent of the blend equation. Transparent
+    // PBR draws read their discard threshold from a separate uniform.
+    if clip && out.alpha_mode.transparent() {
+        out.blend_alpha_test = out.alpha_cutoff;
     }
     Ok((out, support))
 }
@@ -487,11 +568,12 @@ fn downsample(mut img: ImageSurface, max: u32) -> ImageSurface {
 /// Convert decoded Unity texels for an engine slot.
 pub fn convert_texels(img: &mut ImageSurface, usage: TexUse) {
     match usage {
-        TexUse::Color | TexUse::BakedRadiance => {}
+        TexUse::Color | TexUse::BakedRadiance | TexUse::BakedShadowMask => {}
         TexUse::BakedDirection => {
-            // Unity to GLB reflects world Z, including encoded dominant direction.
+            // Both glTF mesh paths mirror normals across X. Reflect the
+            // same component of (rgb - 0.5), preserving the alpha divisor.
             for pixel in img.rgba.chunks_exact_mut(4) {
-                pixel[2] = 255 - pixel[2];
+                pixel[0] = 255 - pixel[0];
             }
         }
         TexUse::Normal => {
@@ -500,7 +582,10 @@ pub fn convert_texels(img: &mut ImageSurface, usage: TexUse) {
                 let y = f32::from(px[1]) / 255. * 2. - 1.;
                 let z = (1. - x * x - y * y).max(0.).sqrt();
                 px[0] = ((x * 0.5 + 0.5) * 255. + 0.5) as u8;
-                px[1] = ((y * 0.5 + 0.5) * 255. + 0.5) as u8;
+                // Both Unity mesh exporters flip V. Tangents regenerated
+                // from those UVs have a reversed bitangent, so negate the
+                // tangent-space Y component when baking the PBR texture.
+                px[1] = 255 - px[1];
                 px[2] = ((z * 0.5 + 0.5) * 255. + 0.5) as u8;
                 px[3] = 255;
             }
@@ -513,6 +598,22 @@ pub fn convert_texels(img: &mut ImageSurface, usage: TexUse) {
                 px[0] = 255;
                 px[1] = rough.clamp(0., 255.) as u8;
                 px[2] = metal;
+                px[3] = 255;
+            }
+        }
+        TexUse::HdMask { ranges } => {
+            let remap = ranges.map(|[a, b]| {
+                let lo = f32::from_bits(a);
+                (lo, f32::from_bits(b) - lo)
+            });
+            for px in img.rgba.chunks_exact_mut(4) {
+                let [metal, ao, _, smooth] = [px[0], px[1], px[2], px[3]];
+                for (i, value) in [ao, smooth, metal].into_iter().enumerate() {
+                    let (lo, scale) = remap[i];
+                    let v = lo + (value as f32 / 255.) * scale;
+                    let v = if i == 1 { 1. - v } else { v };
+                    px[i] = (255. * v.clamp(0., 1.)).round() as u8;
+                }
                 px[3] = 255;
             }
         }
@@ -689,7 +790,65 @@ pub struct RendererLightmap {
     pub tiling_offset: [f32; 4],
 }
 
-/// Assemble static receivers whose native lightmap TEXCOORD1 falls back to UV0.
+/// Unity falls back to UV0 for receivers without a separate lightmap UV.
+pub(crate) fn bind_irradiance(
+    m: &mut PbrMaterial,
+    color: usize,
+    direction: Option<usize>,
+    st: [f32; 4],
+    secondary_uv: bool,
+) -> Result<()> {
+    bind_irradiance_masked(m, color, direction, None, st, secondary_uv)
+}
+
+pub(crate) fn bind_irradiance_masked(
+    m: &mut PbrMaterial,
+    color: usize,
+    direction: Option<usize>,
+    mask: Option<usize>,
+    [sx, sy, ox, oy]: [f32; 4],
+    secondary_uv: bool,
+) -> Result<()> {
+    use crysirror_scene::effect::AtlasShadowMask;
+    anyhow::ensure!(m.effect.is_none() && m.toon.is_none() && !m.unlit,
+        "lightmap requires a lit surface without another effect");
+    let scale = [sx, sy];
+    let offset = [ox, 1. - sy - oy];
+    let directional = direction.is_some();
+    // HDRP MaskMap conversion packs AO in MR.r. Reuse that sample so a
+    // separate linear shadowmask fits even at the 16-texture device limit.
+    let shadowmask = match (mask, m.occlusion_texture) {
+        (None, _) => None,
+        (Some(_), None) => Some(AtlasShadowMask::Visibility),
+        (Some(_), Some(ao)) if Some(ao) == m.metallic_roughness_texture =>
+            Some(AtlasShadowMask::VisibilityWithPackedAo),
+        _ => anyhow::bail!("independent AO and shadowmask need separate bindings"),
+    };
+    m.effect = Some(if mask.is_some() || m.occlusion_texture.is_some() || m.metallic_roughness_texture.is_some() {
+        anyhow::ensure!(m.opacity_texture.is_none() && (!directional || m.specular_texture.is_none()),
+            "surface atlas conflicts with opacity or specular texture bindings");
+        if mask.is_some() {
+            m.occlusion_texture = mask;
+        }
+        m.opacity_texture = Some(color);
+        if directional {
+            m.specular_texture = direction;
+        }
+        ShaderEffect::SurfaceIrradianceAtlas { scale, offset, directional, secondary_uv, shadowmask }
+    } else {
+        anyhow::ensure!(secondary_uv || directional, "diffuse-only atlas needs a UV stream");
+        m.occlusion_texture = Some(color);
+        m.metallic_roughness_texture = direction;
+        if secondary_uv {
+            ShaderEffect::IrradianceAtlas { scale, offset, directional }
+        } else {
+            ShaderEffect::DirectionalLightmap { scale, offset }
+        }
+    });
+    Ok(())
+}
+
+/// Assemble static receivers with independent atlas transforms.
 pub fn scene_glb_with_lightmaps(scene: &Scene6, file: &str, roots: &[usize], assets: &mut dyn SceneAssets, options: &GlbOptions, generator: &str, lightmaps: &HashMap<usize, RendererLightmap>) -> Result<(Vec<Vec<u8>>, GlbReport)> {
     assemble(scene, file, roots, assets, options, generator, &[], &[], lightmaps)
 }
@@ -808,10 +967,11 @@ fn assemble(scene: &Scene6, file: &str, roots: &[usize], assets: &mut dyn SceneA
             let nf = scene.file_of(node, file);
             let Some((mf, mid, _, _)) = assets.object(nf, mesh_ptr)? else { return Ok(false) };
             let mesh = assets.mesh(&mf, mid)?;
-            let binding = lightmaps.get(&node).map(|lm| (node, lm));
+            let binding = lightmaps.get(&node).map(|lm| (node, lm, !mesh.uv[1].is_empty()));
             if binding.is_some() {
-                anyhow::ensure!(!mesh.uv[0].is_empty() && mesh.uv[1].is_empty(),
-                    "{} needs a separate lightmap UV set", mesh.name);
+                anyhow::ensure!(mesh.uv[1].len() == mesh.positions.len()
+                    || (mesh.uv[1].is_empty() && mesh.uv[0].len() == mesh.positions.len()),
+                    "{} needs a complete lightmap UV set", mesh.name);
             }
             let mut ids = Vec::new();
             for p in r.fields.array("m_Materials").unwrap_or(&[]) {
@@ -1029,14 +1189,14 @@ fn texture_image(
     Ok(img)
 }
 
-fn material(assets: &mut dyn SceneAssets, chunk: &mut Chunk, report: &mut GlbReport, file: &str, p: PPtr, sides: &HashMap<(String, i64, TexUse), u32>, receiver: Option<(usize, &RendererLightmap)>) -> Result<Option<usize>> {
+fn material(assets: &mut dyn SceneAssets, chunk: &mut Chunk, report: &mut GlbReport, file: &str, p: PPtr, sides: &HashMap<(String, i64, TexUse), u32>, receiver: Option<(usize, &RendererLightmap, bool)>) -> Result<Option<usize>> {
     let Some((mf, mid, class, fields)) = assets.object(file, p)? else { return Ok(None) };
     if class != crate::class_id::MATERIAL {
         return Ok(None);
     }
     // Per renderer file: a consumer hook may draw a shared material
     // differently for each part.
-    let cache_key = (format!("{file}|{mf}"), mid, receiver.map(|(node, _)| node));
+    let cache_key = (format!("{file}|{mf}"), mid, receiver.map(|(node, _, _)| node));
     if let Some(id) = chunk.materials.get(&cache_key) {
         return Ok(*id);
     }
@@ -1154,18 +1314,13 @@ fn material(assets: &mut dyn SceneAssets, chunk: &mut Chunk, report: &mut GlbRep
             });
         }
     }
-    if let Some((_, lm)) = receiver {
-        anyhow::ensure!(engine.effect.is_none() && engine.toon.is_none() && !engine.unlit
-            && engine.occlusion_texture.is_none() && engine.metallic_roughness_texture.is_none(),
-            "{} lightmap conflicts with material texture bindings", m.name);
+    if let Some((_, lm, secondary_uv)) = receiver {
         let mut image = |(tf, tid): &(String, i64), usage| -> Result<usize> {
             texture_image(assets, &mut chunk.glb, &mut chunk.images, report, tf.clone(), *tid, usage, sides, &m.name)?
                 .ok_or_else(|| anyhow::anyhow!("missing {usage:?} on {}", m.name))
         };
-        engine.occlusion_texture = Some(image(&lm.radiance, TexUse::BakedRadiance)?);
-        engine.metallic_roughness_texture = Some(image(&lm.direction, TexUse::BakedDirection)?);
-        let [sx, sy, ox, oy] = lm.tiling_offset;
-        engine.effect = Some(ShaderEffect::DirectionalLightmap { scale: [sx, sy], offset: [ox, 1. - sy - oy] });
+        bind_irradiance(&mut engine, image(&lm.radiance, TexUse::BakedRadiance)?,
+            Some(image(&lm.direction, TexUse::BakedDirection)?), lm.tiling_offset, secondary_uv)?;
     }
     let e = report.shaders.entry(m.shader.clone()).or_insert_with(|| (format!("{support:?}"), 0));
     e.1 += 1;
@@ -1328,8 +1483,8 @@ mod tests {
     fn normal_and_gloss_conversion() {
         let mut n = ImageSurface { width: 1, height: 1, rgba: vec![255, 128, 0, 128] };
         convert_texels(&mut n, TexUse::Normal);
-        // x = r·a ≈ 0.5 → 0, y = 128 → 0, z = 1.
-        assert!((i32::from(n.rgba[0]) - 128).abs() <= 1 && (i32::from(n.rgba[1]) - 128).abs() <= 1 && n.rgba[2] == 255);
+        // x = r·a ≈ 0.5 → 0, V inversion maps 128 to 127, z = 1.
+        assert_eq!(n.rgba, [128, 127, 255, 255]);
         let mut g = ImageSurface { width: 1, height: 1, rgba: vec![200, 0, 0, 255] };
         convert_texels(&mut g, TexUse::MetallicGloss { smoothness_milli: 500 });
         assert_eq!((g.rgba[1], g.rgba[2]), (127, 200));
@@ -1342,6 +1497,146 @@ mod tests {
         assert_eq!((fit["a"], fit["b"], fit["c"]), (512, 512, 64));
         let all = fit_textures(&sizes, 1024, usize::MAX);
         assert_eq!((all["a"], all["b"]), (1024, 512));
+    }
+
+    #[test]
+    fn hd_lit_uses_surface_properties_over_baking_aliases() {
+        let mut m = UnityMaterial { shader: "HDRP/Lit".into(), ..Default::default() };
+        for (name, path_id) in [("_MainTex", 1), ("_BaseColorMap", 2), ("_MaskMap", 3),
+            ("_NormalMap", 4), ("_EmissiveColorMap", 5)] {
+            m.textures.insert(name.into(), TexEnv {
+                texture: PPtr { file_id: 0, path_id }, offset: [0.; 2], scale: [1.; 2],
+            });
+        }
+        for (name, v) in [("_Cutoff", 0.), ("_AlphaCutoff", 0.75), ("_AlphaCutoffEnable", 1.),
+            ("_DoubleSidedEnable", 1.), ("_NormalScale", 2.), ("_AORemapMin", 0.2),
+            ("_MetallicRemapMax", 0.8), ("_SmoothnessRemapMax", 0.6)] {
+            m.floats.insert(name.into(), v);
+        }
+        m.colors.insert("_EmissiveColor".into(), [2., 1., 0., 1.]);
+        let mut texel = ImageSurface { width: 1, height: 1, rgba: vec![255, 0, 129, 255] };
+        let (pbr, support) = engine_material(&m, &mut |t, usage| {
+            if t.texture.path_id == 3 {
+                convert_texels(&mut texel, usage);
+            }
+            Ok(Some(t.texture.path_id as usize))
+        }).unwrap();
+        assert_eq!(support, ShaderSupport::Approximated);
+        assert_eq!(pbr.base_color_texture, Some(2));
+        assert_eq!((pbr.alpha_mode, pbr.alpha_cutoff), (AlphaMode::Mask, 0.75));
+        assert!(pbr.double_sided);
+        assert_eq!(texel.rgba, [51, 102, 204, 255]);
+        assert_eq!(pbr.occlusion_texture, Some(3));
+        assert_eq!(pbr.metallic_roughness_texture, Some(3));
+        assert_eq!((pbr.normal_texture, pbr.normal_scale), (Some(4), 2.));
+        assert_eq!(pbr.emissive_factor, [2., 1., 0.]);
+        assert_eq!(pbr.emissive_texture, Some(5));
+        m.floats.insert("_SurfaceType".into(), 1.);
+        assert_eq!(engine_material(&m, &mut |_,_| Ok(None)).unwrap().0.alpha_mode, AlphaMode::Blend);
+    }
+
+    #[test]
+    fn material_keywords_preserve_clip_and_blend_across_layouts_and_glb() -> Result<()> {
+        use crate::unity6::SubMesh6;
+        let active = ["_ALPHATEST_ON", "_SURFACE_TYPE_TRANSPARENT"];
+        let layouts = [
+            ("m_ShaderKeywords", Value::String("  _ALPHATEST_ON\t_SURFACE_TYPE_TRANSPARENT  ".into())),
+            ("m_ValidKeywords", Value::Array(active.iter().map(|s| Value::String((*s).into())).collect())),
+        ];
+        for (field, keywords) in layouts {
+            let cutoff = Value::Struct(Fields(vec![
+                ("first".into(), Value::String("_AlphaCutoff".into())),
+                ("second".into(), Value::Float(0.375)),
+            ]));
+            let fields = Fields(vec![
+                (field.into(), keywords),
+                ("m_SavedProperties".into(), Value::Struct(Fields(vec![
+                    ("m_Floats".into(), Value::Array(vec![cutoff])),
+                ]))),
+            ]);
+            let material = UnityMaterial::decode(&fields, "HDRP/Lit".into());
+            assert_eq!(material.keywords, active);
+            #[cfg(feature = "player")]
+            {
+                let runtime = crate::native::gfx::material_from_fields(&fields, &mut |_| None);
+                assert_eq!(runtime.keywords, material.keywords);
+                assert_eq!(runtime.floats.get("_AlphaCutoff"), Some(&0.375));
+            }
+            let (mapped, _) = engine_material(&material, &mut |_, _| Ok(None))?;
+            let mut b = GlbBuilder::new("keyword round trip");
+            let node = b.node("triangle", None, [0.; 3], [0., 0., 0., 1.], [1.; 3])?;
+            let slot = b.material("layer", mapped);
+            let mesh = Mesh6 {
+                positions: vec![[0.; 3], [0., 1., 0.], [1., 0., 0.]],
+                indices: vec![0, 1, 2],
+                submeshes: vec![SubMesh6 { first_index: 0, index_count: 3, topology: 0, base_vertex: 0 }],
+                ..Default::default()
+            };
+            let index = b.mesh6(node, &mesh, 0..1, &[Some(slot)])?.expect("triangle");
+            let glb = crysirror_asset::pbr::load_geometry(&b.finish()?, |_| unreachable!())?;
+            let pbr = &glb.materials[glb.meshes[index][0].material];
+            assert_eq!((pbr.alpha_mode, pbr.blend_alpha_test), (AlphaMode::Blend, 0.375));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn material_keywords_ignore_invalid_and_superseded_entries() -> Result<()> {
+        for (valid, mode) in [
+            (Vec::new(), AlphaMode::Opaque),
+            (vec![Value::String("_SURFACE_TYPE_TRANSPARENT".into())], AlphaMode::Blend),
+        ] {
+            let fields = Fields(vec![
+                ("m_ShaderKeywords".into(), Value::String("_ALPHATEST_ON".into())),
+                ("m_InvalidKeywords".into(), Value::Array(vec![Value::String("_ALPHATEST_ON".into())])),
+                ("m_ValidKeywords".into(), Value::Array(valid)),
+            ]);
+            let material = UnityMaterial::decode(&fields, "HDRP/Lit".into());
+            assert!(!material.keyword("_ALPHATEST_ON"));
+            #[cfg(feature = "player")]
+            assert_eq!(crate::native::gfx::material_from_fields(&fields, &mut |_| None).keywords,
+                material.keywords);
+            let (pbr, _) = engine_material(&material, &mut |_, _| Ok(None))?;
+            assert_eq!((pbr.alpha_mode, pbr.blend_alpha_test), (mode, 0.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transparent_materials_discard_only_with_clipping_enabled() {
+        for (shader, surface, enable, cutoff, blend, additive) in [
+            ("HDRP/Lit", "_SurfaceType", "_AlphaCutoffEnable", "_AlphaCutoff", "_BlendMode", 1.),
+            ("Universal Render Pipeline/Lit", "_Surface", "_AlphaClip", "_Cutoff", "_Blend", 2.),
+        ] {
+            let mut m = UnityMaterial { shader: shader.into(), ..Default::default() };
+            m.floats.insert(surface.into(), 1.);
+            m.floats.insert(cutoff.into(), 0.375);
+            for (mode, expected) in [(0., AlphaMode::Blend), (additive, AlphaMode::Additive)] {
+                m.floats.insert(blend.into(), mode);
+                for (enabled, threshold) in [(1., 0.375), (0., 0.)] {
+                    m.floats.insert(enable.into(), enabled);
+                    let (p, _) = engine_material(&m, &mut |_, _| Ok(None)).unwrap();
+                    assert_eq!((p.alpha_mode, p.blend_alpha_test), (expected, threshold));
+                }
+            }
+            m.floats.insert(surface.into(), 0.);
+            m.floats.insert(enable.into(), 1.);
+            let (p, _) = engine_material(&m, &mut |_, _| Ok(None)).unwrap();
+            assert_eq!((p.alpha_mode, p.alpha_cutoff, p.blend_alpha_test), (AlphaMode::Mask, 0.375, 0.));
+        }
+    }
+
+    #[test]
+    fn metallic_lit_preserves_linear_dielectric_reflectance() {
+        for shader in ["Standard", "Universal Render Pipeline/Lit", "HDRP/Lit"] {
+            let mut m = UnityMaterial { shader: shader.into(), ..Default::default() };
+            for metal in [0., 0.5, 1.] {
+                m.floats.insert("_Metallic".into(), metal);
+                let (pbr, _) = engine_material(&m, &mut |_, _| Ok(None)).unwrap();
+                assert_eq!(pbr.metallic_factor, metal);
+                assert_eq!(pbr.specular_factor, 1., "{shader}");
+            }
+        }
     }
 
     #[test]

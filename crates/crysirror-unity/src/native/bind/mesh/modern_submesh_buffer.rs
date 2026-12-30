@@ -17,20 +17,11 @@ const ARRAY: &str = "SetAllSubMeshesAtOnceFromArray_Injected";
 const TRACKED: &str = "SetAllSubMeshesAtOnceFromNativeArray_Injected";
 const ROW: usize = 48;
 
-fn core(vm: &Runtime, e: &Shared) -> Option<usize> {
-    vm.assemblies()
-        .find(|(_, a)| {
-            a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-        })
-        .map(|(asm, _)| asm)
-}
-
 pub(super) fn original_constructor_has_base_lod(vm: &Runtime, e: &Engine, ty: &TypeHandle) -> bool {
     // Restricted to the verified modern constructor owner with this
     // original LOD native leaf, never a deserialized or copied-in layout.
-    vm.assembly(ty.assembly).is_ok_and(|a| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) && vm.find_type(ty.assembly, MESH).ok().as_ref() == Some(ty)
+    super::modern_mono::core(vm, e) == Some(ty.assembly)
+        && vm.find_type(ty.assembly, MESH).ok().as_ref() == Some(ty)
         && vm
             .find_method(ty.assembly, MESH, LODS, 1)
             .and_then(|m| vm.assembly(ty.assembly)?.method(m.token))
@@ -38,7 +29,7 @@ pub(super) fn original_constructor_has_base_lod(vm: &Runtime, e: &Engine, ty: &T
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some(asm) = core(vm, e) else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     let (Ok(owner), Ok(total)) = (vm.find_type(asm, MESH), vm.find_method(asm, MESH, TOTAL, 1))
@@ -90,13 +81,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                     && !mesh(&engine, id)?.verified_procedural_lod
                 {
                     return Err(host(
-                        "only the single implicit level of a verified procedural Mesh is supported",
+                        "Mesh LOD data has no verified constructor or index staging",
                     ));
                 }
-                // Original fresh Mesh initializes one LOD; the original index
-                // parameter allocation resets to one as well. No authored
-                // multi-LOD state is represented by explicit index staging.
-                Ok(Some(Value::I32(1)))
+                Ok(Some(Value::I32(mesh(&engine, id)?.lod_count() as i32)))
             },
         );
     }
@@ -104,7 +92,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 }
 
 pub(super) fn install_tracked(vm: &mut Runtime, e: &Shared) {
-    if let Some(asm) = core(vm, e) {
+    if let Some(asm) = super::modern_mono::core(vm, e) {
         bind_publication(vm, e, asm, TRACKED);
     }
 }
@@ -112,7 +100,7 @@ pub(super) fn install_tracked(vm: &mut Runtime, e: &Shared) {
 /// The exact original layout has a Vector3-pair Bounds followed by the
 /// topology and five Int32 fields. This 48-byte wire encoding is separate
 /// from the native engine-internal submesh records, which may be wider.
-fn descriptor_shape(vm: &Runtime, asm: usize) -> bool {
+pub(super) fn descriptor_shape(vm: &Runtime, asm: usize) -> bool {
     let (Ok(desc), Ok(bounds), Ok(topology), Ok(vec3)) = (
         vm.find_type(asm, DESC),
         vm.find_type(asm, "UnityEngine.Bounds"),
@@ -245,11 +233,16 @@ fn bind_publication(vm: &mut Runtime, e: &Shared, asm: usize, name: &'static str
                 input,
                 Value::I32(start),
                 Value::I32(count),
-                Value::I32(0),
+                Value::I32(flags),
             ] = args
             else {
                 return Err(host("unverified Mesh bulk submesh arguments or flags"));
             };
+            if *flags & !(8 | 16) != 0
+                || *flags & 16 != 0 && vm.find_method(asm, MESH, LODS, 1).is_err()
+            {
+                return Err(host("unverified Mesh bulk submesh flags"));
+            }
             let convert =
                 |n: i32| usize::try_from(n).map_err(|_| host("negative submesh descriptor extent"));
             let (start, count) = (convert(*start)?, convert(*count)?);
@@ -298,7 +291,7 @@ fn bind_publication(vm: &mut Runtime, e: &Shared, asm: usize, name: &'static str
                         .collect()
                 }
             };
-            buffers::replace_staged_submeshes(&e, id, &rows)?;
+            buffers::replace_staged_submeshes(&e, id, &rows, *flags)?;
             Ok(None)
         },
     );

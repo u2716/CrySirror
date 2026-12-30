@@ -36,7 +36,7 @@ implemented fails with its name and RVA; nothing is skipped silently.
 ## Entry
 
 ```sh
-./target/release/crysirror play "/path/to/cabi-被隔离的人们"
+./target/release/crysirror play "/path/to/game-pasture-Prison"
 ```
 
 Launch detection reads the folder only:

@@ -1,8 +1,10 @@
 // real-live/{ovk,nwk}, rpgmaker/{rgssad,rgss3a}, cri/{afs,afs2},
-// minato-soft/pac, system-epsilon/packdat, innocent-grey/{packdat,iga},
+// nexas/pac, minato-soft/pac, system-epsilon/packdat, innocent-grey/{packdat,iga},
 // wild-bug/wbp.
 use super::*;
 use std::collections::BTreeMap;
+
+mod nexas;
 
 pub(crate) static FORMATS: &[Legacy] = &[
     Legacy {
@@ -37,8 +39,13 @@ pub(crate) static FORMATS: &[Legacy] = &[
     },
     Legacy {
         id: "minato-soft/pac",
-        probe: Some(|s| magic(s, 0, b"PAC\0")),
-        open: minato_pac,
+        probe: Some(|s| Ok(magic(s, 0, b"PAC\0")? && !nexas::probe(s)?)),
+        open: nexas::open,
+    },
+    Legacy {
+        id: "nexas/pac",
+        probe: Some(nexas::probe),
+        open: nexas::open,
     },
     Legacy {
         id: "system-epsilon/packdat",
@@ -224,85 +231,6 @@ fn afs2(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
                 end.checked_sub(offset)
                     .context("AFS2 offsets out of order")?,
             ))
-        })
-        .collect()
-}
-
-/// Minato Soft PAC: an inverted, Huffman-coded table at the end of the file.
-fn minato_table(input: &[u8], size: usize) -> Result<Vec<u8>> {
-    let mut bit = 0usize;
-    let mut read = |n: usize| -> Result<u32> {
-        let mut v = 0;
-        for _ in 0..n {
-            let byte = *input
-                .get(bit / 8)
-                .context("truncated Minato Huffman table")?;
-            v = (v << 1) | u32::from((byte >> (7 - bit % 8)) & 1);
-            bit += 1;
-        }
-        Ok(v)
-    };
-    let mut nodes = [[0u16; 512]; 2];
-    fn tree(
-        read: &mut dyn FnMut(usize) -> Result<u32>,
-        nodes: &mut [[u16; 512]; 2],
-        pos: &mut usize,
-        depth: usize,
-    ) -> Result<i32> {
-        ensure!(depth < 1024, "Minato Huffman tree too deep");
-        if read(1)? != 0 {
-            let old = *pos;
-            *pos += 1;
-            if old < 511 {
-                nodes[0][old] = tree(read, nodes, pos, depth + 1)? as u16;
-                nodes[1][old] = tree(read, nodes, pos, depth + 1)? as u16;
-                return Ok(old as i32);
-            }
-            return Ok(-1);
-        }
-        Ok(read(8)? as i32)
-    }
-    let mut pos = 256usize;
-    let root = tree(&mut read, &mut nodes, &mut pos, 0)?;
-    let mut out = Vec::with_capacity(size);
-    while out.len() < size {
-        let mut p = root;
-        while (256..=511).contains(&p) {
-            p = i32::from(nodes[read(1)? as usize][p as usize]);
-        }
-        out.push(p as u8);
-    }
-    Ok(out)
-}
-fn minato_pac(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let size = length(s)?;
-    let count = u64::from(u32_at(s, 4)?);
-    limits(cx, count as usize)?;
-    let comp = u64::from(u32_at(s, size.checked_sub(4).context("Minato PAC size")?)?);
-    let mut packed = index(
-        s,
-        cx,
-        (size - 4)
-            .checked_sub(comp)
-            .context("Minato table offset")?,
-        comp,
-    )?;
-    packed.iter_mut().for_each(|b| *b ^= 0xFF);
-    ensure!(
-        count * 76 <= cx.limits.max_index_size,
-        "archive index byte limit"
-    );
-    let table = minato_table(&packed, (count * 76) as usize)?;
-    table
-        .chunks_exact(76)
-        .map(|r| {
-            let (offset, orig, stored) = (le32(r, 64)?, le32(r, 68)?, le32(r, 72)?);
-            let path = sjis(zstr(&r[..64]))?;
-            Ok(if orig == stored {
-                Row::raw(path, offset.into(), stored.into())
-            } else {
-                Row::packed(path, offset.into(), stored.into(), orig.into(), Plan::Zlib)
-            })
         })
         .collect()
 }

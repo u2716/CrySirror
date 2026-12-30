@@ -8,6 +8,9 @@ pub(super) struct FrameClock {
     last_sample: Instant,
     simulation_remainder: Duration,
     active_time: Duration,
+    // The six speeds are exact powers of two, in quarter-speed units.
+    speed_quarters: u32,
+    before_change: Duration,
 }
 
 impl FrameClock {
@@ -16,7 +19,30 @@ impl FrameClock {
             last_sample: now,
             simulation_remainder: Duration::ZERO,
             active_time: Duration::from_millis(logical_ms),
+            speed_quarters: 4,
+            before_change: Duration::ZERO,
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub(super) fn speed_quarters(&self) -> u32 {
+        self.speed_quarters
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+    pub(super) fn set_speed(&mut self, quarters: u32, now: Instant, opening: Option<Range<Instant>>) {
+        if self.speed_quarters == quarters || !matches!(quarters, 1 | 2 | 4 | 8 | 16 | 32) {
+            return;
+        }
+        // Keep the part of this step already spent at the previous speed.
+        self.before_change = self.active_elapsed(now, opening);
+        self.last_sample = now;
+        self.speed_quarters = quarters;
+    }
+
+    pub(super) fn restore(&mut self, now: Instant, logical_ms: u64) {
+        self.reanchor(now);
+        self.active_time = Duration::from_millis(logical_ms);
     }
 
     fn active_elapsed(&self, now: Instant, opening: Option<Range<Instant>>) -> Duration {
@@ -25,7 +51,8 @@ impl FrameClock {
             now.min(interval.end)
                 .saturating_duration_since(self.last_sample.max(interval.start))
         });
-        elapsed.saturating_sub(excluded)
+        let active = elapsed.saturating_sub(excluded);
+        self.before_change.saturating_add(active.saturating_mul(self.speed_quarters) / 4)
     }
 
     pub(super) fn until_next_tick(
@@ -34,9 +61,11 @@ impl FrameClock {
         let elapsed = self.active_elapsed(now, opening).min(SIMULATION_STEP_LIMIT);
         // The logical clock advances only when the host admits a step. A
         // deadline beyond one capped step still needs intermediate ticks.
-        Duration::from_millis(remaining_ms)
+        let logical = Duration::from_millis(remaining_ms)
             .min(SIMULATION_STEP_LIMIT)
-            .saturating_sub(elapsed + self.simulation_remainder)
+            .saturating_sub(elapsed + self.simulation_remainder);
+        // Convert the VM deadline back to real time for the event loop.
+        logical * 4 / self.speed_quarters
     }
 
     pub(super) fn finish_active_interval(&mut self, now: Instant, opening: Option<Range<Instant>>) {
@@ -48,6 +77,7 @@ impl FrameClock {
 
     pub(super) fn reanchor(&mut self, now: Instant) {
         self.last_sample = now;
+        self.before_change = Duration::ZERO;
         self.simulation_remainder = Duration::ZERO;
     }
 
@@ -59,9 +89,10 @@ impl FrameClock {
     ) -> (u64, Option<u64>) {
         let elapsed = self.active_elapsed(now, opening);
         self.last_sample = now;
+        self.before_change = Duration::ZERO;
         if fixed {
             self.simulation_remainder = Duration::ZERO;
-            return (16, None);
+            return (4 * u64::from(self.speed_quarters), None);
         }
 
         let simulated = elapsed.min(SIMULATION_STEP_LIMIT) + self.simulation_remainder;
@@ -78,6 +109,49 @@ impl FrameClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_changes_preserve_elapsed_time_and_submillisecond_steps() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut clock = FrameClock::new(start, 50);
+        clock.set_speed(1, at(2), None);
+        assert_eq!(clock.sample(at(5), false, None), (2, Some(52)));
+        assert_eq!(clock.until_next_tick(at(5), 1, None), Duration::from_millis(1));
+        assert_eq!(clock.sample(at(6), false, None), (1, Some(53)));
+        clock.set_speed(32, at(10), None);
+        clock.set_speed(4, at(12), None);
+        assert_eq!(clock.sample(at(15), false, None), (20, Some(73)));
+    }
+
+    #[test]
+    fn all_debug_rates_scale_vm_and_presentation_but_not_deadline_wall_time() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        for quarters in [1, 2, 4, 8, 16, 32] {
+            let mut clock = FrameClock::new(start, 0);
+            clock.set_speed(quarters, start, None);
+            let logical = 4 * u64::from(quarters);
+            assert_eq!(clock.until_next_tick(start, logical, None), ms(16));
+            let opening = Some(start + ms(5)..start + ms(105));
+            assert_eq!(clock.sample(start + ms(116), false, opening), (logical, Some(logical)));
+            clock.restore(start + ms(130), 1000);
+            assert_eq!(clock.sample(start + ms(146), false, None), (logical, Some(1000 + logical)));
+            assert_eq!(clock.sample(start + ms(148), true, None), (logical, None));
+        }
+    }
+
+    #[test]
+    fn speedup_respects_the_simulation_cap_and_excludes_suspension() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut clock = FrameClock::new(start, 0);
+        clock.set_speed(32, start, None);
+        assert_eq!(clock.sample(start + ms(100), false, None), (250, Some(800)));
+        clock.finish_active_interval(start + ms(101), None);
+        clock.reanchor(start + ms(900));
+        assert_eq!(clock.sample(start + ms(901), false, None), (8, Some(816)));
+    }
 
     #[test]
     fn task_deadline_uses_the_same_active_fraction_as_the_simulation() {

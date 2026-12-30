@@ -1,327 +1,283 @@
 # Artemis
 
-[Engine Wiki](../README.md) · Adapter ID: `artemis`
+## Engine detection
 
-## Game status
+CrySirror checks the archive index in `root.pfs` and looks for the game’s startup scripts.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| Unidentified iMel release | Data only | Archive, script and VM tests are documented. The retail title loop needs separate evidence. |
+## Game compatibility
 
-<!-- vndb:begin -->
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## Unverified games (263)
+| Game and edition | Status |
+| --- | --- |
+| [Abend Eden](https://vndb.org/v55141) | ⚪ Unknown |
+| [A Butterfly in the District of Dreams](https://vndb.org/v18384) | ⚪ Unknown |
+| [Adabana Odd Tales](https://vndb.org/v27457) | ⚪ Unknown |
+| [Aibeya](https://vndb.org/v24619) | ⚪ Unknown |
+| [Aibeya 3](https://vndb.org/v61200) | ⚪ Unknown |
+| [AIKAGI](https://vndb.org/v20232) | ⚪ Unknown |
+| [Aikagi 2](https://vndb.org/v24618) | ⚪ Unknown |
+| [Aikagi 3](https://vndb.org/v30214) | ⚪ Unknown |
+| [AIKAGI After Days](https://vndb.org/v22037) | ⚪ Unknown |
+| [Aikano &#126;Yukizora no Triangle&#126;](https://vndb.org/v25380) | ⚪ Unknown |
+| [Aikotoba -Silver Snow Sister-](https://vndb.org/v45247) | ⚪ Unknown |
+| [Aiyoku no Eustia](https://vndb.org/v3770) | ⚪ Unknown |
+| [Akumade, Kore wa &#126; no Monogatari](https://vndb.org/v22283) | ⚪ Unknown |
+| [Amadare &#126;Utsukushiku Saku Kimitachi e&#126;](https://vndb.org/v16664) | ⚪ Unknown |
+| [Amaemi -longing for you-](https://vndb.org/v32183) | ⚪ Unknown |
+| [A Maiden Astrologer Divines the Future](https://vndb.org/v40195) | ⚪ Unknown |
+| [AMAKANO 3](https://vndb.org/v50215) | ⚪ Unknown |
+| [Amamane](https://vndb.org/v24714) | ⚪ Unknown |
+| [Amanatsu+](https://vndb.org/v47551) | ⚪ Unknown |
+| [Amanatsu](https://vndb.org/v34848) | ⚪ Unknown |
+| [AMNESIA CROWD](https://vndb.org/v11186) | ⚪ Unknown |
+| [Amnesia: Memories](https://vndb.org/v7803) | ⚪ Unknown |
+| [Anata ni Ienai Himitsu no Nozomi](https://vndb.org/v32369) | ⚪ Unknown |
+| [Aoneko](https://vndb.org/v58770) | ⚪ Unknown |
+| [Armchair Detective Case.1](https://vndb.org/v27060) | ⚪ Unknown |
+| [Asuka-san wa Nabikanai](https://vndb.org/v37843) | ⚪ Unknown |
+| [ATRI -My Dear Moments-](https://vndb.org/v27448) | ⚪ Unknown |
+| [AURELIA &#126;Anata no Sekai ni Sayonara&#126;](https://vndb.org/v55142) | ⚪ Unknown |
+| [BAD condition DATE](https://vndb.org/v43682) | ⚪ Unknown |
+| [Beastmaster and Princes](https://vndb.org/v4540) | ⚪ Unknown |
+| [Bishoujo Mangekyou: A Girl's Cursed Legend](https://vndb.org/v8038) | ⚪ Unknown |
+| [Boku no Elf Onee-san](https://vndb.org/v19824) | ⚪ Unknown |
+| [Boku to Kanojo no Kojin Lesson](https://vndb.org/v32661) | ⚪ Unknown |
+| [Boku to Kanojo no Kojin Lesson 2](https://vndb.org/v47554) | ⚪ Unknown |
+| [Bonten Sekai no Kowashikata](https://vndb.org/v56886) | ⚪ Unknown |
+| [Bunsan Computing &#126;Zen Jinrui Bun no Ichi no Itami&#126;](https://vndb.org/v54456) | ⚪ Unknown |
+| [CELL: Rokurin no Kyouka](https://vndb.org/v41846) | ⚪ Unknown |
+| [Cendrillon palikA](https://vndb.org/v21783) | ⚪ Unknown |
+| [Chiccha Love Apaato](https://vndb.org/v14805) | ⚪ Unknown |
+| [Choushi ni Notteru Layer de Otacir no Hime o Kyoushi no Ore ga Damashite Hamedorishite Mita](https://vndb.org/v22185) | ⚪ Unknown |
+| [Clover Reset](https://vndb.org/v51155) | ⚪ Unknown |
+| [Collar x Malice](https://vndb.org/v18160) | ⚪ Unknown |
+| [Collar x Malice -Unlimited-](https://vndb.org/v21789) | ⚪ Unknown |
+| [Cornu Copia -Fushigi no Sumu Machi-](https://vndb.org/v27892) | ⚪ Unknown |
+| [COSPLAY LOVE! Enchanted princess](https://vndb.org/v34407) | ⚪ Unknown |
+| [Crown Works Kyojitsu Gairon 0 Shou Soshite 1 Shou](https://vndb.org/v20074) | ⚪ Unknown |
+| [Crown Works Kyojitsu Gairon 2 Shou](https://vndb.org/v23152) | ⚪ Unknown |
+| [Crown Works Kyojitsu Gairon 3 Shou](https://vndb.org/v23153) | ⚪ Unknown |
+| [Crown Works Kyojitsu Gairon 4 Shou](https://vndb.org/v26324) | ⚪ Unknown |
+| [Crystal Rain](https://vndb.org/v51133) | ⚪ Unknown |
+| [Dareka ga Koi Shita Hankagai -Sleep Story-](https://vndb.org/v28988) | ⚪ Unknown |
+| [Dasoku](https://vndb.org/v29098) | ⚪ Unknown |
+| [Delete](https://vndb.org/v29391) | ⚪ Unknown |
+| [Destiny Star Girlfriend](https://vndb.org/v22880) | ⚪ Unknown |
+| [Destiny Star Girlfriend 3](https://vndb.org/v23772) | ⚪ Unknown |
+| [Elf o Kau Orc "Omee nya Ora no Ko o Taanto Unde Morau Da yo!"](https://vndb.org/v18286) | ⚪ Unknown |
+| [Enjo Kousai &#126;Arisa no Jouji&#126;](https://vndb.org/v25707) | ⚪ Unknown |
+| [Enkou Girls Collection 2 &#126;Oyaji no Fuyu wa Onsen Ryokan de Nupunupu Hen&#126;](https://vndb.org/v22624) | ⚪ Unknown |
+| [Enkou Girls Collection &#126;Oyaji no Natsu wa Suzushii Loveho de Pakopako Hen&#126;](https://vndb.org/v14122) | ⚪ Unknown |
+| [Fantasy Tavern Sextet -Vol.1 New World Days-](https://vndb.org/v29482) | ⚪ Unknown |
+| [Fantasy Tavern Sextet -Vol.2 Adventurer's Days-](https://vndb.org/v31090) | ⚪ Unknown |
+| [Fantasy Tavern Sextet -Vol.3 Postlude days-](https://vndb.org/v31091) | ⚪ Unknown |
+| [Fireworks](https://vndb.org/v55398) | ⚪ Unknown |
+| [FLIP＊FLOP &#126;INNOCENCE OVERCLOCK&#126;](https://vndb.org/v37021) | ⚪ Unknown |
+| [FLIP＊FLOP &#126;RAMBLING OVERRUN&#126;](https://vndb.org/v39197) | ⚪ Unknown |
+| [Forget me not](https://vndb.org/v44021) | ⚪ Unknown |
+| [From friends to lovers](https://vndb.org/v28562) | ⚪ Unknown |
+| [Funbag Fantasy 4 -Brother Astor-](https://vndb.org/v27685) | ⚪ Unknown |
+| [Fushigi na Kanojo - Bangai Hen](https://vndb.org/v69472) | ⚪ Unknown |
+| [Futari Korosu no mo Sannin Korosu no mo Onaji Koto da to Omou kara](https://vndb.org/v36066) | ⚪ Unknown |
+| [Fuyu Kiss](https://vndb.org/v30715) | ⚪ Unknown |
+| [Gals Fiction](https://vndb.org/v55797) | ⚪ Unknown |
+| [Galtia](https://vndb.org/v13308) | ⚪ Unknown |
+| [Gei Ningjing de Xue](https://vndb.org/v59402) | ⚪ Unknown |
+| [Gekidan Prince](https://vndb.org/v24694) | ⚪ Unknown |
+| [Girl's Blossom Project &#126; Unbelievable Real Love &#126;](https://vndb.org/v34637) | ⚪ Unknown |
+| [Glass no Yama no Otome](https://vndb.org/v44402) | ⚪ Unknown |
+| [Greenbell no Hanakotoba 2](https://vndb.org/v61811) | ⚪ Unknown |
+| [Hame❤Hare](https://vndb.org/v43081) | ⚪ Unknown |
+| [Hamidashi Creative](https://vndb.org/v27449) | ⚪ Unknown |
+| [Hamidashi Creative Re:Re:call](https://vndb.org/v53590) | ⚪ Unknown |
+| [Hamidashi Creative Totsu](https://vndb.org/v33205) | ⚪ Unknown |
+| [Harmonia](https://vndb.org/v16510) | ⚪ Unknown |
+| [Harmonica no Yoru - Novel Game Version -](https://vndb.org/v41041) | ⚪ Unknown |
+| [Harukanaru Nirai Kanai](https://vndb.org/v51452) | ⚪ Unknown |
+| [Hatsukoi Master Up](https://vndb.org/v47552) | ⚪ Unknown |
+| [Hatsuyuki Sakura: White Graduation](https://vndb.org/v7302) | ⚪ Unknown |
+| [He And My Dangerous Life](https://vndb.org/v16919) | ⚪ Unknown |
+| [HENPRI: HENTAI PRISON](https://vndb.org/v31055) | ⚪ Unknown |
+| [Hisaki Ojou-sama to Shitsuji na Boku](https://vndb.org/v18774) | ⚪ Unknown |
+| [Hitofuta April Fool's Tokubetsu Hen](https://vndb.org/v44162) | ⚪ Unknown |
+| [Hitori Korosu no mo Futari Korosu no mo Onaji Koto da to Omou kara](https://vndb.org/v26762) | ⚪ Unknown |
+| [HIYOKU NO TORI](https://vndb.org/v42091) | ⚪ Unknown |
+| [Hokenshitsu no Sensei to Gothloli no Koui](https://vndb.org/v33099) | ⚪ Unknown |
+| [Hokenshitsu no Sensei to Koakuma na Kaichou](https://vndb.org/v33969) | ⚪ Unknown |
+| [Holy Undead: An undatable, lonely necromancer gets reincarnated as a Saint and makes friends!](https://vndb.org/v33348) | ⚪ Unknown |
+| [Hoshi ni Negai o / Starlight Starbright Prequel](https://vndb.org/v28381) | ⚪ Unknown |
+| [Hoshi ni Negai o / Starlight Starbright Sequel](https://vndb.org/v28382) | ⚪ Unknown |
+| [Hot "Sento girls" and love](https://vndb.org/v37219) | ⚪ Unknown |
+| [Houkago no Torikago &#126;Yuri Shoujo Kouryaku&#126;](https://vndb.org/v16550) | ⚪ Unknown |
+| [IdolDays](https://vndb.org/v31363) | ⚪ Unknown |
+| [Imouto (Ane) wa Ani (Otouto) no Seiheki o Yugamasetai!](https://vndb.org/v54187) | ⚪ Unknown |
+| [Imouto Spiral](https://vndb.org/v10934) | ⚪ Unknown |
+| [Imouto to Sono Yuujin ga Ero Sugite Ore no Kokan ga Yabai](https://vndb.org/v14881) | ⚪ Unknown |
+| [Iseijin Kara no Okurimono](https://vndb.org/v54457) | ⚪ Unknown |
+| [Itazura na Hanayome](https://vndb.org/v16551) | ⚪ Unknown |
+| [IxSHE Tell](https://vndb.org/v21956) | ⚪ Unknown |
+| [Iyashi no Megami no Marmot](https://vndb.org/v19714) | ⚪ Unknown |
+| [JINKI RESURRECTION](https://vndb.org/v26949) | ⚪ Unknown |
+| [Journey to die](https://vndb.org/v54309) | ⚪ Unknown |
+| [Junjou Karen Freaks!](https://vndb.org/v21414) | ⚪ Unknown |
+| [Kami no Ue no Mahoutsukai](https://vndb.org/v15871) | ⚪ Unknown |
+| [Kanata no Ningyo Hime](https://vndb.org/v45561) | ⚪ Unknown |
+| [Kangoku Academia](https://vndb.org/v19830) | ⚪ Unknown |
+| [Kanojo ga Koi Shita Hankagai &#126;True Flower With You&#126;](https://vndb.org/v18385) | ⚪ Unknown |
+| [KARAKARA3](https://vndb.org/v24371) | ⚪ Unknown |
+| [Kara no Shojo](https://vndb.org/v810) | ⚪ Unknown |
+| [Kara no Shojo - The Second Episode](https://vndb.org/v5922) | ⚪ Unknown |
+| [Kimi to Boku no Hana ga Saku made](https://vndb.org/v37416) | ⚪ Unknown |
+| [Kinou yori Otona ni Naru Ikinuki Onsen Tabi](https://vndb.org/v56752) | ⚪ Unknown |
+| [Kintouka](https://vndb.org/v13882) | ⚪ Unknown |
+| [Kira☆Kano](https://vndb.org/v50832) | ⚪ Unknown |
+| [Kissrim](https://vndb.org/v56400) | ⚪ Unknown |
+| [Koinoha -Koi no Share House-](https://vndb.org/v29005) | ⚪ Unknown |
+| [Koi x Mitsu &#126;Kinuori Futaba to Okashi no Kuni no Yakusoku&#126;](https://vndb.org/v30234) | ⚪ Unknown |
+| [Koi x Mitsu &#126;Senba Shizuku to Saboten no Tegami&#126;](https://vndb.org/v30233) | ⚪ Unknown |
+| [Koi x Mitsu &#126;Yaeneri Saki to Akai Ito no Ouji-sama&#126;](https://vndb.org/v30232) | ⚪ Unknown |
+| [Kotou no Majo to Houtou Ouji](https://vndb.org/v58010) | ⚪ Unknown |
+| [KukkoroDays](https://vndb.org/v28345) | ⚪ Unknown |
+| [Lilac](https://vndb.org/v48262) | ⚪ Unknown |
+| [LOOP THE LOOP](https://vndb.org/v32277) | ⚪ Unknown |
+| [Love of Ren'ai Koutei of LOVE!](https://vndb.org/v11069) | ⚪ Unknown |
+| [Machi de Uwasa no Hakushaku-sama](https://vndb.org/v4680) | ⚪ Unknown |
+| [Maid for Loving You](https://vndb.org/v24620) | ⚪ Unknown |
+| [Makimura Hazuki no Koigatari](https://vndb.org/v31432) | ⚪ Unknown |
+| [Mama wa Taimanin](https://vndb.org/v25236) | ⚪ Unknown |
+| [Maokatsu! &#126;Maou to Yuusha no Idol Seikatsu&#126;](https://vndb.org/v27365) | ⚪ Unknown |
+| [Mayonaka Pyon-Pyon Café](https://vndb.org/v21805) | ⚪ Unknown |
+| [Mayonaka Pyon-Pyon Café Morning!](https://vndb.org/v20034) | ⚪ Unknown |
+| [Memory's Dogma CODE:01](https://vndb.org/v17655) | ⚪ Unknown |
+| [Meteor World Actor](https://vndb.org/v24110) | ⚪ Unknown |
+| [Meteor World Actor: Badge &amp; Dagger](https://vndb.org/v30726) | ⚪ Unknown |
+| [Meteor World Actor: Gaslight Bullet](https://vndb.org/v60196) | ⚪ Unknown |
+| [Midnight Library](https://vndb.org/v15481) | ⚪ Unknown |
+| [Monmusu H na Ongaeshi! &#126;Anata no Oyome wa Watashi Dake!!&#126;](https://vndb.org/v15796) | ⚪ Unknown |
+| [Monoshizuka de Bijin no Mama ni Gouin ni Kyousei Shaseisaserareru Boku](https://vndb.org/v16731) | ⚪ Unknown |
+| [Monotone Eden RR](https://vndb.org/v55140) | ⚪ Unknown |
+| [Moto Shachiku no Ore ga Bishoujo JK ni Hirowarete Amaama Iyasare Ero Dousei Seikatsu](https://vndb.org/v39198) | ⚪ Unknown |
+| [Motto IxSHE Tell Ayaka &amp; Yoshino Mini After Story](https://vndb.org/v22822) | ⚪ Unknown |
+| [MuNiCa～Cry of Pluto](https://vndb.org/v56392) | ⚪ Unknown |
+| [My Slow Life with the Princess Knight and Her Devoted Handmaiden](https://vndb.org/v30998) | ⚪ Unknown |
+| [Naderebo!](https://vndb.org/v17829) | ⚪ Unknown |
+| [Nameko no Kyoushitsu](https://vndb.org/v30256) | ⚪ Unknown |
+| [Nanairo Reincarnation](https://vndb.org/v15473) | ⚪ Unknown |
+| [narcissu](https://vndb.org/v10) | ⚪ Unknown |
+| [Natsu no Majo no Parade](https://vndb.org/v18889) | ⚪ Unknown |
+| [N.E.D.E](https://vndb.org/v49849) | ⚪ Unknown |
+| [Neighbor](https://vndb.org/v22371) | ⚪ Unknown |
+| [NekoMiko](https://vndb.org/v25170) | ⚪ Unknown |
+| [Ne no Kami: The Two Princess Knights of Kyoto](https://vndb.org/v17588) | ⚪ Unknown |
+| [NinNinDays](https://vndb.org/v26310) | ⚪ Unknown |
+| [NinNinDays2](https://vndb.org/v32805) | ⚪ Unknown |
+| [NOeSIS -Utau Kage no Gikyoku-](https://vndb.org/v14143) | ⚪ Unknown |
+| [Nopan Shabushabu](https://vndb.org/v58771) | ⚪ Unknown |
+| [NUKITASHI](https://vndb.org/v22899) | ⚪ Unknown |
+| [NUKITASHI 2](https://vndb.org/v23741) | ⚪ Unknown |
+| [Nukumori ni Shizumu Gaiden -AFTER THE BAD END-](https://vndb.org/v68967) | ⚪ Unknown |
+| [Nukumori ni Shizumu Gaiden -Shuugaku Ryokou Hen-](https://vndb.org/v61824) | ⚪ Unknown |
+| [Nukumori ni Shizumu -The Warmth Meant Just for Me-](https://vndb.org/v60751) | ⚪ Unknown |
+| [Onee-chan to Yun-chan](https://vndb.org/v32370) | ⚪ Unknown |
+| [Oni Ama -Watashi ni Amaete, Onii-chan-](https://vndb.org/v26777) | ⚪ Unknown |
+| [Onii-chan Continue! -Secret Love With Yuri-](https://vndb.org/v54607) | ⚪ Unknown |
+| [Onii-chan Continue! -Secret Love With Yuri-](https://vndb.org/v61037) | ⚪ Unknown |
+| [Osananajimi no Iru Kurashi](https://vndb.org/v30213) | ⚪ Unknown |
+| [Oshioki Namaiki Gyaru &#126;Eroi Oshioki o Shitara Jibun kara Ecchi o Motomete Kita&#126;](https://vndb.org/v17638) | ⚪ Unknown |
+| [Ossan Kyoushi no Joshikousei Tsuma ga Yarichin Danshi ni Netorareru Hanashi](https://vndb.org/v13104) | ⚪ Unknown |
+| [Otome Riron to Sono Shuuhen -Ecole de Paris-](https://vndb.org/v12246) | ⚪ Unknown |
+| [Owaranai Kisetsu no Mannaka de](https://vndb.org/v36941) | ⚪ Unknown |
+| [Pantsu no Kamisama](https://vndb.org/v52212) | ⚪ Unknown |
+| [Pink Sharing &#126;Tsurime☆Twin☆Tsundere Kanojo&#126;](https://vndb.org/v20532) | ⚪ Unknown |
+| [Piofiore: Fated Memories](https://vndb.org/v21782) | ⚪ Unknown |
+| [planetarian: Snow Globe](https://vndb.org/v27747) | ⚪ Unknown |
+| [Precedent Maker](https://vndb.org/v6942) | ⚪ Unknown |
+| [Princess x Princess](https://vndb.org/v30216) | ⚪ Unknown |
+| [Qualia &#126;The Path of Promise&#126;](https://vndb.org/v28093) | ⚪ Unknown |
+| [Raspberry Cube](https://vndb.org/v22847) | ⚪ Unknown |
+| [Real Eroge Situation!](https://vndb.org/v20062) | ⚪ Unknown |
+| [Real Eroge Situation! Hx3](https://vndb.org/v21894) | ⚪ Unknown |
+| [Real Hentai Situation! 2](https://vndb.org/v27436) | ⚪ Unknown |
+| [Real Hentai Situation! DT](https://vndb.org/v39872) | ⚪ Unknown |
+| [Rojiura Glory Hole](https://vndb.org/v27490) | ⚪ Unknown |
+| [R to R](https://vndb.org/v52208) | ⚪ Unknown |
+| [Ruriiro Days &#126;Heavenly Blue&#126;](https://vndb.org/v28991) | ⚪ Unknown |
+| [Sacrament of the Zodiac: The Confused Sheep and the Tamed Wolf](https://vndb.org/v15944) | ⚪ Unknown |
+| [Saimin Appli Gakuen &#126;Akogare no Senpai-tachi o Mama ni Shichau Himitsu no Sumaho Appli&#126;](https://vndb.org/v47479) | ⚪ Unknown |
+| [Sakura no Toki -Sakura no Mori no Shita o Ayumu-](https://vndb.org/v20431) | ⚪ Unknown |
+| [Sakura no Uta Re:Graphic Append Disc](https://vndb.org/v60562) | ⚪ Unknown |
+| [Sakura no Uta -To Dance Over the Cherry Blossoms-](https://vndb.org/v562) | ⚪ Unknown |
+| [Sakura, The Jirai-kei Magical Girl](https://vndb.org/v54502) | ⚪ Unknown |
+| [Samurai Hormone](https://vndb.org/v12588) | ⚪ Unknown |
+| [Satou Yougashi-ten](https://vndb.org/v62250) | ⚪ Unknown |
+| [Save Ruika! — Looping with a Losing Heroine](https://vndb.org/v69199) | ⚪ Unknown |
+| [Seasons of Books and Keys](https://vndb.org/v67557) | ⚪ Unknown |
+| [Secret Kiss is Sweet and Tender](https://vndb.org/v33157) | ⚪ Unknown |
+| [Seedsow Lullaby](https://vndb.org/v50081) | ⚪ Unknown |
+| [Seigi no Henshin Heroine o Sasaeru Ore to Aku no Onna Kanbu](https://vndb.org/v24211) | ⚪ Unknown |
+| [Sekai no Hajimari Gokko](https://vndb.org/v24279) | ⚪ Unknown |
+| [Select Oblige](https://vndb.org/v47175) | ⚪ Unknown |
+| [Senmomo: Through Billows of Blades, A Peachbloom Princess](https://vndb.org/v15708) | ⚪ Unknown |
+| [Shin'yuu no Haha Kumiko &#126;Ana no Ichi kara Haramasekata made Subete Kanojo ga Oshiete Kureta&#126;](https://vndb.org/v21836) | ⚪ Unknown |
+| [ShiroKuro Iede Gyaru - Tomete Kuretara Nandemo Suru yo ♥](https://vndb.org/v19382) | ⚪ Unknown |
+| [Shisengumi &#126;Ayakashi Setsugetsuka&#126;](https://vndb.org/v66505) | ⚪ Unknown |
+| [Shisha 20-oku](https://vndb.org/v40860) | ⚪ Unknown |
+| [SHUFFLE!](https://vndb.org/v28) | ⚪ Unknown |
+| [SHUFFLE! Episode 2 &#126;Kami ni mo Akuma ni mo Nerawareteiru Otoko&#126;](https://vndb.org/v25725) | ⚪ Unknown |
+| [Sora no Tsukurikata -Under the Same Sky, Over the Rainbow-](https://vndb.org/v18888) | ⚪ Unknown |
+| [Sorceress &#42; Alive! &#126;the World's End Fallen Star&#126;](https://vndb.org/v23288) | ⚪ Unknown |
+| [Sore wa Maichiru Sakura no You ni](https://vndb.org/v1115) | ⚪ Unknown |
+| [Souten † Koihime -Shigen no Ou-](https://vndb.org/v50113) | ⚪ Unknown |
+| [Stella of The End](https://vndb.org/v29443) | ⚪ Unknown |
+| [StreamLove Voyage](https://vndb.org/v55843) | ⚪ Unknown |
+| [SuccuSeka: Resist Succubus Temptation](https://vndb.org/v31007) | ⚪ Unknown |
+| [SuccuSeka TE &#126;Yuuwaku ni Makenaide: Succubus ni Kanri Sareta Sekai de&#126;](https://vndb.org/v44203) | ⚪ Unknown |
+| [Sweet Starlight Sisters](https://vndb.org/v60646) | ⚪ Unknown |
+| [Taimanin Asagi ZERO](https://vndb.org/v18712) | ⚪ Unknown |
+| [Tayutama:It's happy days](https://vndb.org/v1375) | ⚪ Unknown |
+| [Tayutama: Kiss on my Deity](https://vndb.org/v828) | ⚪ Unknown |
+| [The 2nd page of the medical examination diary: Another story of exciting days of me and my senpai](https://vndb.org/v22445) | ⚪ Unknown |
+| [The medical examination diary: the exciting days of me and my senpai](https://vndb.org/v24916) | ⚪ Unknown |
+| [The Princess, the Stray Cat, and Matters of the Heart](https://vndb.org/v18148) | ⚪ Unknown |
+| [The Princess, the Stray Cat, and Matters of the Heart 2](https://vndb.org/v19841) | ⚪ Unknown |
+| [The School Nurse and his Soap Bubble Addicted Assistant](https://vndb.org/v28666) | ⚪ Unknown |
+| [The Shell Part III: Paradiso](https://vndb.org/v17012) | ⚪ Unknown |
+| [Together We Live](https://vndb.org/v18915) | ⚪ Unknown |
+| [Tonari ni Kanojo no Iru Shiawase &#126;Curious Queen&#126;](https://vndb.org/v27842) | ⚪ Unknown |
+| [Tonari ni Kanojo no Iru Shiawase &#126;Summer Surprise&#126;](https://vndb.org/v24915) | ⚪ Unknown |
+| [Tonari ni Kanojo no Iru Shiawase &#126;Two Farce&#126;](https://vndb.org/v21393) | ⚪ Unknown |
+| [Tonari ni Kanojo no Iru Shiawase &#126;Winter Guest&#126;](https://vndb.org/v22314) | ⚪ Unknown |
+| [Toshishita Kanojo](https://vndb.org/v30215) | ⚪ Unknown |
+| [Toshiue Kanojo](https://vndb.org/v47553) | ⚪ Unknown |
+| [Toshiue Kanojo 2](https://vndb.org/v61216) | ⚪ Unknown |
+| [TroubleDays](https://vndb.org/v27751) | ⚪ Unknown |
+| [TrymenT -Ima o Kaetai to Negau Anata e-](https://vndb.org/v25040) | ⚪ Unknown |
+| [Tsugou no Ii Kanojo](https://vndb.org/v10640) | ⚪ Unknown |
+| [Tsugou no Ii Kazoku](https://vndb.org/v12933) | ⚪ Unknown |
+| [Tsui no Sora Remake](https://vndb.org/v28806) | ⚪ Unknown |
+| [Ubawaretaka &#126;Haha Imouto Tousatsu NTR&#126;](https://vndb.org/v34657) | ⚪ Unknown |
+| [Uchuujin no Ningen Bokujou](https://vndb.org/v17690) | ⚪ Unknown |
+| [Unjou no Fairy Tale](https://vndb.org/v21735) | ⚪ Unknown |
+| [Urideurui Nalgaeneun Eonjebuteonga Buseojyeotda](https://vndb.org/v18330) | ⚪ Unknown |
+| [Virche Evermore: -ErroR:salvation-](https://vndb.org/v29661) | ⚪ Unknown |
+| [Virtual Maid Streamer Ramie](https://vndb.org/v33005) | ⚪ Unknown |
+| [WAGAMAMA HIGH SPEC](https://vndb.org/v17823) | ⚪ Unknown |
+| [Watamari - A Match Made in Heaven Part1](https://vndb.org/v35499) | ⚪ Unknown |
+| [Watamari Part2 - A Fake Marriage?](https://vndb.org/v52146) | ⚪ Unknown |
+| [Witch on the Holy Night](https://vndb.org/v777) | ⚪ Unknown |
+| [Yamabuki Zanmai](https://vndb.org/v67437) | ⚪ Unknown |
+| [Yome no Imouto to H na Kankei ni Natte Yabai!?](https://vndb.org/v28332) | ⚪ Unknown |
+| [Yukiiro Sign](https://vndb.org/v29662) | ⚪ Unknown |
+| [Yumemiru Briar Rose &#126;Akuma wa Sasayaku dake&#126;](https://vndb.org/v33780) | ⚪ Unknown |
+| [Yuri Royal](https://vndb.org/v53782) | ⚪ Unknown |
+| [Yuuzakura o Mitsumete](https://vndb.org/v4218) | ⚪ Unknown |
+| [Zen Jinrui Alpa-ka Sengen!](https://vndb.org/v30259) | ⚪ Unknown |
 
-[VNDB catalog](../README.md#vndb-catalog) · 2026-12-15 · Artemis Engine
+## References
 
-At least one release uses the listed engine. **Unverified** means this page has no CrySirror run result for that game.
+[Adapter guide](../../../crates/crysirror-artemis/README.md)
 
-- [Abend Eden](https://vndb.org/v55141)
-- [A Butterfly in the District of Dreams](https://vndb.org/v18384)
-- [Adabana Odd Tales](https://vndb.org/v27457)
-- [Aibeya](https://vndb.org/v24619)
-- [Aibeya 3](https://vndb.org/v61200)
-- [AIKAGI](https://vndb.org/v20232)
-- [Aikagi 2](https://vndb.org/v24618)
-- [Aikagi 3](https://vndb.org/v30214)
-- [AIKAGI After Days](https://vndb.org/v22037)
-- [Aikano &#126;Yukizora no Triangle&#126;](https://vndb.org/v25380)
-- [Aikotoba -Silver Snow Sister-](https://vndb.org/v45247)
-- [Aiyoku no Eustia](https://vndb.org/v3770)
-- [Akumade, Kore wa &#126; no Monogatari](https://vndb.org/v22283)
-- [Amadare &#126;Utsukushiku Saku Kimitachi e&#126;](https://vndb.org/v16664)
-- [Amaemi -longing for you-](https://vndb.org/v32183)
-- [A Maiden Astrologer Divines the Future](https://vndb.org/v40195)
-- [AMAKANO 3](https://vndb.org/v50215)
-- [Amamane](https://vndb.org/v24714)
-- [Amanatsu](https://vndb.org/v34848)
-- [Amanatsu+](https://vndb.org/v47551)
-- [AMNESIA CROWD](https://vndb.org/v11186)
-- [Amnesia: Memories](https://vndb.org/v7803)
-- [Anata ni Ienai Himitsu no Nozomi](https://vndb.org/v32369)
-- [Aoneko](https://vndb.org/v58770)
-- [Armchair Detective Case.1](https://vndb.org/v27060)
-- [Asuka-san wa Nabikanai](https://vndb.org/v37843)
-- [ATRI -My Dear Moments-](https://vndb.org/v27448)
-- [AURELIA &#126;Anata no Sekai ni Sayonara&#126;](https://vndb.org/v55142)
-- [BAD condition DATE](https://vndb.org/v43682)
-- [Beastmaster and Princes](https://vndb.org/v4540)
-- [Bishoujo Mangekyou: A Girl's Cursed Legend](https://vndb.org/v8038)
-- [Boku no Elf Onee-san](https://vndb.org/v19824)
-- [Boku to Kanojo no Kojin Lesson](https://vndb.org/v32661)
-- [Boku to Kanojo no Kojin Lesson 2](https://vndb.org/v47554)
-- [Bonten Sekai no Kowashikata](https://vndb.org/v56886)
-- [Bunsan Computing &#126;Zen Jinrui Bun no Ichi no Itami&#126;](https://vndb.org/v54456)
-- [CELL: Rokurin no Kyouka](https://vndb.org/v41846)
-- [Cendrillon palikA](https://vndb.org/v21783)
-- [Chiccha Love Apaato](https://vndb.org/v14805)
-- [Choushi ni Notteru Layer de Otacir no Hime o Kyoushi no Ore ga Damashite Hamedorishite Mita](https://vndb.org/v22185)
-- [Clover Reset](https://vndb.org/v51155)
-- [Collar x Malice](https://vndb.org/v18160)
-- [Collar x Malice -Unlimited-](https://vndb.org/v21789)
-- [Cornu Copia -Fushigi no Sumu Machi-](https://vndb.org/v27892)
-- [COSPLAY LOVE! Enchanted princess](https://vndb.org/v34407)
-- [Crown Works Kyojitsu Gairon 0 Shou Soshite 1 Shou](https://vndb.org/v20074)
-- [Crown Works Kyojitsu Gairon 2 Shou](https://vndb.org/v23152)
-- [Crown Works Kyojitsu Gairon 3 Shou](https://vndb.org/v23153)
-- [Crown Works Kyojitsu Gairon 4 Shou](https://vndb.org/v26324)
-- [Crystal Rain](https://vndb.org/v51133)
-- [Dareka ga Koi Shita Hankagai -Sleep Story-](https://vndb.org/v28988)
-- [Dasoku](https://vndb.org/v29098)
-- [Delete](https://vndb.org/v29391)
-- [Destiny Star Girlfriend](https://vndb.org/v22880)
-- [Destiny Star Girlfriend 3](https://vndb.org/v23772)
-- [Elf o Kau Orc "Omee nya Ora no Ko o Taanto Unde Morau Da yo!"](https://vndb.org/v18286)
-- [Enjo Kousai &#126;Arisa no Jouji&#126;](https://vndb.org/v25707)
-- [Enkou Girls Collection 2 &#126;Oyaji no Fuyu wa Onsen Ryokan de Nupunupu Hen&#126;](https://vndb.org/v22624)
-- [Enkou Girls Collection &#126;Oyaji no Natsu wa Suzushii Loveho de Pakopako Hen&#126;](https://vndb.org/v14122)
-- [Fantasy Tavern Sextet -Vol.1 New World Days-](https://vndb.org/v29482)
-- [Fantasy Tavern Sextet -Vol.2 Adventurer's Days-](https://vndb.org/v31090)
-- [Fantasy Tavern Sextet -Vol.3 Postlude days-](https://vndb.org/v31091)
-- [Fireworks](https://vndb.org/v55398)
-- [FLIP＊FLOP &#126;INNOCENCE OVERCLOCK&#126;](https://vndb.org/v37021)
-- [FLIP＊FLOP &#126;RAMBLING OVERRUN&#126;](https://vndb.org/v39197)
-- [Forget me not](https://vndb.org/v44021)
-- [From friends to lovers](https://vndb.org/v28562)
-- [Funbag Fantasy 4 -Brother Astor-](https://vndb.org/v27685)
-- [Fushigi na Kanojo - Bangai Hen](https://vndb.org/v69472)
-- [Futari Korosu no mo Sannin Korosu no mo Onaji Koto da to Omou kara](https://vndb.org/v36066)
-- [Fuyu Kiss](https://vndb.org/v30715)
-- [Gals Fiction](https://vndb.org/v55797)
-- [Galtia](https://vndb.org/v13308)
-- [Gei Ningjing de Xue](https://vndb.org/v59402)
-- [Gekidan Prince](https://vndb.org/v24694)
-- [Girl's Blossom Project &#126; Unbelievable Real Love &#126;](https://vndb.org/v34637)
-- [Glass no Yama no Otome](https://vndb.org/v44402)
-- [Greenbell no Hanakotoba 2](https://vndb.org/v61811)
-- [Hame❤Hare](https://vndb.org/v43081)
-- [Hamidashi Creative](https://vndb.org/v27449)
-- [Hamidashi Creative Re:Re:call](https://vndb.org/v53590)
-- [Hamidashi Creative Totsu](https://vndb.org/v33205)
-- [Harmonia](https://vndb.org/v16510)
-- [Harmonica no Yoru - Novel Game Version -](https://vndb.org/v41041)
-- [Harukanaru Nirai Kanai](https://vndb.org/v51452)
-- [Hatsukoi Master Up](https://vndb.org/v47552)
-- [Hatsuyuki Sakura: White Graduation](https://vndb.org/v7302)
-- [He And My Dangerous Life](https://vndb.org/v16919)
-- [HENPRI: HENTAI PRISON](https://vndb.org/v31055)
-- [Hisaki Ojou-sama to Shitsuji na Boku](https://vndb.org/v18774)
-- [Hitofuta April Fool's Tokubetsu Hen](https://vndb.org/v44162)
-- [Hitori Korosu no mo Futari Korosu no mo Onaji Koto da to Omou kara](https://vndb.org/v26762)
-- [HIYOKU NO TORI](https://vndb.org/v42091)
-- [Hokenshitsu no Sensei to Gothloli no Koui](https://vndb.org/v33099)
-- [Hokenshitsu no Sensei to Koakuma na Kaichou](https://vndb.org/v33969)
-- [Holy Undead: An undatable, lonely necromancer gets reincarnated as a Saint and makes friends!](https://vndb.org/v33348)
-- [Hoshi ni Negai o / Starlight Starbright Prequel](https://vndb.org/v28381)
-- [Hoshi ni Negai o / Starlight Starbright Sequel](https://vndb.org/v28382)
-- [Hot "Sento girls" and love](https://vndb.org/v37219)
-- [Houkago no Torikago &#126;Yuri Shoujo Kouryaku&#126;](https://vndb.org/v16550)
-- [IdolDays](https://vndb.org/v31363)
-- [Imouto (Ane) wa Ani (Otouto) no Seiheki o Yugamasetai!](https://vndb.org/v54187)
-- [Imouto Spiral](https://vndb.org/v10934)
-- [Imouto to Sono Yuujin ga Ero Sugite Ore no Kokan ga Yabai](https://vndb.org/v14881)
-- [Iseijin Kara no Okurimono](https://vndb.org/v54457)
-- [Itazura na Hanayome](https://vndb.org/v16551)
-- [IxSHE Tell](https://vndb.org/v21956)
-- [Iyashi no Megami no Marmot](https://vndb.org/v19714)
-- [JINKI RESURRECTION](https://vndb.org/v26949)
-- [Journey to die](https://vndb.org/v54309)
-- [Junjou Karen Freaks!](https://vndb.org/v21414)
-- [Kami no Ue no Mahoutsukai](https://vndb.org/v15871)
-- [Kanata no Ningyo Hime](https://vndb.org/v45561)
-- [Kangoku Academia](https://vndb.org/v19830)
-- [Kanojo ga Koi Shita Hankagai &#126;True Flower With You&#126;](https://vndb.org/v18385)
-- [KARAKARA3](https://vndb.org/v24371)
-- [Kara no Shojo](https://vndb.org/v810)
-- [Kara no Shojo - The Second Episode](https://vndb.org/v5922)
-- [Kimi to Boku no Hana ga Saku made](https://vndb.org/v37416)
-- [Kinou yori Otona ni Naru Ikinuki Onsen Tabi](https://vndb.org/v56752)
-- [Kintouka](https://vndb.org/v13882)
-- [Kira☆Kano](https://vndb.org/v50832)
-- [Kissrim](https://vndb.org/v56400)
-- [Koinoha -Koi no Share House-](https://vndb.org/v29005)
-- [Koi x Mitsu &#126;Kinuori Futaba to Okashi no Kuni no Yakusoku&#126;](https://vndb.org/v30234)
-- [Koi x Mitsu &#126;Senba Shizuku to Saboten no Tegami&#126;](https://vndb.org/v30233)
-- [Koi x Mitsu &#126;Yaeneri Saki to Akai Ito no Ouji-sama&#126;](https://vndb.org/v30232)
-- [Kotou no Majo to Houtou Ouji](https://vndb.org/v58010)
-- [KukkoroDays](https://vndb.org/v28345)
-- [Lilac](https://vndb.org/v48262)
-- [LOOP THE LOOP](https://vndb.org/v32277)
-- [Love of Ren'ai Koutei of LOVE!](https://vndb.org/v11069)
-- [Machi de Uwasa no Hakushaku-sama](https://vndb.org/v4680)
-- [Maid for Loving You](https://vndb.org/v24620)
-- [Makimura Hazuki no Koigatari](https://vndb.org/v31432)
-- [Mama wa Taimanin](https://vndb.org/v25236)
-- [Maokatsu! &#126;Maou to Yuusha no Idol Seikatsu&#126;](https://vndb.org/v27365)
-- [Mayonaka Pyon-Pyon Café](https://vndb.org/v21805)
-- [Mayonaka Pyon-Pyon Café Morning!](https://vndb.org/v20034)
-- [Memory's Dogma CODE:01](https://vndb.org/v17655)
-- [Meteor World Actor](https://vndb.org/v24110)
-- [Meteor World Actor: Badge &amp; Dagger](https://vndb.org/v30726)
-- [Meteor World Actor: Gaslight Bullet](https://vndb.org/v60196)
-- [Midnight Library](https://vndb.org/v15481)
-- [Monmusu H na Ongaeshi! &#126;Anata no Oyome wa Watashi Dake!!&#126;](https://vndb.org/v15796)
-- [Monoshizuka de Bijin no Mama ni Gouin ni Kyousei Shaseisaserareru Boku](https://vndb.org/v16731)
-- [Monotone Eden RR](https://vndb.org/v55140)
-- [Moto Shachiku no Ore ga Bishoujo JK ni Hirowarete Amaama Iyasare Ero Dousei Seikatsu](https://vndb.org/v39198)
-- [Motto IxSHE Tell Ayaka &amp; Yoshino Mini After Story](https://vndb.org/v22822)
-- [MuNiCa～Cry of Pluto](https://vndb.org/v56392)
-- [My Slow Life with the Princess Knight and Her Devoted Handmaiden](https://vndb.org/v30998)
-- [Naderebo!](https://vndb.org/v17829)
-- [Nameko no Kyoushitsu](https://vndb.org/v30256)
-- [Nanairo Reincarnation](https://vndb.org/v15473)
-- [narcissu](https://vndb.org/v10)
-- [Natsu no Majo no Parade](https://vndb.org/v18889)
-- [N.E.D.E](https://vndb.org/v49849)
-- [Neighbor](https://vndb.org/v22371)
-- [NekoMiko](https://vndb.org/v25170)
-- [Ne no Kami: The Two Princess Knights of Kyoto](https://vndb.org/v17588)
-- [NinNinDays](https://vndb.org/v26310)
-- [NinNinDays2](https://vndb.org/v32805)
-- [NOeSIS -Utau Kage no Gikyoku-](https://vndb.org/v14143)
-- [Nopan Shabushabu](https://vndb.org/v58771)
-- [NUKITASHI](https://vndb.org/v22899)
-- [NUKITASHI 2](https://vndb.org/v23741)
-- [Nukumori ni Shizumu Gaiden -AFTER THE BAD END-](https://vndb.org/v68967)
-- [Nukumori ni Shizumu Gaiden -Shuugaku Ryokou Hen-](https://vndb.org/v61824)
-- [Nukumori ni Shizumu -The Warmth Meant Just for Me-](https://vndb.org/v60751)
-- [Onee-chan to Yun-chan](https://vndb.org/v32370)
-- [Oni Ama -Watashi ni Amaete, Onii-chan-](https://vndb.org/v26777)
-- [Onii-chan Continue! -Secret Love With Yuri-](https://vndb.org/v54607)
-- [Onii-chan Continue! -Secret Love With Yuri-](https://vndb.org/v61037)
-- [Osananajimi no Iru Kurashi](https://vndb.org/v30213)
-- [Oshioki Namaiki Gyaru &#126;Eroi Oshioki o Shitara Jibun kara Ecchi o Motomete Kita&#126;](https://vndb.org/v17638)
-- [Ossan Kyoushi no Joshikousei Tsuma ga Yarichin Danshi ni Netorareru Hanashi](https://vndb.org/v13104)
-- [Otome Riron to Sono Shuuhen -Ecole de Paris-](https://vndb.org/v12246)
-- [Owaranai Kisetsu no Mannaka de](https://vndb.org/v36941)
-- [Pantsu no Kamisama](https://vndb.org/v52212)
-- [Pink Sharing &#126;Tsurime☆Twin☆Tsundere Kanojo&#126;](https://vndb.org/v20532)
-- [Piofiore: Fated Memories](https://vndb.org/v21782)
-- [planetarian: Snow Globe](https://vndb.org/v27747)
-- [Precedent Maker](https://vndb.org/v6942)
-- [Princess x Princess](https://vndb.org/v30216)
-- [Qualia &#126;The Path of Promise&#126;](https://vndb.org/v28093)
-- [Raspberry Cube](https://vndb.org/v22847)
-- [Real Eroge Situation!](https://vndb.org/v20062)
-- [Real Eroge Situation! Hx3](https://vndb.org/v21894)
-- [Real Hentai Situation! 2](https://vndb.org/v27436)
-- [Real Hentai Situation! DT](https://vndb.org/v39872)
-- [Rojiura Glory Hole](https://vndb.org/v27490)
-- [R to R](https://vndb.org/v52208)
-- [Ruriiro Days &#126;Heavenly Blue&#126;](https://vndb.org/v28991)
-- [Sacrament of the Zodiac: The Confused Sheep and the Tamed Wolf](https://vndb.org/v15944)
-- [Saimin Appli Gakuen &#126;Akogare no Senpai-tachi o Mama ni Shichau Himitsu no Sumaho Appli&#126;](https://vndb.org/v47479)
-- [Sakura no Toki -Sakura no Mori no Shita o Ayumu-](https://vndb.org/v20431)
-- [Sakura no Uta Re:Graphic Append Disc](https://vndb.org/v60562)
-- [Sakura no Uta -To Dance Over the Cherry Blossoms-](https://vndb.org/v562)
-- [Sakura, The Jirai-kei Magical Girl](https://vndb.org/v54502)
-- [Samurai Hormone](https://vndb.org/v12588)
-- [Satou Yougashi-ten](https://vndb.org/v62250)
-- [Save Ruika! — Looping with a Losing Heroine](https://vndb.org/v69199)
-- [Seasons of Books and Keys](https://vndb.org/v67557)
-- [Secret Kiss is Sweet and Tender](https://vndb.org/v33157)
-- [Seedsow Lullaby](https://vndb.org/v50081)
-- [Seigi no Henshin Heroine o Sasaeru Ore to Aku no Onna Kanbu](https://vndb.org/v24211)
-- [Sekai no Hajimari Gokko](https://vndb.org/v24279)
-- [Select Oblige](https://vndb.org/v47175)
-- [Senmomo: Through Billows of Blades, A Peachbloom Princess](https://vndb.org/v15708)
-- [Shin'yuu no Haha Kumiko &#126;Ana no Ichi kara Haramasekata made Subete Kanojo ga Oshiete Kureta&#126;](https://vndb.org/v21836)
-- [ShiroKuro Iede Gyaru - Tomete Kuretara Nandemo Suru yo ♥](https://vndb.org/v19382)
-- [Shisengumi &#126;Ayakashi Setsugetsuka&#126;](https://vndb.org/v66505)
-- [Shisha 20-oku](https://vndb.org/v40860)
-- [SHUFFLE!](https://vndb.org/v28)
-- [SHUFFLE! Episode 2 &#126;Kami ni mo Akuma ni mo Nerawareteiru Otoko&#126;](https://vndb.org/v25725)
-- [Sora no Tsukurikata -Under the Same Sky, Over the Rainbow-](https://vndb.org/v18888)
-- [Sorceress &#42; Alive! &#126;the World's End Fallen Star&#126;](https://vndb.org/v23288)
-- [Sore wa Maichiru Sakura no You ni](https://vndb.org/v1115)
-- [Souten † Koihime -Shigen no Ou-](https://vndb.org/v50113)
-- [Stella of The End](https://vndb.org/v29443)
-- [StreamLove Voyage](https://vndb.org/v55843)
-- [SuccuSeka: Resist Succubus Temptation](https://vndb.org/v31007)
-- [SuccuSeka TE &#126;Yuuwaku ni Makenaide: Succubus ni Kanri Sareta Sekai de&#126;](https://vndb.org/v44203)
-- [Sweet Starlight Sisters](https://vndb.org/v60646)
-- [Taimanin Asagi ZERO](https://vndb.org/v18712)
-- [Tayutama:It's happy days](https://vndb.org/v1375)
-- [Tayutama: Kiss on my Deity](https://vndb.org/v828)
-- [The 2nd page of the medical examination diary: Another story of exciting days of me and my senpai](https://vndb.org/v22445)
-- [The medical examination diary: the exciting days of me and my senpai](https://vndb.org/v24916)
-- [The Princess, the Stray Cat, and Matters of the Heart](https://vndb.org/v18148)
-- [The Princess, the Stray Cat, and Matters of the Heart 2](https://vndb.org/v19841)
-- [The School Nurse and his Soap Bubble Addicted Assistant](https://vndb.org/v28666)
-- [The Shell Part III: Paradiso](https://vndb.org/v17012)
-- [Together We Live](https://vndb.org/v18915)
-- [Tonari ni Kanojo no Iru Shiawase &#126;Curious Queen&#126;](https://vndb.org/v27842)
-- [Tonari ni Kanojo no Iru Shiawase &#126;Summer Surprise&#126;](https://vndb.org/v24915)
-- [Tonari ni Kanojo no Iru Shiawase &#126;Two Farce&#126;](https://vndb.org/v21393)
-- [Tonari ni Kanojo no Iru Shiawase &#126;Winter Guest&#126;](https://vndb.org/v22314)
-- [Toshishita Kanojo](https://vndb.org/v30215)
-- [Toshiue Kanojo](https://vndb.org/v47553)
-- [Toshiue Kanojo 2](https://vndb.org/v61216)
-- [TroubleDays](https://vndb.org/v27751)
-- [TrymenT -Ima o Kaetai to Negau Anata e-](https://vndb.org/v25040)
-- [Tsugou no Ii Kanojo](https://vndb.org/v10640)
-- [Tsugou no Ii Kazoku](https://vndb.org/v12933)
-- [Tsui no Sora Remake](https://vndb.org/v28806)
-- [Ubawaretaka &#126;Haha Imouto Tousatsu NTR&#126;](https://vndb.org/v34657)
-- [Uchuujin no Ningen Bokujou](https://vndb.org/v17690)
-- [Unjou no Fairy Tale](https://vndb.org/v21735)
-- [Urideurui Nalgaeneun Eonjebuteonga Buseojyeotda](https://vndb.org/v18330)
-- [Virche Evermore: -ErroR:salvation-](https://vndb.org/v29661)
-- [Virtual Maid Streamer Ramie](https://vndb.org/v33005)
-- [WAGAMAMA HIGH SPEC](https://vndb.org/v17823)
-- [Watamari - A Match Made in Heaven Part1](https://vndb.org/v35499)
-- [Watamari Part2 - A Fake Marriage?](https://vndb.org/v52146)
-- [Witch on the Holy Night](https://vndb.org/v777)
-- [Yamabuki Zanmai](https://vndb.org/v67437)
-- [Yome no Imouto to H na Kankei ni Natte Yabai!?](https://vndb.org/v28332)
-- [Yukiiro Sign](https://vndb.org/v29662)
-- [Yumemiru Briar Rose &#126;Akuma wa Sasayaku dake&#126;](https://vndb.org/v33780)
-- [Yuri Royal](https://vndb.org/v53782)
-- [Yuuzakura o Mitsumete](https://vndb.org/v4218)
-- [Zen Jinrui Alpa-ka Sengen!](https://vndb.org/v30259)
+[Adapter notes](../../native-api/guides/artemis.md)
 
-<!-- vndb:end -->
-
-## Implementation and references
-
-- [Adapter guide](../../../crates/crysirror-artemis/README.md)
-- [Technical reference](../../native-api/artemis.md)
-- [Implementation](../../../crates/crysirror-artemis/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/artemis.rs)
-
-## Known gaps
-
-- **Native denominator.** Any static avenue that separates the rest of the luabind registry, or a run of the original program that observes registration, would extend the table. Neither exists in this sample.
-- **Control labels.** Read the native dispatcher for each remaining name. Until then, a script that reaches one fails visibly; the boot chain of the sample does not.
-- **Estimate expression.** Read the full operator/token table of 0x1e47e0 (and the result formatting, e.g. the `%.*g` printer at 0x195370) and a retail script that compares strings or combines operators; decide whether the native runtime executes `[else]`/`[/if]` as no-ops or refuses them.
-- **Layer and tween.** Map the property vocabulary onto shared Sprite/Layer attributes and animation; model the deferred surface decode and its async completion; decide whether transitions belong to a shared transition API or stay adapter state.
-- **Layer path.** Replace the `u32` layer map with a string-keyed tree (or a name registry) so dotted paths and non-integer ids address their native nodes; then apply the walk's erase range and decide whether `lysave` should capture only the named node. `detached_sheets` is the stop-gap the pump reads: a `lyprop` whose id has no `lyc` node keeps its sheet so an ancestor's `left`/`top` is still available as a hit origin (batch 9).
-- **Message text.** Establish the message-container layout policy and the property vocabulary, then route text through the shared `TextRun` and `text_measurement` services instead of the adapter. The container record, the draw path that consumes `layered`, and the `id`-less minting belong to the same work.
-- **Pointer glyph tick.** Locate the frame tick that consumes `[engine+0x35dc]`, establish the pointer-to-layer transform and the rollover (`rplayer`) homing rule, and decide whether the shared retained layers can carry the glyph without a cursor surface.
-- **Window caption.** Add a host window-title capability (or accept the log line as the permanent boundary) and route the title there without changing the dispatcher.
-- **Audio volume units.** Establish the native volume/pan unit and the fade curve, then map them onto `set_audio_gain_envelope` and `AudioParameters::pan` (the percent range becomes a validated conversion).
-- **Input keys.** Isolate the native input-poll writer to replace the per-step override lifetime; add a shared multi-touch/flick source for the synthesised codes; replace the adapter's `avoid`/`unison`/widget contracts with the native handler bodies once they are isolated (that gap). The text-entry path stays unmodelled on purpose: the `ime` row (that gap) has zero corpus calls, and the title's `click2:141` stop is `VmYield::WaitForInput` from the `@` handler (0x15c320) — a pointer click wait, not a text box — so there is no retail input box to route into a `TextRun`.
-- **Script status.** `e:getScriptBlock` (body 0x5c2830) returns `{command, line, parameter}` from the engine block map at `+0xa74` by file+index; the adapter item stream keeps no native command ordinal map, so the row stays Open (census `clua_used=28` excludes it; ledger `unreachable`). The filter consumers need the native event/log dispatch sites, and the wait-reason fields need the tween/sound/video waits before they can be driven.
-- **Wait predicates.** (1) The native SE table `[engine+0x3968]` keeps a record per id plus the baseline count `[engine+0xaec]`; the adapter has one shared channel per kind, so two concurrently live SE ids cannot both be tracked (the shared mixer replaces the channel). (2) The `input=2` branch gates on engine bytes `[engine+0x24..0x26]` and the debug-skip cell `[engine+0x33d0]`; the adapter keeps neither cell.
-- **Tag handler source.** Isolate the dispatcher's table read (a `+0x24` access in the Lua-handler branch) or observe an install in a run of the original program.
-- **Event callbacks.** Wire `onLoad` when the native `load` path lands; either find an `onInputEvent` trigger or keep the key documented as stored but dead; establish the per-event firing seams and dispatch order for the 40 `seton*`/`delon*` records — the `setonpush` face is modelled (pump below), the other twenty are stored only; establish the `lyevent` pump's native walk (the hit test that walks the layer tree and hands the stored tag to `0x154e70`) and the `reset`/`enable`/`disable` state switches.
-- **Tween easing.** The thirty curve names sit at 0x3de59c..0x3de76c (`easein_quad` … `easeinout_bounce`) behind an index the body compares one by one; only the unshaped curve and `easeout_quad` are modelled, and `easeout_quad` is written as the standard `1-(1-t)^2` because its formula was not byte-compared — no reference frame exists to settle it. Also open: the loop family (`loop`/`repeat`/`yoyo`/`loopdelay`), `sync` and `delete`.
-- **Script stop resume.** Locate the native resume writer — the input pump that delivers a registered handler is the remaining candidate — and replace this model with its cell write and its ordering against the handler call. The reserved-command tables of a frame are still not modelled (`docs/native-api/artemis.md`, `getScriptStack`), so `releaseStack` reads an empty list and releases nothing.
-- **Explicit unsupported.** Each needs a shared capability and an ADR before the route can change; the network/process/platform/host-contract refusals are policy, not a gap.
-- **Native save.** Establish the eight frame words and the container tails so the writer can emit a retail-compatible slot with the script cursor series.
-- **Duplicate tag priority.** No static gap. A run of the original program would confirm the two paths and the return convention at first hand; until then the ruling rests on the framework source and the constructor's handler table.
-- **Lua pluto.** Provide Pluto persistence (or an equivalent that round-trips the same payload) on the shared Lua host, or register a module of that name in this adapter. Neither exists, and inventing a serializer that writes a different byte format would corrupt the native save payload.
-- **Var unset default.** Read the `var_exist`/`writelocal` branches and the remaining `system=` queries (`unixtime`, `minimize`, `get_layer_info`, `delete`, `file_exist`, `file_update_time`, …), and confirm the unset default in a run.
-- **Shared lua51 escape gap.** The fix belongs to the shared codec (a dialect-conditional escape path). Until then the retail framework boot is blocked at that file, and the adapter intentionally reports rather than works around it.
-- **Lua or assignment.** Fix the shared compiler: either add `Expr::Bin("and" | "or")` to the temporary-register detour already used for `Call`/`Method`/`Table`/`Paren` in `assign`'s single-local-target path, or make `to_reg` route the `or`/`and` fallback through a temp when the destination register is an operand register. Add shared-crate tests for `t = t[k] or t`, the `and` twin and a multi-statement branch line.
-- **Audio record.**
-- **Tag boolean attribute.** Isolate the stored value (dropped, stringified, or a typed variant) and match it here. The adapter writes the Lua text form (`"true"`/ `"false"`): it is the value's only script form and keeps the truthiness the consuming Lua sees, while recording no value (`None`) was rejected because it would make `trans_clear`'s `p.sys` falsy and change the boot's own control flow.
-- **Queued tag attribute vocabulary.** Establish which keys the native queue adds or rewrites between `e:enqueueTag` (conversion 0x1c0760, push 0x17ef40) and the handler, then accept exactly those on the tags whose retail sites pass them, dropping them where the handler has no read — the shape `wait` and `trans` already use for `eq`.
-- **Adapter snapshot.** None for the current non-Lua session model; carrying Lua-side state would need an ADR (shared `crysirror-lua` exposes no arena serialisation).
-- **Deferred volume mount.** None for the current host contract; if the runtime ever passes a capability handle to factories, the mount can move back to `create` without changing `Config`.
-- **Pluto.** A sample or a static proof for the reference/cycle encoding, and for function, userdata and thread payloads; negative integers if the game ever persists one. The shipped `savedata/` samples exercise none of them: all 1,903 objects of `saveg.dat`'s three values are strictly increasing in index, and their kinds are only 1, 3, 4 and 5.
-- **Capture consumer.** `takess`/`savess`/`lysave` start shared frame or layer-prefix captures; the adapter polls each job and drops the product, releasing the renderer's frame lease (`Machine::poll_captures`). The native body stores the screenshot in an engine bitmap that later tags/scripts may read; no shared consumer for that bitmap is established, so the pixels are not retained today.
-- **Ui widgets.** Read the five handler bodies and replace the adapter contract with the native one; publish the widget value through a shared scene surface when one exists (the shared scene has no widget style/value command, so the value is VM state today); the backlog surface itself stays with that gap.
-- **Link spans.** Route a press on the container through the shared text layout's span geometry and dispatch the span's `jump`; read the five handler bodies for their accepted literals.
-- **Macro table.** Read the macro handler's argument conversion and the registry insertion point (`+0xa70`); confirm whether a registration can carry a full tag table rather than a label target.
-- **Font stack.** Read the `fontdefault`/`/font` bodies and map the face stack onto the shared `font_library` so the stack is visible in the shaped run instead of only in the container sheet.
+[Game catalog sources](../README.md#vndb-catalog)

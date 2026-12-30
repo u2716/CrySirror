@@ -170,6 +170,17 @@ impl FontResources {
             text: text.for_client(owner),
         })
     }
+    // Hold the publication lock from active-handle validation through
+    // acquiring an immutable rendering lease. A retired render alias alone
+    // never authorizes a new scene to capture that face.
+    pub(crate) fn pin_for_restore(&self, client: ClientId, alias: &str) -> Result<TextSystem> {
+        let state = self.0.state.lock().map_err(|_| anyhow::anyhow!("font queue poisoned"))?;
+        ensure!(
+            state.fonts.values().any(|face| face.handle.owner == client && face.alias == alias),
+            "native restore needs an installed static font or an active client font"
+        );
+        self.0.text.for_client(client).frozen_font(alias)
+    }
     /// Whether a snapshot would need explicit dynamic-font reconstruction.
     pub fn has_resources(&self) -> bool {
         self.0
@@ -286,6 +297,9 @@ struct ClientFonts {
     text: TextSystem,
 }
 impl FontLibrary for ClientFonts {
+    fn visit_outlines(&self, visit: &mut dyn FnMut(&str, &[u8], u32) -> bool) -> crysirror_core::Result<()> {
+        self.text.visit_outlines(visit).map_err(err)
+    }
     fn line_height_for_em(&self, alias:&str,em:f32)->crysirror_core::Result<f32> {
         self.text.line_height_for_em(alias,em).map_err(err)
     }
@@ -433,6 +447,20 @@ impl FontLibrary for ClientFonts {
         if let Some(info)=self.resolve(name)? {return Ok(Some(info.alias));}
         Ok(self.text.static_font_alias(name))
     }
+    fn glyph_cell(&self, alias: &str, size: f32, glyph_id: u32) -> crysirror_core::Result<crysirror_core::service::GlyphCell> {
+        self.text.rasterize_glyph_cell(alias, crysirror_text::glyph::GlyphRaster {
+            glyph_id, size, baseline: [0.; 2],
+        }).map_err(err)
+    }
+    fn decorated_glyph_cell(&self, alias:&str, size:f32, glyph_id:u32, underline:bool, strikeout:bool) -> crysirror_core::Result<crysirror_core::service::GlyphCell> {
+        let cell=self.glyph_cell(alias,size,glyph_id)?;
+        if !underline && !strikeout { return Ok(cell); }
+        let request=crysirror_text::glyph::GlyphRaster { glyph_id, size, baseline:[0.;2] };
+        self.text.decorate_glyph_cell(alias,request,1.,cell,underline,strikeout).map_err(err)
+    }
+    fn glyph_advances(&self, alias: &str, size: f32, id: u32) -> crysirror_core::Result<[f32; 2]> {
+        self.text.glyph_advances(alias, size, id).map_err(err)
+    }
     fn glyph_id(&self,alias:&str,character:char)->crysirror_core::Result<u32> {self.text.glyph_id(alias,character).map_err(err)}
     fn face_style(&self,alias:&str)->crysirror_core::Result<Option<crysirror_core::service::FontFaceStyle>> {self.text.font_style(alias).map_err(err)}
     fn metrics(&self,alias:&str,size:f32,character:char)->crysirror_core::Result<FontMetrics> {
@@ -446,6 +474,9 @@ impl FontLibrary for ClientFonts {
     }
     fn shape(&self, request: &crysirror_core::service::ShapeRequest) -> crysirror_core::Result<Vec<crysirror_core::service::ShapedGlyph>> {
         self.text.shape(request).map_err(err)
+    }
+    fn glyph_outline(&self, alias: &str, size: f32, glyph_id: u32, variations: &[([u8; 4], f32)]) -> crysirror_core::Result<Vec<crysirror_core::vector_scene::PathCommand>> {
+        self.text.glyph_outline(alias, size, glyph_id, variations).map_err(err)
     }
     fn variations(&self, alias: &str) -> crysirror_core::Result<crysirror_core::service::FontVariations> {
         self.text.variations(alias).map_err(err)

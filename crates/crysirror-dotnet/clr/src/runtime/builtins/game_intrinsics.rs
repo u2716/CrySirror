@@ -203,7 +203,8 @@ pub(super) fn call(
         return result;
     }
     if (key.type_name == "System.AppDomain" && matches!(e.name.as_str(),
-        "get_CurrentDomain" | "GetAssemblies" | "GetData" | "SetData" | "add_AssemblyLoad" | "remove_AssemblyLoad")
+        "get_CurrentDomain" | "GetAssemblies" | "GetData" | "SetData" | "add_AssemblyLoad" | "remove_AssemblyLoad"
+        | "add_DomainUnload" | "remove_DomainUnload" | "add_ProcessExit" | "remove_ProcessExit")
         || key.type_name == "System.AssemblyLoadEventArgs"
             && matches!(e.name.as_str(), ".ctor" | "get_LoadedAssembly"))
         && let Some(result) = legacy_policy::call(vm, e, args)
@@ -322,6 +323,8 @@ pub(super) fn call(
         | ("System.Object", "ReferenceEquals", false, [Object, Object], Bool) => {
             vm.object_call(e, args)
         }
+        ("System.Delegate" | "System.MulticastDelegate", "GetHashCode", true, [], I4)
+            if sig.generic_arity == 0 && e.method_args.is_empty() => vm.delegate_call(e, args),
         ("System.String", "get_Length", true, [], I4)
         | ("System.String", "get_Chars", true, [I4], Char)
         | ("System.String", "Substring", true, [I4] | [I4, I4], String)
@@ -399,6 +402,8 @@ pub(super) fn call(
         | ("System.UIntPtr", "ToUInt64", true, [], U8)
         | ("System.IntPtr" | "System.UIntPtr", "get_Size", false, [], I4) => vm.scalar_call(e, args, key),
         ("System.IntPtr" | "System.UIntPtr", "op_Explicit", false, [I | U | Ptr(_)], I | U | Ptr(_)) => vm.scalar_call(e, args, key),
+        ("System.IntPtr" | "System.UIntPtr", ".ctor", true, [Ptr(element)], Void)
+            if **element == Void => vm.scalar_call(e, args, key),
         ("System.IntPtr" | "System.UIntPtr", "ToPointer", true, [], Ptr(element))
             if **element == Void => vm.scalar_call(e, args, key),
         (owner @ ("System.IntPtr" | "System.UIntPtr"), "op_Equality" | "op_Inequality",

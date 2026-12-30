@@ -23,7 +23,7 @@ use crysirror_dotnet::clr::{Runtime, Value, metadata::TypeSig};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 mod modern_draw_matrix;
-pub(crate) use modern_draw_matrix::{draw_matrix, static_batch_range};
+pub(crate) use modern_draw_matrix::{draw_from_root, static_batch_range};
 mod modern_lightmap;
 pub(crate) use modern_lightmap::baked_atlas_st;
 mod modern_mono;
@@ -33,6 +33,8 @@ pub(crate) use modern_property_blocks::PropertyBlockOwnership;
 mod modern_sorting;
 mod modern_shared_materials;
 mod modern_skin_bones;
+mod skin_buffers;
+pub(crate) mod skin_weights;
 mod modern_skin_root;
 mod legacy_property_block;
 mod legacy_block_arrays55;
@@ -43,10 +45,18 @@ fn instance_ref(id: i32) -> managed::Value {
 
 /// Shared material ids of a renderer (`m_Materials`).
 pub(crate) fn shared_materials(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<Vec<Option<i32>>> {
-    let (f, file) = props::component_fields(e, renderer)?;
-    let mut out = Vec::new();
-    for v in f.array("m_Materials").unwrap_or(&[]).to_vec() {
-        let managed::Value::PPtr(p) = v else {
+    // Only snapshot the references. Loading a PPtr can mutate the world,
+    // so the borrow must end before resolution.
+    let (refs, file) = props::with_fields(e, renderer, |f, file| {
+        let refs: Vec<_> = f.array("m_Materials").unwrap_or(&[]).iter().map(|v| match v {
+            managed::Value::PPtr(p) => Some(*p),
+            _ => None,
+        }).collect();
+        (refs, file)
+    })?;
+    let mut out = Vec::with_capacity(refs.len());
+    for reference in refs {
+        let Some(p) = reference else {
             out.push(None);
             continue;
         };
@@ -168,6 +178,16 @@ pub(crate) fn renderer_mesh(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<Op
         let o = w.obj(renderer)?;
         (o.class, w.owner(renderer)?)
     };
+    if class == 161 {
+        let cloth = {
+            let w = e.world()?;
+            w.go(go)?.components.iter().copied().find(|&id| w.obj(id).is_ok_and(|o| o.class == 160))
+        };
+        return match cloth {
+            Some(id) => props::object_id(e, vm, id, "m_Mesh"),
+            None => Ok(None),
+        };
+    }
     if class == CLASS_SKINNED_MESH_RENDERER {
         return props::object_id(e, vm, renderer, "m_Mesh");
     }
@@ -184,6 +204,22 @@ pub(crate) fn renderer_mesh(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<Op
 pub(crate) const CLASS_MESH_FILTER: i32 = 33;
 pub(crate) const CLASS_SKINNED_MESH_RENDERER: i32 = 137;
 
+// Older players and IL2CPP allocate directly in Engine::natives. The
+// managed renderer keeps its own snapshot after the source is released.
+// Modern Mono has a separate heap-checked destroy binding.
+pub(crate) fn release_block(e: &Engine, ptr: isize) -> R<()> {
+    if ptr == 0 {
+        return Ok(());
+    }
+    let mut values = e.natives.lock().map_err(|_| host("native value lock"))?;
+    match values.0.get(&ptr) {
+        Some(NativeValue::Block(_)) => { values.0.remove(&ptr); }
+        None => {}
+        Some(_) => return Err(host("MaterialPropertyBlock native type mismatch")),
+    }
+    Ok(())
+}
+
 pub(crate) fn block_ptr(vm: &mut Runtime, this: &Value) -> R<isize> {
     match vm.get_field(this.as_object()?, "m_Ptr")? {
         Value::NativeInt(p) => Ok(p),
@@ -199,7 +235,7 @@ pub(crate) fn block(e: &Engine, vm: &mut Runtime, this: &Value) -> R<(isize, Mat
     }
 }
 
-fn prop_name(e: &Engine, v: &Value) -> R<String> {
+pub(super) fn prop_name(e: &Engine, v: &Value) -> R<String> {
     Ok(e.gfx()?.property_name(v.as_i32()?))
 }
 
@@ -275,6 +311,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     modern_sorting::install(vm, e);
     modern_shared_materials::install(vm, e);
     modern_skin_bones::install(vm, e);
+    skin_buffers::install(vm, e);
     modern_skin_root::install(vm, e);
     on(vm, e, RE, &["get_isVisible"], 0, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
@@ -308,9 +345,23 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let ids = if instance { instanced(e, vm, id)? } else { shared_materials(e, vm, id)? };
             let values = {
                 let w = e.world()?;
-                ids.iter().map(|&m| w.wrapper_opt(m)).collect()
+                ids.iter().map(|&m| w.wrapper_opt(m)).collect::<Vec<_>>()
             };
-            vm.list_assign(a[1].as_object()?, values)?;
+            let output = a[1].as_object()?;
+            if matches!(vm.heap.get(output)?, crysirror_dotnet::clr::value::ObjectData::Array { .. }) {
+                let material = e.managed_type(vm, "UnityEngine.Material")?;
+                if vm.runtime_type(&a[1])? != vm.sz_array_type(&material)? {
+                    return Err(host("expected Material[] output"));
+                }
+                let crysirror_dotnet::clr::value::ObjectData::Array { elements, .. } =
+                    vm.heap.get_mut(output)? else { unreachable!() };
+                if ids.len() > elements.len() {
+                    return Err(host("Renderer material output has insufficient capacity"));
+                }
+                elements.write_range(0, &values)?;
+            } else {
+                vm.list_assign(output, values)?;
+            }
             Ok(None)
         });
     }
@@ -376,6 +427,18 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
+    on(vm, e, "UnityEngine.SpriteRenderer", &["GetSecondaryTextureProperties"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let Some(sprite) = props::object_id(e, vm, id, "m_Sprite")? else { return Ok(None) };
+        let textures = material::secondary(e, vm, sprite)?;
+        let (p, mut data) = block(e, vm, &a[1])?;
+        for (name, texture) in textures {
+            let texture = e.world()?.try_id(&texture);
+            data.textures.insert(name, TexEnv { texture, scale: Vec2::ONE, offset: Vec2::ZERO });
+        }
+        e.native_set(p, NativeValue::Block(data))?;
+        Ok(None)
+    });
     on(vm, e, RE, &["HasPropertyBlock"], 0, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
         Ok(Some(Value::I32(i32::from(e.gfx()?.property_blocks.keys().any(|(r, _)| *r == id)))))
@@ -397,51 +460,16 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[1], Value::Struct(Box::new(s)))?;
         Ok(None)
     });
-    on(vm, e, RE, &["GetLightmapIndex"], 1, false, |e, _, a| {
+    let packed_batch = matches!(e.unity_version.as_str(), "6000.6.12f1" | "6000.7.0f1")
+        && vm.assemblies().any(|(_, module)| module.name == "UnityEngine.CoreModule"
+            && props::mono6::verified_linux_core(e, module.module_version_id));
+    on(vm, e, RE, &["SetStaticBatchInfo"], 2, false, move |e, _, a| {
         let id = e.world()?.id(&a[0])?;
-        let path = if a[1].as_i32()? == 0 { "m_LightmapIndex" } else { "m_LightmapIndexDynamic" };
-        let index = props::get_num(e, id, path, 65535.0)? as i64;
-        let index = if path == "m_LightmapIndexDynamic" && e.unity_version == "2017.4.24f1" {
-            crate::native::realtime_gi_2017::managed_index(index)
-        } else { index as i32 };
-        Ok(Some(Value::I32(index)))
-    });
-    on(vm, e, RE, &["SetLightmapIndex"], 2, false, |e, _, a| {
-        let id = e.world()?.id(&a[0])?;
-        let path = if a[2].as_i32()? == 0 { "m_LightmapIndex" } else { "m_LightmapIndexDynamic" };
-        let mut v = a[1].as_i32()?;
-        if path == "m_LightmapIndexDynamic" && e.unity_version == "2017.4.24f1"
-            && crate::native::realtime_gi_2017::managed_index(i64::from(v)) == -1 {
-            v = 65535;
-        }
-        props::update_fields(e, id, |f| props::set_field(f, path, managed::Value::Int(i64::from(v))))?;
-        Ok(None)
-    });
-    on(vm, e, RE, &["GetLightmapST_Injected"], 2, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let path = if a[1].as_i32()? == 0 { "m_LightmapTilingOffset" } else { "m_LightmapTilingOffsetDynamic" };
-        let v = props::get_floats(e, id, path, &[1.0, 1.0, 0.0, 0.0])?;
-        e.layouts.put_vec4(vm, &a[2], Vec4::new(v[0], v[1], v[2], v[3]))?;
-        Ok(None)
-    });
-    on(vm, e, RE, &["SetLightmapST_Injected"], 2, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let v = e.layouts.vec4(vm, &a[1])?;
-        let path = if a[2].as_i32()? == 0 { "m_LightmapTilingOffset" } else { "m_LightmapTilingOffsetDynamic" };
-        props::update_fields(e, id, |f| props::set_field(f, path, managed::Value::Floats(v.to_array().to_vec())))?;
-        Ok(None)
-    });
-    on(vm, e, RE, &["SetStaticLightmapST_Injected"], 1, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let v = e.layouts.vec4(vm, &a[1])?;
-        props::update_fields(e, id, |f| props::set_field(f, "m_LightmapTilingOffset", managed::Value::Floats(v.to_array().to_vec())))?;
-        Ok(None)
-    });
-    on(vm, e, RE, &["SetStaticBatchInfo"], 2, false, |e, _, a| {
-        let id = e.world()?.id(&a[0])?;
+        // The native setter stores two UInt16 fields even though CIL passes Int32.
+        let field = |v: i32| managed::Value::Int(if packed_batch { i64::from(v as u16) } else { v.into() });
         let mut info = managed::Fields::default();
-        props::set_field(&mut info, "firstSubMesh", managed::Value::Int(a[1].as_i32()?.into()));
-        props::set_field(&mut info, "subMeshCount", managed::Value::Int(a[2].as_i32()?.into()));
+        props::set_field(&mut info, "firstSubMesh", field(a[1].as_i32()?));
+        props::set_field(&mut info, "subMeshCount", field(a[2].as_i32()?));
         props::update_fields(e, id, |f| props::set_field(f, "m_StaticBatchInfo", managed::Value::Struct(info)))?;
         Ok(None)
     });
@@ -527,71 +555,75 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         props::update_fields(e, id, |f| props::set_field(f, "m_Bones", managed::Value::Array(values)))?;
         Ok(None)
     });
-    on(vm, e, SM, &["GetBlendShapeWeight"], 1, false, |e, _, a| {
+    on(vm, e, SM, &["get_rootBone"], 0, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        let i = a[1].as_i32()?.max(0) as usize;
-        let (f, _) = props::component_fields(e, id)?;
-        let w = props::floats(f.get("m_BlendShapeWeights"), 0).and_then(|v| v.get(i).copied()).unwrap_or(0.0);
-        Ok(Some(Value::F32(w)))
+        props::get_object(e, vm, id, "m_RootBone").map(Some)
     });
-    on(vm, e, SM, &["SetBlendShapeWeight"], 2, false, |e, _, a| {
+    on(vm, e, SM, &["set_rootBone"], 1, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
-        let i = a[1].as_i32()?.max(0) as usize;
-        let w = f32_arg(&a[2])?;
-        let (f, _) = props::component_fields(e, id)?;
-        let mut weights = props::floats(f.get("m_BlendShapeWeights"), 0).unwrap_or_default();
-        if weights.len() <= i {
-            weights.resize(i + 1, 0.0);
+        if !a[1].is_null() {
+            let w = e.world()?;
+            w.tr(w.id(&a[1])?)?;
         }
-        weights[i] = w;
-        props::update_fields(e, id, |f| props::set_field(f, "m_BlendShapeWeights", managed::Value::Floats(weights)))?;
+        props::set_object(e, id, "m_RootBone", &a[1])?;
+        Ok(None)
+    });
+    on(vm, e, SM, &["get_sharedMesh"], 0, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        props::get_object(e, vm, id, "m_Mesh").map(Some)
+    });
+    on(vm, e, SM, &["set_sharedMesh"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        skin_weights::set_mesh(e, vm, id, &a[1])?;
+        Ok(None)
+    });
+    on(vm, e, SM, &["GetBlendShapeWeight"], 1, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let i = a[1].as_i32()? as usize;
+        let weight = if i < skin_weights::count(e, vm, id)? {
+            skin_weights::weight(e, id, i)?
+        } else {
+            0.
+        };
+        Ok(Some(Value::F32(weight)))
+    });
+    on(vm, e, SM, &["SetBlendShapeWeight"], 2, false, |e, vm, a| {
+        let id = e.world()?.id(&a[0])?;
+        let i = a[1].as_i32()? as usize;
+        skin_weights::set_weight(e, id, i, skin_weights::count(e, vm, id)?, f32_arg(&a[2])?)?;
         Ok(None)
     });
     on(vm, e, SM, &["GetLocalAABB_Injected"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        let (f, _) = props::component_fields(e, id)?;
-        let aabb = f.fields("m_AABB").cloned().unwrap_or_default();
-        let c = aabb.components("m_Center").unwrap_or_else(|| vec![0.0; 3]);
-        let x = aabb.components("m_Extent").unwrap_or_else(|| vec![0.0; 3]);
-        let b = e.layouts.get(vm, "UnityEngine.Bounds")?;
-        let mut s = match vm.default_value(&b.ty)? {
-            Value::Struct(s) => *s,
-            _ => return Err(host("Bounds layout")),
-        };
-        let cv = e.layouts.new_vec3(vm, Vec3::new(c[0], c[1], c[2]))?;
-        let xv = e.layouts.new_vec3(vm, Vec3::new(x[0], x[1], x[2]))?;
-        for (fh, v) in vm.instance_fields(&b.ty)?.into_iter().zip([cv, xv]) {
-            s.fields.insert(fh, v);
-        }
-        put(vm, &a[1], Value::Struct(Box::new(s)))?;
+        let (center, extent) = local_bounds(e, vm, id)?;
+        let bounds = mesh::bounds_value(e, vm, center, extent)?;
+        put(vm, &a[1], bounds)?;
         Ok(None)
     });
     on(vm, e, SM, &["SetLocalAABB_Injected"], 1, false, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
-        let v = crate::native::math::deref(vm, &a[1])?;
-        let Value::Struct(s) = v else { return Ok(None) };
-        let parts: Vec<Value> = s.fields.into_iter().map(|(_, v)| v).collect();
-        if parts.len() == 2 {
-            let c = e.layouts.vec3(vm, &parts[0])?;
-            let x = e.layouts.vec3(vm, &parts[1])?;
-            let aabb = Fields(vec![
-                ("m_Center".into(), managed::Value::Floats(c.to_array().to_vec())),
-                ("m_Extent".into(), managed::Value::Floats(x.to_array().to_vec())),
-            ]);
-            props::update_fields(e, id, |f| props::set_field(f, "m_AABB", managed::Value::Struct(aabb)))?;
-        }
+        let (c, x) = mesh::read_bounds(e, vm, &a[1])?;
+        let aabb = Fields(vec![
+            ("m_Center".into(), managed::Value::Floats(c.to_array().to_vec())),
+            ("m_Extent".into(), managed::Value::Floats(x.to_array().to_vec())),
+        ]);
+        props::update_fields(e, id, |f| props::set_field(f, "m_AABB", managed::Value::Struct(aabb)))?;
         Ok(None)
     });
-    on(vm, e, SM, &["BakeMesh"], 1, false, |e, vm, a| {
-        let id = e.world()?.id(&a[0])?;
-        let Some(src) = props::object_id(e, vm, id, "m_Mesh")? else { return Ok(None) };
-        let target = e.world()?.id(&a[1])?;
-        let source = mesh::mesh(e, src)?;
-        let baked = crate::native::render::static_world::bake_mesh(e, vm, id, std::sync::Arc::unwrap_or_clone(source))
-            .map_err(crate::native::anyhow_err)?;
-        e.gfx()?.store_mesh(target, baked);
-        Ok(None)
-    });
+    for arity in [1, 2] {
+        on(vm, e, SM, &["BakeMesh"], arity, false, |e, vm, a| {
+            let id = e.world()?.id(&a[0])?;
+            let Some(src) = props::object_id(e, vm, id, "m_Mesh")? else { return Ok(None) };
+            let target = e.world()?.id(&a[1])?;
+            let compensate = a.get(2).map(crate::native::math::bool_arg).transpose()?.unwrap_or(false);
+            let source = mesh::mesh(e, src)?;
+            let baked = crate::native::render::static_world::bake_mesh(
+                e, vm, id, std::sync::Arc::unwrap_or_clone(source), compensate,
+            ).map_err(crate::native::anyhow_err)?;
+            e.gfx()?.store_mesh(target, baked);
+            Ok(None)
+        });
+    }
 
     const PB: &str = "UnityEngine.MaterialPropertyBlock";
     let legacy_block = legacy_property_block::verified(vm, e);
@@ -611,7 +643,13 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     if !owned_block {
-        on(vm, e, PB, &["DestroyImpl"], 1, true, |_, _, _| Ok(None));
+        on(vm, e, PB, &["DestroyImpl"], 1, true, |e, _, a| {
+            let Value::NativeInt(ptr) = a[0] else {
+                return Err(host("MaterialPropertyBlock.DestroyImpl expects IntPtr"));
+            };
+            release_block(e, ptr)?;
+            Ok(None)
+        });
     }
     on(vm, e, PB, &["DestroyBlock"], 0, false, move |e, vm, a| {
         if legacy_block {
@@ -633,7 +671,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     }
     on(vm, e, PB, &["get_isEmpty"], 0, false, move |e, vm, a| {
         let (_, b) = block(e, vm, &a[0])?;
-        Ok(Some(Value::I32(i32::from(b.floats.is_empty() && b.colors.is_empty() && b.textures.is_empty() && b.matrices.is_empty()
+        Ok(Some(Value::I32(i32::from(b.compute_buffers.is_empty() && b.constant_buffers.is_empty() && b.floats.is_empty() && b.colors.is_empty() && b.textures.is_empty() && b.matrices.is_empty()
             && (!typed_old_arrays || b.legacy_block_arrays.is_empty())))))
     });
     let float_set: &[&str] = if legacy_block { &["SetFloat"] } else { &["SetFloatImpl"] };
@@ -756,8 +794,21 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         install_arrays(vm, e, PB, ArrayOwner::Block);
     }
     install_arrays(vm, e, "UnityEngine.Material", ArrayOwner::Material);
-    on(vm, e, PB, &["SetBufferImpl"], 2, false, |_, _, _| Ok(None));
-    on(vm, e, PB, &["SetConstantBufferImpl"], 4, false, |_, _, _| Ok(None));
+    // In 5.4.6f3 (37bca0) a null/disposed buffer writes an explicit
+    // zero buffer ID to the property sheet, overriding inherited values.
+    let buffer_set: &[&str] = if legacy_block { &["SetBuffer"] } else { &["SetBufferImpl", "SetGraphicsBufferImpl"] };
+    on(vm, e, PB, buffer_set, 2, false, |e, vm, a| {
+        let (p, mut data) = block(e, vm, &a[0])?;
+        data.compute_buffers.insert(a[1].as_i32()?, super::compute::binding_id(e, vm, &a[2])?);
+        e.native_set(p, NativeValue::Block(data))?;
+        Ok(None)
+    });
+    on(vm, e, PB, &["SetConstantBufferImpl", "SetConstantGraphicsBufferImpl"], 4, false, |e, vm, a| {
+        let (p, mut data) = block(e, vm, &a[0])?;
+        data.constant_buffers.insert(prop_name(e, &a[1])?, super::compute::constant_range(e, vm, &a[2], &a[3], &a[4])?);
+        e.native_set(p, NativeValue::Block(data))?;
+        Ok(None)
+    });
     // (block, source array, source start, destination start, count): the
     // per-instance probe arrays instanced shaders read.
     fn copy_rows(e: &Engine, vm: &mut Runtime, block_v: &Value, name: &str, dest: usize, rows: &[[f32; 4]]) -> R<()> {
@@ -859,27 +910,45 @@ type BoundsPair = (Vec3, Vec3);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BoundsOverrides {
-    local: Option<BoundsPair>,
-    world: Option<BoundsPair>,
+    pub(super) local: Option<BoundsPair>,
+    pub(super) world: Option<BoundsPair>,
+}
+
+pub(crate) fn local_bounds(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<BoundsPair> {
+    let own = e.gfx()?.renderer_bounds.get(&renderer).and_then(|b| b.local);
+    own.map_or_else(|| default_local_bounds(e, vm, renderer), Ok)
+}
+
+/// Set or, with `None`, reset one override.
+pub(crate) fn override_bounds(e: &Engine, renderer: i32, world: bool, bounds: Option<BoundsPair>) -> R<()> {
+    let mut gfx = e.gfx()?;
+    let state = gfx.renderer_bounds.entry(renderer).or_default();
+    *(if world { &mut state.world } else { &mut state.local }) = bounds;
+    if state.world.is_none() && state.local.is_none() {
+        gfx.renderer_bounds.remove(&renderer);
+    }
+    Ok(())
+}
+
+pub(crate) fn store_block(e: &Engine, handle: isize, data: MaterialData) -> R<()> {
+    e.native_set(handle, NativeValue::Block(data))
 }
 
 /// World override wins; local override still follows the transform.
-pub(crate) fn world_bounds_override(e: &Engine, renderer: i32) -> R<Option<BoundsPair>> {
+pub(crate) fn world_bounds_override(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<Option<BoundsPair>> {
     let f = e.gfx()?.renderer_bounds.get(&renderer).copied().unwrap_or_default();
     if let Some(bounds) = f.world {
         return Ok(Some(bounds));
     }
-    f.local.map(|bounds| transform_bounds(e, renderer, bounds)).transpose()
+    f.local.map(|bounds| transform_bounds(e, vm, renderer, bounds)).transpose()
 }
 
 pub(crate) fn world_bounds(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<BoundsPair> {
-    // Older Win64 bindings are unchanged: the map is only populated by the
-    // independently verified modern native entrypoints.
-    if let Some(bounds) = world_bounds_override(e, renderer)? {
+    if let Some(bounds) = world_bounds_override(e, vm, renderer)? {
         return Ok(bounds);
     }
     let local = default_local_bounds(e, vm, renderer)?;
-    transform_bounds(e, renderer, local)
+    transform_bounds(e, vm, renderer, local)
 }
 
 /// Default local-space geometry bounds used by the existing render paths.
@@ -902,8 +971,44 @@ fn default_local_bounds(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<Bounds
         };
         (class, tm)
     };
+    if class == CLASS_SKINNED_MESH_RENDERER {
+        // Skinned assets can have precomputed instance-local animation
+        // bounds not equal to their source mesh's rest-pose bounds.
+        let (f, _) = props::component_fields(e, renderer)?;
+        if f.bool("m_UpdateWhenOffscreen").unwrap_or(false)
+            && let Some(mesh_id) = renderer_mesh(e, vm, renderer)?
+        {
+            let source = mesh::mesh(e, mesh_id)?;
+            if source.skin.is_some() && !source.positions.is_empty() {
+                // Compute only the deformed positions. The palette uses the
+                // same local frame as the eventual bounds transform.
+                let frame = bounds_transform(e, vm, renderer)?;
+                let data = crate::native::gfx::MeshData {
+                    positions: source.positions.clone(),
+                    skin: source.skin.clone(),
+                    ..Default::default()
+                };
+                let mesh = crate::native::render::static_world::bake_in_frame(e, vm, renderer, data, frame)
+                    .map_err(crate::native::anyhow_err)?;
+                return Ok(mesh.bounds);
+            }
+        }
+        if let Some(aabb) = f.fields("m_AABB")
+            && let (Some(c), Some(n)) = (aabb.components("m_Center"), aabb.components("m_Extent"))
+            && let (Ok(c), Ok(n)) = (
+                <[f32; 3]>::try_from(c.as_slice()),
+                <[f32; 3]>::try_from(n.as_slice()),
+            )
+            && c.into_iter().all(f32::is_finite)
+            && n.into_iter().all(|x| x.is_finite() && x >= 0.0)
+        {
+            return Ok((Vec3::from_array(c), Vec3::from_array(n)));
+        }
+    }
     Ok(if class == 212 {
         sprite_renderer_local_bounds(e, vm, renderer)?.unwrap_or((Vec3::ZERO, Vec3::ZERO))
+    } else if class == super::tilemap::CLASS_RENDERER {
+        super::tilemap::present::local_bounds(e, vm, renderer)?.unwrap_or((Vec3::ZERO, Vec3::ZERO))
     } else if let Some(m) = renderer_mesh(e, vm, renderer)? {
         mesh::mesh(e, m)?.bounds
     } else if let Some(tm) = text_mesh {
@@ -913,12 +1018,19 @@ fn default_local_bounds(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<Bounds
     })
 }
 
-fn transform_bounds(e: &Engine, renderer: i32, local: BoundsPair) -> R<BoundsPair> {
-    let matrix = {
-        let w = e.world()?;
-        let go = w.owner(renderer)?;
-        w.world_matrix(w.transform_of(go)?)?
-    };
+pub(super) fn bounds_transform(e: &Engine, vm: &mut Runtime, renderer: i32) -> R<i32> {
+    let skinned = e.world()?.obj(renderer)?.class == CLASS_SKINNED_MESH_RENDERER;
+    if skinned && let Some(root) = props::object_id(e, vm, renderer, "m_RootBone")?
+    {
+        return Ok(root);
+    }
+    let w = e.world()?;
+    w.transform_of(w.owner(renderer)?)
+}
+
+fn transform_bounds(e: &Engine, vm: &mut Runtime, renderer: i32, local: BoundsPair) -> R<BoundsPair> {
+    let frame = bounds_transform(e, vm, renderer)?;
+    let matrix = e.world()?.world_matrix(frame)?;
     let (c, x) = local;
     let center = matrix.transform_point3(c);
     let axes = [matrix.x_axis.truncate().abs(), matrix.y_axis.truncate().abs(), matrix.z_axis.truncate().abs()];
@@ -1021,4 +1133,52 @@ fn install_arrays(vm: &mut Runtime, e: &Shared, ty: &'static str, owner: ArrayOw
             Ok(None)
         });
     }
+}
+
+#[test]
+#[ignore = "UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION for Linux Mono 2020 to 2022"]
+fn original_renderer_copy_material_destinations() -> anyhow::Result<()> {
+    const RE: &str = "UnityEngine.Renderer";
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    let core = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = crate::native::session::empty_engine_for_target(&version, [64, 64], Some(24));
+    crate::native::bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Materials", "Materials.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = super::core::create_game_object(&e, &mut vm, None, "Mesh", false)?;
+    let ty = vm.find_type(core, "UnityEngine.MeshRenderer")?;
+    let id = super::core::add_component(&e, &mut vm, go, &ty)?;
+    let renderer = e.world()?.wrapper(id)?;
+    let material = vm.find_type(core, "UnityEngine.Material")?;
+    let mut make = |name| -> anyhow::Result<_> {
+        let obj = vm.new_object(&material)?;
+        let key = material::new_asset(&e, &mut vm, obj, CLASS_MATERIAL, name, Fields::default())?;
+        e.gfx()?.materials.insert(key, MaterialData::default().into());
+        Ok((key, Value::Object(obj)))
+    };
+    let (a, left) = make("first")?;
+    let (b, right) = make("last")?;
+    set_shared(&e, id, &[Some(a), None, Some(b)])?;
+    let shared = vm.find_method(core, RE, "CopySharedMaterialArray", 1)?;
+    let copy = vm.find_method(core, RE, "CopyMaterialArray", 1)?;
+    let short = Value::Object(vm.new_array(material.clone(), vec![right.clone()])?);
+    assert!(vm.invoke(shared.clone(), &[renderer.clone(), short.clone()]).is_err());
+    assert_eq!(vm.array_values(&short)?, [right.clone()]);
+    let out = Value::Object(vm.new_array(material, vec![left.clone(); 4])?);
+    let args = [renderer, out.clone()];
+    vm.invoke(shared, &args)?;
+    assert_eq!(vm.array_values(&out)?, [left.clone(), Value::Null, right.clone(), left.clone()]);
+    vm.invoke(copy.clone(), &args)?;
+    let cloned = vm.array_values(&out)?;
+    assert_ne!(cloned[0], left);
+    assert!(!cloned[0].is_null());
+    assert_eq!(cloned[1], Value::Null);
+    assert_ne!(cloned[2], right);
+    assert!(!cloned[2].is_null());
+    assert_eq!(cloned[3], left);
+    vm.invoke(copy, &args)?;
+    assert_eq!(vm.array_values(&out)?, cloned);
+    Ok(())
 }

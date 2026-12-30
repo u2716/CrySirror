@@ -28,6 +28,8 @@ pub struct Primitive {
     pub targets: Vec<Vec<[f32; 3]>>,
     /// Dense normal deltas per morph target; an empty entry omits the normal accessor.
     pub target_normals: Vec<Vec<[f32; 3]>>,
+    /// Optional tangent XYZ deltas. Handedness stays on the base VEC4.
+    pub target_tangents: Vec<Vec<[f32; 3]>>,
     pub target_names: Vec<String>,
 }
 
@@ -312,6 +314,10 @@ impl Document {
                     p.targets.len() == prims[0].targets.len(),
                     "mesh `{name}`: primitives disagree on morph targets"
                 );
+                ensure!(
+                    p.target_tangents.is_empty() || p.target_tangents.len() == p.targets.len(),
+                    "mesh `{name}`: morph tangent count"
+                );
                 if !p.targets.is_empty() {
                     let mut targets = Vec::new();
                     ensure!(
@@ -324,6 +330,14 @@ impl Document {
                         if let Some(normals) = p.target_normals.get(k).filter(|n| !n.is_empty()) {
                             ensure!(normals.len() == n, "mesh `{name}`: morph normal vertex count");
                             target["NORMAL"] = json!(w.floats(normals, "VEC3", false, Some(34962)));
+                        }
+                        if let Some(deltas) = p.target_tangents.get(k).filter(|v| !v.is_empty()) {
+                            ensure!(
+                                !p.tangents.is_empty() && deltas.len() == n
+                                    && deltas.iter().flatten().all(|v| v.is_finite()),
+                                "mesh `{name}`: invalid morph tangent stream"
+                            );
+                            target["TANGENT"] = json!(w.floats(deltas, "VEC3", false, Some(34962)));
                         }
                         targets.push(target);
                     }

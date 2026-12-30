@@ -12,6 +12,8 @@ public static class CryLegacyDrawFixture {
     public static float[] Data;
     public static Camera Camera;
     public static bool States;
+    public static int DepthBits=24;
+    public static void SetDepthBits(int bits) {DepthBits=bits;}
     public static RenderTexture GetTarget() {return Target;}
     public static float[] Run(Camera camera, Shader shader) {
         Camera=camera;States=false;
@@ -51,7 +53,7 @@ public class CryLegacyDrawPipeline:RenderPipeline {
     public override void Render(ScriptableRenderContext ctx,Camera[] cameras) {
         base.Render(ctx,cameras);
         var cam=CryLegacyDrawFixture.Camera;
-        var t=new RenderTexture(64,32,24,RenderTextureFormat.ARGB32);
+        var t=new RenderTexture(64,32,CryLegacyDrawFixture.DepthBits,RenderTextureFormat.ARGB32);
         CryLegacyDrawFixture.Target=t;
         if(!t.Create())throw new Exception("target unavailable");
         cam.targetTexture=t;

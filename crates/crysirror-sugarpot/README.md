@@ -42,7 +42,7 @@ not archive offsets. Static analysis and derived proprietary resources remain
 in the ignored local workspace; no game assets or binary code are shipped.
 
 The implementation is original Rust, under the workspace licence. It reuses
-existing shared format plugins with their retained arc_unpacker GPL-3.0-or-later
+existing shared format plugins with their retained GPL-3.0-or-later
 notices; their code has not been copied into this VM. The original game's
 Xiph/Ogg notices apply to its distribution; its DLLs are not linked here.
 

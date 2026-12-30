@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Hemisphere SSAO from the prepass, then a depth-aware 4x4 blur.
 struct Ssao {
+    response: vec4<f32>,
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
     // x radius (view units), y bias, z intensity, w frame index
@@ -57,7 +58,10 @@ fn fs_ssao(i: FsOut) -> @location(0) vec4<f32> {
         let range = smoothstep(0.0, 1.0, radius / max(abs(p.z - sp.z), 1e-4));
         occ = occ + select(0.0, range, sp.z >= s.z + ssao.params.y);
     }
-    let ao = clamp(1.0 - occ / f32(count) * ssao.params.z, 0.0, 1.0);
+    var ao = clamp(1.0 - occ / f32(count) * ssao.params.z, 0.0, 1.0);
+    if ssao.response.x > 0.5 && ssao.params.z > 0.0 {
+        ao = pow(saturate(1.0 - occ / f32(count)), ssao.params.z);
+    }
     return vec4<f32>(ao, ao, ao, 1.0);
 }
 

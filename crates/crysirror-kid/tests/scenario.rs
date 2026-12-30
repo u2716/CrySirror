@@ -93,7 +93,10 @@ fn files(parts: &[(&str, Vec<u8>)]) -> Files {
 struct Cells(Vec<i32>);
 
 impl Memory for Cells {
-    fn load(&mut self, _: Space, address: i32) -> Result<i32> {
+    fn load(&mut self, space: Space, address: i32) -> Result<i32> {
+        if let Space::ByteOffset(base) = space {
+            return self.number(base + address);
+        }
         self.0.get(address as usize).copied().context("address")
     }
     fn store(&mut self, _: Space, address: i32, value: i32) -> Result<()> {
@@ -361,18 +364,8 @@ fn ever17_script_runs_to_the_end() {
     );
     assert_eq!(next(&mut machine), Stop::Movie("OPMOV".into()));
 
-    // An instruction of unknown meaning stops the machine where it is.
-    for _ in 0..2 {
-        let error = format!("{:#}", machine.run(&files, 1000).unwrap_err());
-        assert!(
-            error.contains("op01 block 0") && error.contains("1029"),
-            "{error}"
-        );
-    }
-    machine.lenient = true;
     assert_eq!(next(&mut machine), Stop::End);
-    assert_eq!(next(&mut machine), Stop::End);
-    assert_eq!(machine.left_out["meaning of instruction 1029"], 1);
+    assert!(machine.left_out.is_empty());
 
     machine.load(&at_choice, &files).unwrap();
     machine.choose(0).unwrap();
@@ -462,7 +455,7 @@ fn listing_marks_what_it_cannot_decode() {
         !text.contains("block 3\n"),
         "the jump table is data: {text}"
     );
-    let bad = Script::parse(script(&[vec![0x10, 0xee]], &[vec![0x0f]], &[])).unwrap();
+    let bad = Script::parse(script(&[vec![0x10, 0xee]], &[vec![0x13]], &[])).unwrap();
     assert_eq!(code::listing(&bad, &EVER17, Encoding::English).1, 2);
 }
 
@@ -590,10 +583,8 @@ fn player_goes_from_title_to_text_save_and_choice() {
             .contains(&Request::Movie("OPMOV".into()))
     );
     player.movie_done();
-    assert!(
-        player.update(5200, &[]).is_err(),
-        "the unknown instruction is reported"
-    );
+    player.update(5200, &[]).unwrap();
+    assert!(player.machine.left_out.is_empty());
 }
 
 #[test]
@@ -680,8 +671,8 @@ fn profile_tables_are_consistent() {
                     is(slot, "ab");
                     is(target, "e");
                 }
-                Some(Op::Group { group, action }) => (is(group, "a"), is(action, "a")).0,
-                Some(Op::Loop { target, count }) => (is(target, "w"), is(count, "a")).0,
+                Some(Op::Group { group, action }) => (is(group, "ab"), is(action, "ab")).0,
+                Some(Op::Loop { target, count }) => (is(target, "w"), is(count, "aw")).0,
                 Some(Op::SetFlag(at) | Op::ClearFlag(at)) => is(at, "aw"),
                 Some(Op::FlagJump {
                     wanted,
@@ -689,12 +680,12 @@ fn profile_tables_are_consistent() {
                     target,
                 }) => {
                     is(wanted, "b");
-                    is(flag, "a");
+                    is(flag, "aw");
                     is(target, "e");
                 }
                 Some(Op::FlagWait { value, flag }) => (is(value, "b"), is(flag, "aw")).0,
-                Some(Op::KeyJump { buttons, target }) => (is(buttons, "a"), is(target, "e")).0,
-                Some(Op::Own { index, value }) => (is(index, "b"), is(value, "l")).0,
+                Some(Op::KeyJump { buttons, target }) => (is(buttons, "al"), is(target, "e")).0,
+                Some(Op::Own { index, value }) => (is(index, "ab"), is(value, "al")).0,
                 Some(Op::Case { value, target }) => (is(value, "a"), is(target, "e")).0,
                 Some(Op::Talk(at)) => is(at, "w"),
                 Some(
@@ -714,7 +705,7 @@ fn profile_tables_are_consistent() {
                 Some(Op::Music { track, volume }) => (is(track, "a"), is(volume, "a")).0,
                 Some(Op::Load { slot, name }) => (is(slot, "a"), is(name, "d")).0,
                 Some(Op::FarJump { slot, target } | Op::FarCall { slot, target }) => {
-                    (is(slot, "a"), is(target, "w")).0
+                    (is(slot, "ab"), is(target, "w")).0
                 }
                 Some(Op::Order(at)) => (at..at + 3).for_each(|at| is(at, "a")),
                 Some(Op::ChoiceResult { address, id }) => {
@@ -882,7 +873,7 @@ fn unknown_looks_stop_or_are_counted() {
         &n(9),
         &n(0),
         &[0x10, 0x01],
-        &n(3),
+        &m(99),
         &[0, 6],
     ]);
     let files = files(&[("op", script(&[never7], &[], &["BG"]))]);
@@ -980,6 +971,9 @@ fn effects_reach_the_layers() {
 #[test]
 fn every_effect_has_a_look() {
     for (number, effect) in PROFILES.iter().flat_map(|profile| profile.effects) {
+        if matches!(effect, Effect::Map | Effect::MapRoute) {
+            continue;
+        } // System sprites, tested separately.
         let image = effects::texture(*effect);
         assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
         if effect.has_texture() {
@@ -1049,8 +1043,6 @@ fn pictures_follow_the_modes_of_ever17() {
     let event = cat(&[
         &[0x10, 0x24],
         &m(77),
-        &[0x10, 0x08],
-        b"S5A000\0\0\0",
         &[0x10, 0x0c],
         &file(0),
         &n(0),
@@ -1102,7 +1094,6 @@ fn pictures_follow_the_modes_of_ever17() {
     };
     let (stop, scene) = next();
     assert_eq!((stop, scene.section), (cut.clone(), 77));
-    assert_eq!(scene.chapter.as_deref(), Some("S5A000"));
     for _ in 0..3 {
         assert_eq!(next().0, cut);
     }
@@ -1238,9 +1229,13 @@ fn jumps_between_scripts_follow_the_program() {
 fn survey_names_what_is_not_understood_without_text() {
     let event = cat(&[
         &[0x10, 0x18],
-        &[0x10, 0x26],
+        &[0x10, 0x41],
         &n(2),
-        &[0x10, 0x20],
+        &n(1),
+        &n(1),
+        &n(1),
+        &n(1),
+        &[0x10, 0x01],
         &n(4),
         &[0, 6],
     ]);
@@ -1250,11 +1245,11 @@ fn survey_names_what_is_not_understood_without_text() {
         &[],
     );
     let mut survey = code::Survey::default();
-    survey.add("op00", &Script::parse(data).unwrap(), &EVER17);
+    survey.add("op00", &Script::parse(data).unwrap(), &NEVER7);
     let text = survey.to_string();
-    let expected = "1026: 1 uses in 1 scripts\n  op00: 1018 ([2]) 1020\n";
+    let expected = "1041: 1 uses in 1 scripts\n  op00: 1018 ([2] [1] [1] [1] [1]) 1001\n";
     assert!(text.contains(expected), "{text}");
-    assert!(text.contains("1020: 1 kinds\n  1 x [4]"), "{text}");
+    assert!(text.contains("1001: 1 kinds\n  1 x [4]"), "{text}");
     assert!(text.contains("not decoded: 1") && text.contains("[10, ee, 01]"));
     assert!(!text.contains("Secret"));
 }
@@ -1456,4 +1451,603 @@ fn pages_can_be_large_and_end_without_their_own_token() {
     let layers = player.layers();
     let mut draws = layers.iter().flat_map(|layer| &layer.draws);
     assert!(draws.any(|draw| matches!(draw, Draw::Text { size: 48.0, text, .. } if text == "Big")));
+}
+
+#[test]
+fn borrowed_layout_never_becomes_an_implementation() {
+    let body = cat(&[&[0x10, 0x41], &n(2), &n(1), &n(1), &n(1), &n(1), &[0, 6]]);
+    let files = files(&[("op", script(&[body], &[], &[]))]);
+    let mut vm = Machine::new(&NEVER7, &files, 1).unwrap();
+    for _ in 0..2 {
+        let err = format!("{:#}", vm.run(&files, 1000).unwrap_err());
+        assert!(err.contains("op block 0") && err.contains("1041"), "{err}");
+    }
+    vm.lenient = true;
+    assert_eq!(vm.run(&files, 1000).unwrap(), Stop::End);
+    assert_eq!(vm.left_out["meaning of instruction 1041"], 1);
+}
+
+#[test]
+fn map_tracks_two_captions_and_route_until_group_stop() {
+    let body = cat(&[
+        &set(20, 9),
+        &set(582, 0),
+        &[0x10, 0x20],
+        &m(48),
+        &set(581, 1),
+        &set(586, 3),
+        &[0x10, 0x20],
+        &m(48),
+        &[0x10, 0x20],
+        &m(49),
+        &[0, 5],
+        &n(1),
+        &[0x10, 0x21],
+        &n(15),
+        &[0, 6],
+    ]);
+    let files = files(&[("op00", script(&[body], &[], &[]))]);
+    let mut vm = Machine::new(&EVER17, &files, 1).unwrap();
+    assert_eq!(vm.run(&files, 1000).unwrap(), Stop::Delay(1));
+    assert_eq!(vm.memory()[20], 9);
+    assert_eq!(&vm.memory()[583..586], &[0x440000, 460, 368]);
+    assert_eq!(&vm.memory()[587..590], &[0x440003, 512, 247]);
+    assert_eq!(vm.scene().effects, [48, 49]);
+    let saved = vm.save();
+    vm.load(&saved, &files).unwrap();
+    assert_eq!(vm.run(&files, 1000).unwrap(), Stop::End);
+    assert!(vm.scene().effects.is_empty());
+    for address in [532, 534, 583, 587] {
+        assert_eq!(vm.memory()[address], 0);
+    }
+}
+
+#[test]
+fn cd_tracks_and_sound_poll_follow_never7() {
+    let body = cat(&[
+        &[0x10, 6],
+        &m(19),
+        &[0x10, 6],
+        &m(20),
+        &[0x10, 8],
+        b"wave\0",
+        &n(0),
+        &[0x10, 10, 0, 6],
+    ]);
+    let files = files(&[("op", script(&[body], &[], &[]))]);
+    let mut vm = Machine::new(&NEVER7, &files, 1).unwrap();
+    vm.playing[0] = true;
+    for _ in 0..2 {
+        assert_eq!(vm.run(&files, 1000).unwrap(), Stop::Delay(1));
+    }
+    assert_eq!(
+        vm.take_events(),
+        [
+            Event::Music {
+                track: 20,
+                volume: 100
+            },
+            Event::Music {
+                track: 22,
+                volume: 100
+            },
+            Event::Sound {
+                name: "wave".into(),
+                looping: true,
+                volume: 100
+            }
+        ]
+    );
+    let saved = vm.save();
+    vm.load(&saved, &files).unwrap();
+    assert_eq!(vm.scene().music, Some((22, 100)));
+    assert_eq!(vm.scene().ambience, Some(("wave".into(), 100)));
+    vm.playing[0] = false;
+    assert_eq!(vm.run(&files, 1000).unwrap(), Stop::End);
+}
+
+// The paired DWORD tables in the Windows executables include unused and
+// non-advancing slots. Check every row even when no archive references it.
+#[test]
+fn all_dispatch_slots_decode_and_execute_with_their_operands() {
+    use crysirror_kid::profile::System;
+    for (profile, counts) in [(&EVER17, [43, 27, 72]), (&NEVER7, [36, 25, 48])] {
+        for program in [false, true] {
+            if program && profile == &NEVER7 {
+                continue;
+            }
+            for (group, count) in [0u16, 1, 0x10].into_iter().zip(counts) {
+                for slot in 0..count {
+                    let low = group << 8 | slot;
+                    let high = low | 0x8000;
+                    let normal = profile.instruction_in(low, program).unwrap();
+                    let immediate = profile.instruction_in(high, program).unwrap();
+                    if group == 0x10
+                        && profile == &EVER17
+                        && !matches!(slot,0..=15|0x19|0x40|0x41|0x43..=0x46)
+                    {
+                        assert_eq!(immediate, ("", Some(Op::System(System::Stall))));
+                    } else if group == 0x10
+                        || (group == 1 && slot != 1 && slot != 0x19)
+                        || (group == 0 && !matches!(slot, 1 | 5 | 12 | 13 | 15..=25 | 28))
+                    {
+                        assert_eq!(normal, immediate, "{} {low:04x}", profile.name);
+                    }
+                    for (id, (layout, op)) in [(low, normal), (high, immediate)] {
+                        assert!(op.is_some(), "{} {id:04x}", profile.name);
+                        let mut body = id.to_be_bytes().to_vec();
+                        for (pos, ch) in layout.bytes().enumerate() {
+                            match ch {
+                                b'a' if matches!(low, 2 | 0x010b) => body.extend([0x9f, 0, 0]), // main handle
+                                b'a' if profile == &EVER17
+                                    && group == 0x10
+                                    && matches!(
+                                        slot,
+                                        0x0c | 0x0d
+                                            | 0x0f
+                                            | 0x10
+                                            | 0x12
+                                            | 0x13
+                                            | 0x16
+                                            | 0x27
+                                            | 0x40
+                                    ) =>
+                                {
+                                    body.extend(n(0))
+                                }
+                                b'a' => body.extend(n(1)),
+                                b'b' if low == 0x11 && pos == 0 => body.push(1),
+                                b'e' if low == 1 => body.extend([1, 0]),
+                                b'w' if low == 0xf => body.extend([1, 0]),
+                                b'd' if matches!(low, 4 | 8) => body.extend([1, 0]),
+                                b'b' | b'z' => body.push(0),
+                                b'w' | b'n' | b'd' | b'e' => body.extend([0; 2]),
+                                b'l' => body.extend([0; 4]),
+                                b'f' => body.extend(file(0)),
+                                b's' => body.extend(b"sample\0"),
+                                b'c' => {
+                                    body.push(2);
+                                    body.extend(n(1));
+                                }
+                                b'0'..=b'9' => body.extend(vec![0; usize::from(ch - b'0')]),
+                                b'.' => (),
+                                _ => panic!("bad layout {layout}"),
+                            }
+                        }
+                        let end = body.len();
+                        exercise(profile, program, id, body.clone());
+                        body.extend([0, 6]);
+                        let mut input = Cursor::new(&body, 0);
+                        let step = code::instruction_in(profile, &mut input, program).unwrap();
+                        assert_eq!((step.code, step.op, input.at), (id, op, end));
+                        assert_eq!(
+                            code::instruction(profile, &mut input).unwrap().op,
+                            Some(Op::End)
+                        );
+                        if end > 2 {
+                            let mut truncated = Cursor::new(&body[..end - 1], 0);
+                            assert!(
+                                code::instruction_in(profile, &mut truncated, program).is_err(),
+                                "{id:04x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fd_and_ff_share_the_word_index_and_return_to_the_next_opcode() {
+    for &p in PROFILES {
+        let body = vec![0xfd, 1, 0, 0xff, 0, 0, 0, 6];
+        let files = files(&[(
+            p.start,
+            script(&[body], &[b"Last\x02".to_vec(), b"First\x02".to_vec()], &[]),
+        )]);
+        let mut vm = Machine::new(p, &files, 1).unwrap();
+        for line in ["First", "Last"] {
+            assert_eq!(vm.run(&files, 100).unwrap(), Stop::Text);
+            assert_eq!(vm.scene().page.text, line);
+            let state = vm.save();
+            vm.load(&state, &files).unwrap();
+        }
+        assert_eq!(vm.run(&files, 100).unwrap(), Stop::End);
+    }
+}
+
+#[test]
+fn high_bit_voice_wait_retries_without_consuming_the_next_opcode() {
+    for prefix in [0x10, 0x90] {
+        let body = cat(&[&[prefix, 8], b"sample\0", &[prefix, 9, 0, 6]]);
+        let files = files(&[("op00", script(&[body], &[], &[]))]);
+        let mut vm = Machine::new(&EVER17, &files, 1).unwrap();
+        assert_eq!(vm.run(&files, 10).unwrap(), Stop::Delay(1));
+        assert!(matches!(vm.take_events().as_slice(),[Event::Voice(name)] if name=="sample"));
+        let at = vm.position();
+        vm.playing[1] = true;
+        assert_eq!(vm.run(&files, 10).unwrap(), Stop::Delay(1));
+        assert_eq!(vm.position(), at);
+        vm.playing[1] = false;
+        assert_eq!(vm.run(&files, 10).unwrap(), Stop::End);
+    }
+}
+#[test]
+fn high_bit_table_distinguishes_aliases_from_empty_handlers() {
+    let body = cat(&[&[0x90, 6], &n(2), &[0, 6]]);
+    let files = files(&[("op", script(&[body], &[], &[]))]);
+    let mut vm = Machine::new(&NEVER7, &files, 1).unwrap();
+    assert_eq!(vm.run(&files, 20).unwrap(), Stop::End);
+    assert_eq!(vm.scene().music, Some((3, 100)));
+    for (profile, groups) in [
+        (&EVER17, [0x002a, 0x011a, 0x9010, 0x9047]),
+        (&NEVER7, [0x0023, 0x0118, 0x101f, 0x102f]),
+    ] {
+        for id in groups {
+            for code in [id, id | 0x8000u16] {
+                let files = self::files(&[(
+                    profile.start,
+                    script(&[code.to_be_bytes().to_vec()], &[], &[]),
+                )]);
+                let mut vm = Machine::new(profile, &files, 1).unwrap();
+                let begin = vm.position();
+                for _ in 0..2 {
+                    assert_eq!(vm.run(&files, 10).unwrap(), Stop::Delay(1));
+                    assert_eq!(vm.position(), begin);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn byte_and_word_stores_share_script_data_across_save_and_load() {
+    // Byte 4 of local block 1 and DWORD 1 of slot 0, block 1 overlap.
+    let code = cat(&[
+        &[0xfe, 0x2a, 1, 0x2b, 2, 0x81, 0, 0x84, 0, 0x14, 1],
+        &m(123),
+        &[0xfe, 0x2e, 1, 0x2c, 2, 0x80, 0, 0x81, 0, 0x81, 0, 0x17, 1],
+        &n(4),
+        // Overwrite bytes 5..9 with 1; preserve byte 4.
+        &[0xfe, 0x2a, 1, 0x2b, 2, 0x81, 0, 0x85, 0, 0x14, 1],
+        &n(1),
+        &[0xfd, 0, 0],
+        &[
+            0xfe, 0x28, 1, 0x83, 0, 0x14, 1, 0x2e, 1, 0x2b, 2, 0x81, 0, 0x81, 0, 0,
+        ],
+        &[
+            0xfe, 0x28, 1, 0x84, 0, 0x14, 1, 0x2a, 1, 0x2c, 2, 0x80, 0, 0x81, 0, 0x85, 0, 0,
+        ],
+        &[0, 6],
+    ]);
+    for &p in PROFILES {
+        let files = files(&[(
+            p.start,
+            script(&[code.clone(), vec![0; 9]], &[vec![2]], &[]),
+        )]);
+        let mut vm = Machine::new(p, &files, 1).unwrap();
+        assert_eq!(vm.run(&files, 100).unwrap(), Stop::Text);
+        let saved = vm.save();
+        let mut copy = Machine::new(p, &files, 2).unwrap();
+        copy.load(&saved, &files).unwrap();
+        assert!(copy.load(&saved[..saved.len() - 1], &files).is_err());
+        assert_eq!(copy.save(), saved);
+        for machine in [&mut copy, &mut vm] {
+            assert_eq!(machine.run(&files, 100).unwrap(), Stop::End);
+            assert_eq!(machine.memory()[3..=4], [383, 1]);
+        }
+        let raw = Script::parse(files.script(p.start).unwrap()).unwrap();
+        assert_eq!(raw.event(1).unwrap(), [0; 9]);
+    }
+}
+
+#[test]
+fn script_stores_cannot_rewrite_headers_or_cross_the_event_area() {
+    for addr in [0, 4, 12, 29] {
+        let store = cat(&[
+            &[0xfe, 0x2a, 1, 0x80, 0],
+            &m(addr)[..3],
+            &[0x14, 1],
+            &n(2),
+            &[0, 6],
+        ]);
+        let files = files(&[("op", script(&[store], &[], &[]))]);
+        let mut vm = Machine::new(&NEVER7, &files, 1).unwrap();
+        let at = vm.position();
+        let err = vm.run(&files, 10).unwrap_err();
+        assert!(format!("{err:#}").contains("write outside"), "{err:#}");
+        assert_eq!(vm.position(), at);
+    }
+}
+
+#[test]
+fn conversation_controls_set_thread_fields_and_wait_for_the_voice() {
+    for &p in PROFILES {
+        let mut talk = cat(&[b"A", &[5], &n(1)]);
+        if p == &NEVER7 {
+            talk.extend(n(2));
+        }
+        talk.extend(cat(&[
+            &[6],
+            &n(8),
+            &n(3),
+            &[7],
+            &n(2),
+            &n(1),
+            &[9],
+            &n(7),
+            &[10],
+            &m(0x123),
+            &[12],
+            b"B",
+            &[2],
+        ]));
+        let mut body = vec![0xfd, 0, 0];
+        for (cell, field) in [70, 71, 79, 80, 78, 76, 73, 82].into_iter().enumerate() {
+            body.extend([0xfe, 0x28, 1, 0x80 | cell as u8, 0, 0x14, 1, 0x2d, 2]);
+            body.extend(m(field));
+        }
+        body.extend([0, 6]);
+        let files = files(&[(p.start, script(&[body], &[talk], &[]))]);
+        let mut vm = Machine::new(p, &files, 1).unwrap();
+        vm.playing[1] = true;
+        for _ in 0..2 {
+            assert_eq!(vm.run(&files, 100).unwrap(), Stop::Delay(1));
+            assert_eq!(vm.scene().page.text, "A");
+        }
+        vm.playing[1] = false;
+        assert_eq!(vm.run(&files, 100).unwrap(), Stop::Text);
+        assert_eq!(vm.scene().page.text, "AB");
+        assert_eq!(vm.run(&files, 100).unwrap(), Stop::End);
+        assert_eq!(&vm.memory()[..8], &[8, 3, 2, 1, 7, 1, 0x123, 1]);
+    }
+}
+
+#[test]
+fn ever17_format_selectors_keep_their_own_operand_widths() {
+    let talk = cat(&[
+        &[
+            0x10, 0, 0x10, 1, 0x10, 2, 0x01, 0x02, 3, 0, 0x11, 4, 0x12, 0x10, 5,
+        ],
+        &n(7),
+        &[0x10, 6, 0x10, 7],
+        b"Text",
+        &[2, 0x10, 3, 0x10, 4, 0x11, 0],
+        b"End",
+        &[2],
+    ]);
+    let mut body = vec![0xff, 0, 0];
+    for (cell, field) in [79, 102, 103, 104].into_iter().enumerate() {
+        body.extend([0xfe, 0x28, 1, 0x80 | cell as u8, 0, 0x14, 1, 0x2d, 2]);
+        body.extend(m(field));
+    }
+    body.extend([0, 6]);
+    let files = files(&[("op00", script(&[body], &[talk], &[]))]);
+    let mut vm = Machine::new(&EVER17, &files, 1).unwrap();
+    for text in ["Text", "End"] {
+        assert_eq!(vm.run(&files, 100).unwrap(), Stop::Text);
+        assert_eq!(vm.scene().page.text, text);
+        assert_eq!(vm.memory()[78], 7);
+    }
+    assert_eq!(vm.run(&files, 100).unwrap(), Stop::End);
+    assert_eq!(&vm.memory()[..4], &[15, 0, 0, 0]);
+    for truncated in [&[0x10, 2, 0, 0, 0][..], &[0x10, 5], &[6, 0], &[0x10, 8]] {
+        assert!(code::token(&EVER17, &mut Cursor::new(truncated, 0)).is_err());
+    }
+}
+
+#[test]
+fn call_returns_to_the_exact_slot_with_the_same_script_loaded_twice() {
+    for (p, call) in [(&NEVER7, 5), (&EVER17, 2)] {
+        for prefix in [0x10, 0x90] {
+            let main = cat(&[
+                &[0x80, 0x10, 1, 5, 0, 1, 0, 0x80, 0x12, 5, 0],
+                &[prefix, call],
+                &n(2),
+                p.start.as_bytes(),
+                &[0],
+                // Read the caller's block 2, then the callee's block 2.
+                &[
+                    0xfe, 0x28, 1, 0x83, 0, 0x14, 1, 0x2a, 1, 0x2b, 2, 0x82, 0, 0x80, 0, 0,
+                ],
+                &[
+                    0xfe, 0x28, 1, 0x84, 0, 0x14, 1, 0x2a, 1, 0x2c, 2, 0x82, 0, 0x82, 0, 0x80, 0, 0,
+                ],
+                &[0, 6],
+            ]);
+            let sub = cat(&[
+                &[0xfe, 0x2a, 1, 0x2b, 2, 0x82, 0, 0x80, 0, 0x14, 1],
+                &n(9),
+                &[0xfd, 0, 0, 0, 0x0e],
+            ]);
+            let files = files(&[(p.start, script(&[main, sub, vec![0; 4]], &[vec![2]], &[]))]);
+            let mut vm = Machine::new(p, &files, 1).unwrap();
+            assert_eq!(vm.run(&files, 100).unwrap(), Stop::Text);
+            let mut copy = Machine::new(p, &files, 2).unwrap();
+            copy.load(&vm.save(), &files).unwrap();
+            for machine in [&mut vm, &mut copy] {
+                assert_eq!(machine.run(&files, 100).unwrap(), Stop::End);
+                assert_eq!(&machine.memory()[3..5], &[0, 9]);
+            }
+        }
+    }
+}
+
+#[test]
+fn previous_save_without_slot_annotations_remains_readable() {
+    let files = files(&[("op", script(&[vec![0, 6]], &[], &[]))]);
+    let mut vm = Machine::new(&NEVER7, &files, 1).unwrap();
+    let mut legacy = vm.save();
+    // A v7 save with no pending calls has no final script write list.
+    legacy.truncate(legacy.len() - 4);
+    legacy[7] = 7;
+    vm.load(&legacy, &files).unwrap();
+    assert_eq!(vm.run(&files, 10).unwrap(), Stop::End);
+}
+
+#[test]
+fn effect_dispatch_includes_unused_starts_and_stop_groups() {
+    struct TestProgram(Vec<u8>);
+    impl Scripts for TestProgram {
+        fn script(&self, name: &str) -> Result<Vec<u8>> {
+            match name {
+                "op" | "op00" | "startup" => Ok(self.0.clone()),
+                _ => anyhow::bail!("no {name}"),
+            }
+        }
+        fn picture_size(&self, archive: i32, file: &str) -> Result<[u32; 2]> {
+            assert_eq!(archive, 3);
+            assert!(file.ends_with(".cps"));
+            Ok([800, 600])
+        }
+    }
+    for (p, program, first, starts, groups) in [
+        (&NEVER7, false, 1, 34, 14),
+        (&EVER17, false, 0x20, 50, 17),
+        (&EVER17, true, 0x20, 50, 17),
+    ] {
+        for (op, count) in [(first, starts), (first + 1, groups)] {
+            for id in 0..count {
+                // Map markers operate on the thread whose handle is in variable 20.
+                let mut body = Vec::new();
+                if program && op == 0x20 && id == 48 {
+                    body.extend([
+                        0, 0x1a, 0xfe, 0x28, 9, 0xa0, 20, 0, 0x14, 1, 0x2d, 5, 0x87, 0, 0,
+                    ]);
+                }
+                body.extend(cat(&[&[0x10, op], &m(id), &[0, 6]]));
+                let files = TestProgram(script(&[body], &[], &[]));
+                let mut vm = if program {
+                    Machine::program(p, &files, 1)
+                } else {
+                    Machine::new(p, &files, 1)
+                }
+                .unwrap();
+                let mut ended = false;
+                for _ in 0..4 {
+                    let stop = vm
+                        .run(&files, 20)
+                        .unwrap_or_else(|err| panic!("{} {op:02x} {id}: {err:#}", p.name));
+                    if stop == Stop::End {
+                        ended = true;
+                        break;
+                    }
+                }
+                assert!(ended && vm.left_out.is_empty(), "{} {op:02x} {id}", p.name);
+                if p == &EVER17 && op == 0x20 && matches!(id, 33..=35) {
+                    assert_eq!(vm.memory()[532], i32::from(id));
+                }
+            }
+        }
+    }
+}
+// A slot is exercised in a fresh VM. Only picture metadata, captions and
+// stand-in SC3 data are supplied by this fixture. Execution remains strict.
+struct DispatchFiles {
+    entry: &'static str,
+    main: Vec<u8>,
+}
+impl Scripts for DispatchFiles {
+    fn script(&self, name: &str) -> Result<Vec<u8>> {
+        if name == self.entry {
+            return Ok(self.main.clone());
+        }
+        Ok(script(&[vec![0, 6], vec![0, 6]], &[], &[]))
+    }
+    fn picture_size(&self, _: i32, _: &str) -> Result<[u32; 2]> {
+        Ok([800, 600])
+    }
+    fn picture_file(&self, _: i32, _: &str) -> Result<Vec<u8>> {
+        Ok(common::prt(0x65, 24, [1, 1], &[1, 2, 3, 0], false))
+    }
+    fn caption(&self, _: bool, _: usize, _: Encoding) -> Result<String> {
+        Ok("Example".into())
+    }
+    fn credit_rows(&self, _: usize, _: Encoding) -> Result<Vec<(String, bool)>> {
+        Ok(vec![("Example".into(), true)])
+    }
+}
+
+fn exercise(profile: &'static Profile, program: bool, id: u16, body: Vec<u8>) {
+    let entry = if program { "startup" } else { profile.start };
+    let low = id & 0x7fff;
+    let mut main = Vec::new();
+    let mut setup = 0;
+    // Give screen helpers valid thread handles, just as the startup
+    // program does. Only one instruction is executed after this setup.
+    let registers = match (profile.name, low) {
+        ("Ever17", 0x100b | 0x100e) => 20..90,
+        ("Ever17", 0x101c) => 31..36,
+        ("Ever17", 0x1026) => 100..140,
+        ("Ever17", 0x102a) => 140..170,
+        ("Never7", 0x1020 | 0x1021) => 60..100,
+        ("Never7", 0x102b | 0x102c) => 120..127,
+        _ => 0..0,
+    };
+    for cell in registers {
+        main.extend(set(cell, 0x1f)); // script handle -1
+        setup += 1;
+    }
+    let choice = matches!((profile.name, low), ("Ever17", 0x101a) | ("Never7", 0x1003));
+    let talk = if profile == &EVER17 {
+        vec![11, 0, 1, 0, 11, 1, b'X', 1]
+    } else {
+        vec![11, 0, b'X']
+    };
+    if choice {
+        main.extend([0xfd, 0, 0]);
+    }
+    let events = if low == 14 {
+        setup += 1;
+        vec![vec![0, 11, 1, 0, 0, 6], body]
+    } else {
+        main.extend(body);
+        let data = match low {
+            4 => b"sample\0".to_vec(),
+            8 => vec![0; 4],
+            _ => vec![0, 6],
+        };
+        vec![main, data]
+    };
+    let files = DispatchFiles {
+        entry,
+        main: script(&events, &[talk], &["test"]),
+    };
+    let mut vm = if program {
+        Machine::program(profile, &files, 1)
+    } else {
+        Machine::new(profile, &files, 1)
+    }
+    .unwrap();
+    if choice {
+        assert_eq!(vm.run(&files, 10).unwrap(), Stop::Choice);
+        vm.choose(0).unwrap();
+    }
+    if setup > 0 {
+        assert_eq!(vm.run(&files, setup).unwrap(), Stop::Budget);
+    }
+    let before = vm.position();
+    let stop = vm
+        .run(&files, 1)
+        .unwrap_or_else(|e| panic!("{} program={program} {id:04x} {e:#}", profile.name));
+    assert!(vm.left_out.is_empty());
+    if matches!(
+        profile.instruction_in(id, program).unwrap().1,
+        Some(Op::System(
+            crysirror_kid::profile::System::Stall | crysirror_kid::profile::System::CharacterWait
+        ))
+    ) {
+        assert_eq!(stop, Stop::Delay(1));
+        assert_eq!(vm.position(), before);
+    }
+}
+
+#[test]
+fn recursive_start_is_bounded_before_the_first_child_yields() {
+    let body = vec![0x80, 1, 0, 0, 0, 0];
+    let files = files(&[("op00", script(&[body], &[], &[]))]);
+    let mut vm = Machine::new(&EVER17, &files, 1).unwrap();
+    let err = vm.run(&files, 1).unwrap_err();
+    assert!(format!("{err:#}").contains("nested thread startup limit"));
 }

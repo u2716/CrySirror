@@ -5,7 +5,7 @@ mod extended;
 mod util;
 use anyhow::{ensure, Context, Result};
 use crysirror_image::{
-    decode_standard, rgba_len, ImageDecodeContext, ImageSurface, MAX_DECODED_BYTES,
+    decode_standard, rgba_len, ImageDecodeContext, ImageSurface, MAX_DECODED_BYTES, MAX_IMAGE_DIMENSION,
 };
 use util::*;
 pub const FORMATS: &[&str] = &[
@@ -306,8 +306,8 @@ fn decode_png(bytes: &[u8]) -> Result<ImageSurface> {
     }
     use image::ImageDecoder;
     let mut limits = image::io::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some((2 * MAX_DECODED_BYTES) as u64);
     let decoder = image::codecs::png::PngDecoder::with_limits(std::io::Cursor::new(bytes), limits)?;
     let (w, h) = decoder.dimensions();

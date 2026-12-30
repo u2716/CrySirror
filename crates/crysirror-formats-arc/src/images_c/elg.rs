@@ -127,24 +127,35 @@ fn stream(c: &mut Cursor<'_>, w: usize, h: usize, rgb: bool) -> Result<Vec<u8>> 
     out.resize(n, 0);
     Ok(out)
 }
-pub(super) fn decode(b: &[u8]) -> Result<ImageSurface> {
+/// An ELG picture as stored: indexed files keep their plane and palette, and
+/// the origin is the offset at which the picture was cut out of its canvas.
+pub struct ElgPicture {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u8,
+    pub origin: [i32; 2],
+    pub rgba: Vec<u8>,
+    /// The byte plane and its RGBA palette, for 8-bit files.
+    pub indexed: Option<(Vec<u8>, Vec<[u8; 4]>)>,
+}
+
+/// Decodes an ELG file without dropping its depth, origin or palette.
+pub fn elg_picture(b: &[u8]) -> Result<ElgPicture> {
+    ensure!(b.starts_with(b"ELG"), "not an ELG picture");
     let mut c = Cursor::at(b, 3)?;
     let kind = c.u8()?;
-    let (depth, w, h) = match kind {
-        2 => {
-            let d = c.u8()?;
-            let w = c.u16()? as u32;
-            let h = c.u16()? as u32;
-            c.skip(4)?;
-            (d, w, h)
-        }
-        1 => {
-            let d = c.u8()?;
-            c.skip(4)?;
-            (d, c.u16()? as u32, c.u16()? as u32)
-        }
-        _ => (kind, c.u16()? as u32, c.u16()? as u32),
-    };
+    let mut origin = [0; 2];
+    let mut depth = kind;
+    if matches!(kind, 1 | 2) {
+        depth = c.u8()?;
+    }
+    if kind == 1 {
+        origin = [c.u16()? as i16 as i32, c.u16()? as i16 as i32];
+    }
+    let (w, h) = (c.u16()? as u32, c.u16()? as u32);
+    if kind == 2 {
+        origin = [c.u16()? as i16 as i32, c.u16()? as i16 as i32];
+    }
     pixels(w, h)?;
     if kind == 2 {
         while c.u8()? != 0 {
@@ -153,31 +164,33 @@ pub(super) fn decode(b: &[u8]) -> Result<ImageSurface> {
             c.skip(size - 4)?;
         }
     }
-    match depth {
+    let (wide, high) = (w as usize, h as usize);
+    let mut indexed = None;
+    let image = match depth {
         8 => {
             let bytes = stream(&mut c, 1024, 1, false)?;
-            let pal = read_palette(&mut Cursor::new(&bytes), 256, 4, true)?;
-            palette(w, h, &stream(&mut c, w as usize, h as usize, false)?, &pal)
+            let colours = read_palette(&mut Cursor::new(&bytes), 256, 4, true)?;
+            let plane = stream(&mut c, wide, high, false)?;
+            let image = palette(w, h, &plane, &colours)?;
+            let table = bytes.chunks_exact(4).map(|p| [p[2], p[1], p[0], 255]).collect();
+            indexed = Some((plane, table));
+            image
         }
-        24 => raw(
-            w,
-            h,
-            &stream(&mut c, w as usize, h as usize, true)?,
-            Format::Bgr,
-        ),
+        24 => raw(w, h, &stream(&mut c, wide, high, true)?, Format::Bgr)?,
         32 => {
-            let mut out = raw(
-                w,
-                h,
-                &stream(&mut c, w as usize, h as usize, true)?,
-                Format::Bgr,
-            )?;
-            let mask = stream(&mut c, w as usize, h as usize, false)?;
-            for (p, m) in out.rgba.chunks_exact_mut(4).zip(mask) {
+            let mut image = raw(w, h, &stream(&mut c, wide, high, true)?, Format::Bgr)?;
+            let mask = stream(&mut c, wide, high, false)?;
+            for (p, m) in image.rgba.chunks_exact_mut(4).zip(mask) {
                 p[3] = m;
             }
-            Ok(out)
+            image
         }
         _ => bail!("unsupported ELG bit depth"),
-    }
+    };
+    Ok(ElgPicture { width: w, height: h, depth, origin, rgba: image.rgba, indexed })
+}
+
+pub(super) fn decode(b: &[u8]) -> Result<ImageSurface> {
+    let picture = elg_picture(b)?;
+    Ok(ImageSurface { width: picture.width, height: picture.height, rgba: picture.rgba })
 }

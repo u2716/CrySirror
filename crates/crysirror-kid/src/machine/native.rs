@@ -10,6 +10,7 @@
 //! [`Machine::again`]. Routines that need a part of the program that is not ported yet
 //! fail and name it.
 
+mod menus;
 use super::{Args, Machine, Memory, Position, Scripts, Stop, Thread};
 use crate::{
     code::Arg,
@@ -60,61 +61,6 @@ const TINTS: [u32; 5] = [
     0xa044_88ff,
     0xa022_2222,
     0xa0aa_0000,
-];
-/// `0x423d00`: the program's screens by code, and their routines.
-const SCREENS: [(i32, u32); 44] = [
-    (0, 0x405ba0),
-    (1, 0x405c70),
-    (3, 0x405f30),
-    (7, 0x405c80),
-    (9, 0x406b40),
-    (10, 0x406db0),
-    (11, 0x4071b0),
-    (15, 0x406020),
-    (100, 0x407a60),
-    (105, 0x407d30),
-    (107, 0x407b60),
-    (200, 0x429ac0),
-    (201, 0x429af0),
-    (202, 0x429b00),
-    (500, 0x408170),
-    (503, 0x408240),
-    (505, 0x408420),
-    (507, 0x408320),
-    (800, 0x4088d0),
-    (803, 0x408a00),
-    (805, 0x408b00),
-    (807, 0x409020),
-    (900, 0x409330),
-    (903, 0x409430),
-    (905, 0x4095a0),
-    (907, 0x409500),
-    (1000, 0x40abe0),
-    (1005, 0x40aef0),
-    (1007, 0x40acf0),
-    (1010, 0x40b5f0),
-    (1013, 0x40b670),
-    (1015, 0x40b770),
-    (1017, 0x40bc90),
-    (1100, 0x409750),
-    (1103, 0x4098d0),
-    (1105, 0x409d00),
-    (1107, 0x4099b0),
-    (1110, 0x409ec0),
-    (1113, 0x409fb0),
-    (1115, 0x40a280),
-    (1117, 0x40a1e0),
-    (1119, 0x409af0),
-    (1200, 0x40c450),
-    (1203, 0x40c600),
-];
-/// The rest of [`SCREENS`].
-const MORE_SCREENS: [(i32, u32); 2] = [(1205, 0x40c700), (1207, 0x40ca40)];
-/// `0x421d40`: the text box, log and saved game routines by code.
-const TEXT_WINDOW: [u32; 24] = [
-    0x418800, 0x418d90, 0x41a240, 0x41a9b0, 0x41b0a0, 0x416890, 0x418800, 0x41b5f0, 0x41bb50,
-    0x417df0, 0x417c30, 0x41bdf0, 0x41bed0, 0x41c0f0, 0x417380, 0x417470, 0x417660, 0x41baf0,
-    0x418290, 0x41ba40, 0x4177e0, 0x418980, 0x41c1e0, 0x41c300,
 ];
 /// `0x44ca28`: the cells of `tm_num.cps`.
 const CLOCK_CELLS: [[i32; 4]; 14] = [
@@ -401,6 +347,20 @@ pub(super) struct Keys {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Program {
+    pub review: Option<usize>,
+    pub extra: Vec<String>,
+    pub credits: Vec<(String, bool)>,
+    pub credit_start: u64,
+    pub credit_fade: i32,
+    pub credit_threads: BTreeMap<i32, i32>,
+    pub option_row: i32,
+    pub confirmation: i32,
+    pub load_menu: bool,
+    pub menu_index: i32,
+    pub album_threads: Vec<i32>,
+    pub prompt_lines: usize,
+    save_slot: usize,
+    review_row: i32,
     /// `dword_459d28`, `dword_459d2c`: the surfaces of the background and the one
     /// before it.
     pub backgrounds: [i32; 2],
@@ -455,6 +415,20 @@ pub(super) struct Program {
 impl Default for Program {
     fn default() -> Self {
         Self {
+            review: None,
+            extra: Vec::new(),
+            credits: Vec::new(),
+            credit_start: 0,
+            credit_fade: 0,
+            credit_threads: BTreeMap::new(),
+            option_row: 1,
+            confirmation: 0,
+            load_menu: false,
+            menu_index: 0,
+            album_threads: Vec::new(),
+            prompt_lines: 0,
+            save_slot: 0,
+            review_row: 0,
             // `0x4281b0`
             backgrounds: [0, 1],
             background: String::new(),
@@ -531,21 +505,21 @@ fn slot_index(slot: i32) -> Option<usize> {
 }
 
 impl Machine {
-    fn var(&self, at: usize) -> i32 {
+    pub(super) fn var(&self, at: usize) -> i32 {
         self.state.memory[at]
     }
 
-    fn set_var(&mut self, at: usize, value: i32) {
+    pub(super) fn set_var(&mut self, at: usize, value: i32) {
         self.state.memory[at] = value;
     }
 
     /// `0x4324b0`
-    fn flag(&self, flag: i32) -> bool {
+    pub(super) fn flag(&self, flag: i32) -> bool {
         self.state.flags.contains(&flag)
     }
 
     /// `0x4324e0`
-    fn set_flag(&mut self, flag: i32, on: bool) {
+    pub(super) fn set_flag(&mut self, flag: i32, on: bool) {
         if on {
             self.state.flags.insert(flag);
         } else {
@@ -560,7 +534,7 @@ impl Machine {
     }
 
     /// The program keeps thread pointers in these variables, the machine handles.
-    fn thread_in(&mut self, variable: usize) -> Result<&mut Thread> {
+    pub(super) fn thread_in(&mut self, variable: usize) -> Result<&mut Thread> {
         let handle = self.var(variable);
         self.state
             .other(handle.wrapping_neg())
@@ -586,7 +560,7 @@ impl Machine {
     }
 
     /// `0x42bc70`: a cleared surface of one cell.
-    fn new_surface(&mut self, id: i32, width: i32, height: i32) {
+    pub(super) fn new_surface(&mut self, id: i32, width: i32, height: i32) {
         let native = &mut self.state.native;
         native.surfaces.insert(id, Surface::new(width, height));
         native.sources.remove(&id);
@@ -607,7 +581,7 @@ impl Machine {
     }
 
     /// `0x42bfa0`
-    fn drop_surface(&mut self, id: i32) {
+    pub(super) fn drop_surface(&mut self, id: i32) {
         let native = &mut self.state.native;
         native.sources.remove(&id);
         if native.surfaces.remove(&id).is_some() {
@@ -616,7 +590,7 @@ impl Machine {
     }
 
     /// `0x42d550` kind 1: cells of a size, 0 the whole side.
-    fn grid(&mut self, id: i32, width: i32, height: i32) {
+    pub(super) fn grid(&mut self, id: i32, width: i32, height: i32) {
         if let Some(surface) = self.state.native.surfaces.get_mut(&id) {
             let (width, height) = (
                 if width == 0 { surface.width } else { width },
@@ -632,7 +606,7 @@ impl Machine {
     }
 
     /// `0x42d550` kind 2: a table of rectangles.
-    fn rect_cells(&mut self, id: i32, rects: &[[i32; 4]]) {
+    pub(super) fn rect_cells(&mut self, id: i32, rects: &[[i32; 4]]) {
         if let Some(surface) = self.state.native.surfaces.get_mut(&id) {
             surface.cells = Cells::Rects(rects.to_vec());
         }
@@ -640,7 +614,7 @@ impl Machine {
 
     /// `0x42c060`: a picture of an archive at its size. The program ends with a message
     /// box when a picture is missing, so that fails here too.
-    fn load_picture(
+    pub(super) fn load_picture(
         &mut self,
         id: i32,
         archive: i32,
@@ -857,7 +831,17 @@ impl Machine {
 impl Machine {
     /// Whether an instruction runs one of the program's routines.
     pub(super) fn is_routine(&self, code: u16) -> bool {
-        self.program && code & 0xff00 == 0x1000
+        let code = code & 0x7fff;
+        code & 0xff00 == 0x1000
+            && (self.program
+                || (!self.profile.program.is_empty()
+                    && !self
+                        .profile
+                        .instructions
+                        .iter()
+                        .copied()
+                        .flatten()
+                        .any(|row| row.0 == code)))
     }
 
     pub(super) fn routine(
@@ -870,21 +854,6 @@ impl Machine {
         let value = |machine: &mut Self, at| args.value(at, &mut machine.state);
         let give_up = Ok(Some(Stop::Delay(1)));
         match op {
-            // `0x41d470`: the slot gets the script and the thread calls its start.
-            System::CallScript => {
-                let slot = value(self, 0)?;
-                ensure!(
-                    self.state.run.calls.len() < 8,
-                    "KID load call stack overflow (0x41d470)"
-                );
-                let (name, parsed) = super::read(args.name(1)?, scripts)?;
-                self.state
-                    .loaded
-                    .insert(slot, (name.clone(), parsed.clone()));
-                self.call()?;
-                self.go(name, parsed, 0)?;
-                self.state.run.slot = slot;
-            }
             System::Reset => self.reset(),
             // `0x41d590`
             System::Music => {
@@ -997,14 +966,9 @@ impl Machine {
             }
             System::Character => return self.character(args, begin, scripts),
             System::RemoveCharacter => return self.remove_character(args, begin),
-            // `0x41f4a0` never moves on: without a change it runs again at once.
-            System::CharacterWait => {
-                ensure!(
-                    self.var(var::CHARACTERS_CHANGING) != 0,
-                    "KID routine 0x41f4a0 never goes on once no character changes"
-                );
-                return self.again(begin);
-            }
+            // 0x41f4a0 never advances the PC, even when the busy flag
+            // clears. Yield to the scheduler in both cases to avoid a spin.
+            System::CharacterWait => return self.again(begin),
             System::TwoCharacters => return self.two_characters(args, begin, scripts),
             System::RemoveCharacters => return self.remove_characters(args, begin),
             // `0x41fc10`: variables 560 on and `dword_7b0440` hold the same layers.
@@ -1030,7 +994,11 @@ impl Machine {
             // `0x41fcb0`
             System::Brightness => {
                 let (slot, level) = (value(self, 0)?, value(self, 1)?);
-                let brightness = if level > 15 { 100 } else { 100 * level / 15 };
+                let brightness = if level > 15 {
+                    100
+                } else {
+                    100 * level.clamp(0, 15) / 15
+                };
                 match slot {
                     0 => self.set_var(var::BRIGHTNESS, brightness),
                     1 => self.set_var(var::BRIGHTNESS + 2, brightness),
@@ -1053,7 +1021,7 @@ impl Machine {
             // `0x420400` lays out the options that the conversation's text routines
             // (`0x413640`) measured into `dword_4565e0`.
             System::Choice => {
-                value(self, 0)?;
+                let address = value(self, 0)?;
                 self.state.native.program.first_option = value(self, 1)?;
                 if self.var(var::SETTINGS) & 2 == 0 {
                     self.set_var(var::AUTO, 0);
@@ -1061,20 +1029,24 @@ impl Machine {
                 if self.var(169) != 0 {
                     return self.again(begin);
                 }
-                bail!(
-                    "KID routine 0x420400 needs the options of the program's text routines (0x413640), which are not ported"
-                );
+                self.store_choice(address, None)?;
             }
             // `0x420850` moves the cursor over the options that `0x420400` laid out.
             System::ChoiceStep => {
                 let step = value(self, 0)?;
-                bail!(
-                    "KID routine 0x420850 step {step} needs the choice of 0x420400, which is not ported"
-                );
+                if let Some(choice) = &self.state.choice {
+                    let selected = choice.picked.unwrap_or_default() as i32;
+                    if step == 0 {
+                        self.state.run.set(field::RESULT, selected);
+                    } else if step == 1 {
+                        self.state.run.set(field::Y, (300 + 44 * selected) << 16);
+                    }
+                }
             }
-            System::ChoiceSparks => bail!(
-                "KID routine 0x420e50 (sparks along the choice cursor, 0x420df0) is not ported"
-            ),
+            System::ChoiceSparks => {
+                let (group, slot) = (value(self, 0)?, value(self, 1)?);
+                self.choice_sparks(group, slot, args.number(2)?.into(), scripts)?;
+            }
             System::Calendar => return self.calendar(args, begin, scripts),
             // `0x421540`
             System::Delay => {
@@ -1108,8 +1080,6 @@ impl Machine {
                 let group = value(self, 0)?;
                 return self.effect_stop(group);
             }
-            // `0x421820` gives up the tick without moving on, for good.
-            System::Stall => return self.again(begin),
             System::Particle => {
                 let kind = value(self, 0)?;
                 self.particle(kind)?;
@@ -1128,30 +1098,15 @@ impl Machine {
             // `0x421c60`: the text log screen.
             System::SystemData => {
                 let code = value(self, 0)?;
-                let routine = match code {
-                    0 => 0x40f940,
-                    1 => 0x40fc50,
-                    2 => 0x40fad0,
-                    10 => 0x40fb40,
-                    100 => 0x4103d0,
-                    _ => return Ok(None),
-                };
-                bail!("KID routine {routine:#x} (10-25 {code}, the text log) is not ported");
+                self.review(code, false, scripts)?;
             }
-            // `0x421d40`: the text box, the text log and saved games.
             System::TextWindow => {
                 let code = value(self, 0)?;
-                let Some(routine) = usize::try_from(code)
-                    .ok()
-                    .and_then(|at| TEXT_WINDOW.get(at))
-                else {
-                    return Ok(None);
-                };
-                bail!("KID routine {routine:#x} (10-26 {code}) is not ported");
+                self.save_screen(code, scripts)?;
             }
             System::ShowQueuedCharacters => return self.show_queued(begin, scripts),
             System::Unlocks => {
-                bail!("KID routine 0x4108a0 (10-29, the extras overlay) is not ported")
+                self.extra_overlay();
             }
             System::TitleMenu => {
                 let code = value(self, 0)?;
@@ -1165,44 +1120,14 @@ impl Machine {
             // `0x423c80`
             System::Credits => {
                 let code = value(self, 0)?;
-                let routine = match code {
-                    0 => 0x410f50,
-                    1 => 0x411360,
-                    2 => 0x410f40,
-                    3 => 0x411130,
-                    _ => return Ok(None),
-                };
-                bail!("KID routine {routine:#x} (10-2d {code}, the closing credits) is not ported");
+                if self.credits(code, scripts)? {
+                    return self.again(begin);
+                }
             }
             // `0x423d00`: codes that it does not know do nothing.
             System::Screen => {
                 let (code, parameter) = (value(self, 0)?, value(self, 1)?);
-                match code {
-                    // `0x429ac0` starts the input state of screen 202 over; nothing
-                    // else reads it.
-                    200 => return Ok(None),
-                    // `0x429af0`: screen 202 draws through threads that register here.
-                    201 => {
-                        let handle = self.state.run.id.wrapping_neg();
-                        self.state
-                            .native
-                            .program
-                            .screen_threads
-                            .insert(parameter, handle);
-                        return Ok(None);
-                    }
-                    _ => {}
-                }
-                let Some((_, routine)) = SCREENS
-                    .iter()
-                    .chain(&MORE_SCREENS)
-                    .find(|row| row.0 == code)
-                else {
-                    return Ok(None);
-                };
-                bail!(
-                    "KID screen {code} ({parameter}) of 0x423d00, routine {routine:#x}, is not ported"
-                );
+                self.extra_screen(code, parameter, scripts)?;
             }
             // `0x424290`
             System::Query => match value(self, 0)? {
@@ -1292,6 +1217,7 @@ impl Machine {
                 return Ok(Some(Stop::Movie(name)));
             }
             // `0x424fa0`
+            System::MovieClose if !self.program => self.events.push(Event::MovieClose),
             System::MovieClose => {
                 self.state.native.program.movie = None;
                 self.set_var(var::MOVIE_SHOWN, 0);
@@ -1317,8 +1243,10 @@ impl Machine {
                 self.buttons &= !0x100;
             }
             System::MovieBefore => {
-                value(self, 0)?;
-                bail!("KID routine 0x4252b0 needs the movie's position, which the host keeps");
+                // Playback suspends the VM. 0x401690 returns -1 seconds when
+                // the graph is closed. 0x4252b0 compares in hundredths.
+                let limit = value(self, 0)?;
+                self.state.run.set(field::RESULT, i32::from(limit > -100));
             }
             // `0x4252f0`
             System::MovieData => {
@@ -1328,11 +1256,9 @@ impl Machine {
             }
             // `0x4239e0`, `0x410d70`
             System::ClearDrawing => {
-                if value(self, 0)? != 0 {
-                    bail!(
-                        "KID routine 0x410d70 with 1 (the drawing mask of surface 68) is not ported"
-                    );
-                }
+                // 0x410d70 preserves marked pixels in mode 1. A fresh
+                // drawing has no marks until its first stroke.
+                let _mode = value(self, 0)?;
                 self.new_surface(68, 800, 256);
             }
             System::Zoom => return self.zoom(args, begin, scripts),
@@ -1340,6 +1266,13 @@ impl Machine {
             System::MusicVolume => {
                 let volume = value(self, 0)?;
                 self.set_var(var::MUSIC_VOLUME, volume);
+                if !self.program {
+                    if let Some((track, _)) = self.state.scene.music {
+                        self.state.scene.music = Some((track, volume));
+                        self.events.push(Event::Music { track, volume });
+                    }
+                    return Ok(None);
+                }
                 let track = self.state.native.program.music;
                 if (track as u32) < 255 {
                     self.play_music(track);
@@ -1496,7 +1429,8 @@ impl Machine {
         ] {
             self.set_var(at, value);
         }
-        // `0x4163d0` empties the text log (`resum.dat`), which is not ported.
+        // 0x4163d0 resets the review buffer.
+        self.log.clear();
         if (self.var(307) as u32) < 10 {
             self.set_var(307, 10);
         }
@@ -2186,8 +2120,7 @@ impl Machine {
         self.again(begin)
     }
 
-    /// `0x4202e0`. While `byte_7c7fb0` is 1 it also clears the text surface 41; the
-    /// text routines that set it are not ported.
+    /// 0x4202e0. The host redraws the text layer from the current page.
     fn open_text_box(&mut self, begin: &Position) -> Result<Option<Stop>> {
         if self.var(var::BOX_CHANGING) != 0 {
             self.state.native.program.box_step = 1;
@@ -2280,7 +2213,7 @@ impl Machine {
                     .push_str("cal_000.cps");
                 self.set_var(var::CALENDAR, 1);
             }
-            // `0x416730` also writes the date into the text log, which is not ported.
+            // 0x416730 changes the date card.
             100 => self.state.native.program.background_file = format!("{name}.cps"),
             _ => {}
         }
@@ -2591,9 +2524,7 @@ impl Machine {
         let parameter = self.state.run.field(field::PARAMETER);
         let scaled = |level: i32| ((alpha as u32).wrapping_mul(level as u32) / 255) as i32;
         match code {
-            0 => bail!("KID routine 0x411cb0 (10-2b 0) is not ported"),
-            1 => bail!("KID routine 0x411db0 (10-2b 1) is not ported"),
-            2 => bail!("KID routine 0x411d90 (10-2b 2) is not ported"),
+            0..=2 => self.options(code, scripts)?,
             3 => {
                 self.set_field_of(var::BOX_THREADS, field::FLAGS, SHOWN)?;
                 self.set_field_of(var::BOX_THREADS + 2, field::FLAGS, CLIPPED)?;
@@ -2757,10 +2688,55 @@ impl Machine {
         self.again(begin)
     }
 
+    /// The caption and cursor are separate threads. A second call can add the
+    /// other row without cancelling the first one.
+    pub(super) fn map_start(&mut self, number: i32, native: bool) -> Result<()> {
+        if number == 49 {
+            self.set_flag(335, true);
+            self.set_var(534, 49);
+            return Ok(());
+        }
+        let row = self.var(581);
+        if (0..=1).contains(&row) {
+            let at = 582 + row as usize * 4;
+            let index = self.var(at);
+            let [x, y] = crate::map::location(index)?;
+            self.set_var(at + 1, 0x440000 + index);
+            self.set_var(at + 2, x - 5);
+            self.set_var(at + 3, y);
+            if native && (row != 0 || index != 19) {
+                for id in [0, 1] {
+                    if self.state.native.surfaces.contains_key(&id) {
+                        self.events.push(Event::Surface(SurfaceOp::MapLeader {
+                            id,
+                            row: row as u8,
+                            index: index as u8,
+                        }));
+                    }
+                }
+            }
+        }
+        self.set_flag(334, true);
+        self.set_var(532, 48);
+        if native {
+            self.set_field_of(20, field::FLAGS, 0x20400000)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn map_stop(&mut self) {
+        // The packed caption codes also identify which rows are live on restore.
+        for at in [583, 587] {
+            self.set_var(at, 0);
+        }
+        self.set_flag(334, false);
+        self.set_flag(335, false);
+        self.set_var(532, 0);
+        self.set_var(534, 0);
+    }
+
     /// `0x4217c0` through the table at `0x44d378`.
-    fn effect_start(&mut self, number: i32, scripts: &dyn Scripts) -> Result<()> {
-        let empty =
-            || format!("KID effect {number} has the empty handler 0x426f60, which never goes on");
+    pub(super) fn effect_start(&mut self, number: i32, scripts: &dyn Scripts) -> Result<()> {
         match number {
             // `0x425340`, `0x425370`, `0x4253a0`
             0..=6 => {
@@ -2776,7 +2752,8 @@ impl Machine {
                     );
                 }
             }
-            7 | 11 | 25 | 37 => bail!(empty()),
+            // 0x4217c0 advances the PC before calling the empty subroutine.
+            7 | 11 | 25 | 37 => {}
             // `0x4253d0`, `0x425410`, `0x425450`
             8..=14 => {
                 if self.flag(0x201) {
@@ -2881,7 +2858,12 @@ impl Machine {
                 self.set_var(533, 36);
             }
             38 | 39 => {
-                bail!("KID effect {number} draws its sparks with 0x425e80, which is not ported")
+                // 0x4264a0 and 0x4264c0 share the atlas built at 0x425e80.
+                self.new_surface(68, 128, 32);
+                self.grid(68, 32, 32);
+                self.events.push(Event::Surface(SurfaceOp::Sparks));
+                self.set_flag(if number == 38 { 323 } else { 324 }, true);
+                self.set_var(533, number);
             }
             // `0x4264e0`
             40 => {
@@ -2944,15 +2926,23 @@ impl Machine {
                 self.grid(82, 800, 20);
                 self.set_var(532, 47);
             }
-            48 => bail!("KID effect 48 (0x4266d0, the map) is not ported"),
-            49 => bail!("KID effect 49 (0x426930, the map's routes) is not ported"),
+            48 => {
+                self.load_picture(68, 3, "map_coment.cps", scripts)?;
+                self.grid(68, 320, 25);
+                self.load_picture(82, 3, "map_cur.cps", scripts)?;
+                self.map_start(number, true)?;
+            }
+            49 => {
+                self.load_picture(82, 3, "map_root.cps", scripts)?;
+                self.map_start(number, true)?;
+            }
             _ => bail!("KID effect {number} is outside the table at 0x44d378"),
         }
         Ok(())
     }
 
     /// `0x4217f0` through the table at `0x44d328`.
-    fn effect_stop(&mut self, group: i32) -> Result<Option<Stop>> {
+    pub(super) fn effect_stop(&mut self, group: i32) -> Result<Option<Stop>> {
         let (flags, variables): (&[i32], &[usize]) = match group {
             // `0x426980`, `0x4269a0`, `0x4269d0`
             0..=2 => (&[0x12f], &[533]),
@@ -2962,9 +2952,7 @@ impl Machine {
                 self.set_var(533, 0);
                 return Ok(Some(Stop::Delay(1)));
             }
-            5 | 10 => bail!(
-                "KID effect group {group} has the empty handler 0x426f60, which never goes on"
-            ),
+            5 | 10 => return Ok(None),
             6 => (&[0x133], &[534]),
             7 => (&[0x134, 0x135], &[532]),
             // `0x426a50`

@@ -1,8 +1,8 @@
 # CrySirror documentation
 
-Start with the [Engine Wiki](wiki/README.md) for a specific engine. Each page
-points to the source and dated validation instead of repeating a project-wide
-coverage table. A registered adapter or bound API is not a tested game.
+Start with the [Engine Wiki](wiki/README.md) for detection rules, games and
+edition-specific compatibility ratings. Each page links to the corresponding
+adapter or reference.
 
 ## Play games
 

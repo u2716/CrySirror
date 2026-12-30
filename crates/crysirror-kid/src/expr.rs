@@ -36,12 +36,14 @@ pub enum Space {
     /// What an address stands for: below zero a thread, whose variables the second
     /// operand counts, else data of a script.
     Remote(i32),
+    /// Like Remote, with the second operand counting bytes (0x2a).
+    ByteOffset(i32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Store {
     pub space: Space,
-    /// The operand of [`Space::Remote`].
+    /// The base of a remote or byte-offset store.
     pub remote: Option<Node>,
     pub address: Node,
     pub op: u8,
@@ -80,7 +82,14 @@ impl Display for Expr {
             Self::Store(store) => {
                 let op = store.op;
                 match &store.remote {
-                    Some(remote) => write!(f, "[2e({remote}, {}) {op:02x}", store.address)?,
+                    Some(remote) => {
+                        let mode = if matches!(store.space, Space::ByteOffset(_)) {
+                            "2a"
+                        } else {
+                            "2e"
+                        };
+                        write!(f, "[{mode}({remote}, {}) {op:02x}", store.address)?
+                    }
                     None => write!(f, "[{:?} {} {op:02x}", store.space, store.address)?,
                 }
                 if let Some(value) = &store.value {
@@ -120,6 +129,7 @@ fn space(op: u8) -> Option<Space> {
         0x28 => Some(Space::Variable),
         0x29 => Some(Space::Flag),
         0x2d => Some(Space::Thread),
+        0x2a => Some(Space::ByteOffset(0)),
         0x2e => Some(Space::Remote(0)),
         _ => None,
     }
@@ -243,8 +253,10 @@ impl Expr {
         items.remove(0);
         let mut target = fold(items)?;
         let remote = match space {
-            Space::Remote(_) if target.len() == 2 => Some(target.remove(0)),
-            Space::Remote(_) => bail!("KID store has {} operands", target.len()),
+            Space::ByteOffset(_) | Space::Remote(_) if target.len() == 2 => Some(target.remove(0)),
+            Space::ByteOffset(_) | Space::Remote(_) => {
+                bail!("KID store has {} operands", target.len())
+            }
             _ => None,
         };
         let single = |mut nodes: Vec<Node>| -> Result<Node> {
@@ -272,6 +284,9 @@ impl Expr {
             Self::Values(nodes) => nodes.iter().map(|node| node.value(memory)).collect(),
             Self::Store(store) => {
                 let space = match &store.remote {
+                    Some(remote) if matches!(store.space, Space::ByteOffset(_)) => {
+                        Space::ByteOffset(remote.value(memory)?)
+                    }
                     Some(remote) => Space::Remote(remote.value(memory)?),
                     None => store.space,
                 };
@@ -354,11 +369,8 @@ impl Node {
             (0x0b, [value]) => Ok(!value),
             (0x2b, [index]) => memory.block(None, *index),
             (0x2c, [slot, index]) => memory.block(Some(*slot), *index),
-            (0x2a, [thread, offset]) if *thread < 0 && offset % 4 == 0 => {
-                memory.load(Space::Remote(*thread), offset / 4)
-            }
+            (0x2a, [base, offset]) => memory.load(Space::ByteOffset(*base), *offset),
             (0x2e, [remote, index]) => memory.load(Space::Remote(*remote), *index),
-            (0x2a, [table, offset]) => memory.number(table.wrapping_add(*offset)),
             (0x2f..=0x32, []) => memory.input(op),
             (_, [a, b]) => binary(op, *a, *b),
             (_, [address]) => {

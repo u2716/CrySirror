@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Environment and blended forward probe inputs for forward programs.
 use super::*;
-use crate::native::{bind::auto, world::Kind};
+use crate::native::{bind::{auto, probes}, world::Kind};
 use crysirror_dotnet::clr::Runtime;
 
 #[derive(Clone, Copy, Debug)]
@@ -58,7 +58,7 @@ impl Blend {
     }
     pub(super) fn binding(self, name: &str) -> Option<i32> {
         match name {
-            "unity_SpecCube0" => self.first.texture,
+            "unity_SpecCube0" | "_GlossyEnvironmentCubeMap" => self.first.texture,
             "unity_SpecCube1" => self.second.texture,
             _ => None,
         }
@@ -122,17 +122,14 @@ impl Reflections {
                 let Kind::Component(c) = &w.obj(id)?.kind else {
                     continue;
                 };
-                if !c.enabled || !w.active_in_hierarchy(c.go) {
+                if !c.enabled || !w.active_in_hierarchy(c.go)
+                    || w.go(c.go)?.scene == crate::native::loader::ASSET_SCENE {
                     continue;
                 }
                 w.world_matrix(w.transform_of(c.go)?)?
             };
             let (f, file) = props::component_fields(e, id)?;
-            let key = match f.int("m_Mode").unwrap_or(0) {
-                0 => "m_BakedTexture",
-                2 => "m_CustomBakedTexture",
-                _ => continue,
-            };
+            let key = probes::texture_slot(f.int("m_Mode").unwrap_or(0))?;
             let Some(ptr) = f.pptr(key).filter(|p| !p.is_null()) else {
                 continue;
             };
@@ -146,14 +143,8 @@ impl Reflections {
             let Some(tex) = e.world()?.try_id(&value) else {
                 continue;
             };
-            let vec = |key: &str, default: Vec3| {
-                f.components(key)
-                    .filter(|v| v.len() >= 3)
-                    .map_or(default, |v| Vec3::from_slice(&v))
-            };
-            let center = transform.transform_point3(vec("m_BoxOffset", Vec3::ZERO));
-            let extent = vec("m_BoxSize", Vec3::splat(10.)).abs() * 0.5;
-            if !center.is_finite() || !extent.is_finite() || extent.min_element() <= 0. {
+            let (center, extent) = probes::bounds(&f, transform)?;
+            if extent.min_element() <= 0. {
                 continue;
             }
             let projection = f.bool("m_BoxProjection").unwrap_or(false).then_some((
@@ -161,11 +152,7 @@ impl Reflections {
                 center - extent,
                 center + extent,
             ));
-            let intensity = f
-                .float("m_IntensityMultiplier")
-                .or_else(|| f.float("m_Intensity"))
-                .unwrap_or(1.)
-                .max(0.) as f32;
+            let intensity = probes::intensity(&f);
             local.push(Local {
                 center,
                 extent,

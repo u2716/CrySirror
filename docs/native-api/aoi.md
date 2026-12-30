@@ -223,7 +223,7 @@ prove the title, which the section above rules out for scripts.
 
 The four items below were closed by 03.4; see
 [the 03.4 section](#opcode-status-034). What remains open is listed on the
-[wiki page](../wiki/engines/aoi.md#known-gaps).
+[adapter notes](../native-api/guides/aoi.md#known-gaps).
 
 - ~~未知: `0x0a` conditional form~~ — resolved: two established forms.
 - ~~未知: `0x38`/`0x39` script-call convention~~ — resolved: `0x4040dc` passes an integer entry index plus a name pointer; `0x39` reopens the caller (`0x401f90` → `0x402334`).

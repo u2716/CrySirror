@@ -20,18 +20,15 @@ anti-aliasing); focus uses one muted accent. Tooltip colours stay per-request
 
 ## Purpose and presentation
 
-Games can request message boxes, auxiliary panels and separate child windows.
-Represent their content and native behavior as owned logical windows. A host
-can present a compatible request as a native OS window or as a window composed
-inside the game view. Mobile hosts must not require desktop-style OS windows.
-This does not replace a game's authored message window, buttons or artwork with
-a generic settings screen.
+[ADR 0108](../adr/0108-native-ui-presentation.md) governs engine calls
+to native UI. Desktop hosts open real OS windows for those requests.
+Mobile and console hosts present them with the built-in UI described here.
+Game-authored windows and controls stay on the game canvas on all platforms
+under [ADR 0103](../adr/0103-game-space-ui.md).
 
-The shared in-game presentation is the proposed baseline across desktop, touch
-and handheld hosts. Optional native desktop presentation is a separate host
-choice with the same logical request/result contract. Arbitrary Win32 controls,
-plugin HWNDs or unknown native window APIs are not automatically supported.
-Map only reviewed engine requests and keep unsupported semantics explicit.
+The same logical request and result apply across presentations. Map only
+reviewed engine requests and keep unsupported semantics explicit. Arbitrary
+Win32 controls and plugin HWNDs require their own integration.
 
 ## Window types
 
@@ -85,7 +82,7 @@ The preview's landscape and dialogue are self-authored placeholders.
 
 | Context | Presentation |
 | --- | --- |
-| Desktop | Floating title-bar windows with clear front/back order. Keyboard and pointer access are equivalent. Optional native OS presentation remains a host decision. |
+| Desktop | Use real OS windows for native requests. Floating in-game windows apply to game-authored UI. Support both keyboard and pointer access. |
 | Phone portrait | Floating windows fit the available width with safe insets; title dragging remains available. Confirmation actions stack vertically with 48 px touch targets. |
 | Phone landscape | Preserve readable content and touch targets while using the wider view; recompute positions instead of scaling the whole desktop UI down. |
 | Handheld | Keep strong focus indication and explicit confirm/back navigation; title-bar movement is keyboard/controller accessible without requiring touch. |

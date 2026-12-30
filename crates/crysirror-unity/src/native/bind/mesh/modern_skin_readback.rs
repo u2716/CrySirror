@@ -10,7 +10,6 @@ use crate::native::{
 use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig, runtime::MethodKey};
 
 const MESH: &str = "UnityEngine.Mesh";
-const CORE: &str = "UnityEngine.CoreModule";
 const MATRIX: &str = "UnityEngine.Matrix4x4";
 const WEIGHT: &str = "UnityEngine.BoneWeight";
 const GET_POSES: &str = "get_bindposes_Injected";
@@ -95,10 +94,7 @@ fn words(vm: &mut Runtime, ty: &TypeHandle, values: &[Value], stride: usize) -> 
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared, capsule: Option<&ArrayCapsule>) {
-    let Some((asm, _)) = vm
-        .assemblies()
-        .find(|(_, a)| a.name == CORE && mono6::verified_linux_core(e, a.module_version_id))
-    else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     super::modern_skin_list::install(vm, e, &[MATRIX, WEIGHT]);
@@ -114,6 +110,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, capsule: Option<&ArrayCapsul
         let Ok(element) = vm.find_type(asm, key_type) else {
             continue;
         };
+        if !super::modern_skin_rig::record_layout(vm, asm, key_type) {
+            continue;
+        }
         let direct = !pinned && e.unity_version == "2023.1.22f1";
         let arity = if direct { 1 } else { 2 };
         let Ok(def) = vm
@@ -139,7 +138,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, capsule: Option<&ArrayCapsul
             };
             let mode = if pinned {
                 let carrier = Pin::for_version(&e.unity_version);
-                if vm.type_name(&ty).ok().as_deref() != Some(carrier.type_name()) {
+                if vm.type_name(&ty).ok().as_deref() != Some(carrier.type_name())
+                    || (e.build_target == Some(19) && !capsule.is_some_and(|c| c.ty == ty))
+                {
                     continue;
                 }
                 keys.push(match carrier {

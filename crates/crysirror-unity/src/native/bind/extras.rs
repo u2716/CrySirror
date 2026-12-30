@@ -15,6 +15,8 @@ use crysirror_dotnet::clr::{Error, Runtime, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+pub(crate) mod lightmaps;
+
 /// Write named fields of the struct an out/ref argument designates.
 pub(crate) fn put_fields(vm: &mut Runtime, out: &Value, values: &[(&str, Value)]) -> R<()> {
     let Value::ByRef(r) = out else { return Err(host("struct output is not a reference")) };
@@ -30,9 +32,20 @@ pub(crate) fn put_fields(vm: &mut Runtime, out: &Value, values: &[(&str, Value)]
             .find(|&t| asm.field(t).is_ok_and(|f| f.name == *name && f.flags & 0x10 == 0))
             .ok_or_else(|| host(format!("struct has no field {name}")))?;
         let field = FieldHandle::new(ty.assembly, token, ty.clone());
-        vm.write_byref(&ManagedByRef::StructField { parent: Box::new(r.clone()), field }, value.clone())?;
+        vm.write_byref(&ManagedByRef::StructField { parent: Box::new(r.clone()), field: field.into() }, value.clone())?;
     }
     Ok(())
+}
+
+/// Overwrite the leading elements of a caller's array; returns how many fit.
+pub(crate) fn fill_array(vm: &mut Runtime, array: &Value, values: Vec<Value>) -> R<i32> {
+    let room = vm.array_values(array)?.len();
+    let count = values.len().min(room);
+    let array = array.as_object()?;
+    for (index, value) in values.into_iter().take(count).enumerate() {
+        vm.write_byref(&ManagedByRef::ArrayElement { array, index }, value)?;
+    }
+    Ok(count as i32)
 }
 
 /// Read a named field of a struct value (or of a byref to one).
@@ -157,42 +170,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[0], v)?;
         Ok(None)
     });
-    // LightmapSettings.lightmaps: kept as the serialized m_Lightmaps list.
-    on(vm, e, "UnityEngine.LightmapSettings", &["set_lightmaps"], 1, true, |e, vm, a| {
-        let items = if a[0].is_null() { Vec::new() } else { vm.array_values(&a[0])? };
-        let mut list = Vec::with_capacity(items.len());
-        for item in items {
-            let mut entry = managed::Fields::default();
-            for (src, dst) in [("m_Light", "m_Lightmap"), ("m_Dir", "m_DirLightmap"), ("m_ShadowMask", "m_ShadowMask")] {
-                let v = if item.is_null() { Value::Null } else { vm.get_field(item.as_object()?, src).unwrap_or(Value::Null) };
-                let id = e.world()?.try_id(&v);
-                props::set_field(&mut entry, dst, managed::Value::PPtr(id.map_or(crate::PPtr::default(), |t| crate::PPtr { file_id: props::INSTANCE_FILE, path_id: i64::from(t) })));
-            }
-            list.push(managed::Value::Struct(entry));
-        }
-        super::auto::store(e, "UnityEngine.LightmapSettings", None, "m_Lightmaps", managed::Value::Array(list))?;
-        Ok(None)
-    });
-    on(vm, e, "UnityEngine.LightmapSettings", &["get_lightmaps"], 0, true, |e, vm, _| {
-        let (f, file) = super::auto::static_fields(e, "UnityEngine.LightmapSettings")?;
-        let entries = match f.get("m_Lightmaps") { Some(managed::Value::Array(v)) => v.clone(), _ => Vec::new() };
-        let ty = e.managed_type(vm, "UnityEngine.LightmapData")?;
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let managed::Value::Struct(entry) = entry else { continue };
-            let obj = vm.new_object(&ty)?;
-            for (src, dst) in [("m_Lightmap", "m_Light"), ("m_DirLightmap", "m_Dir"), ("m_ShadowMask", "m_ShadowMask")] {
-                let v = match entry.get(src) {
-                    Some(managed::Value::PPtr(p)) if p.file_id == props::INSTANCE_FILE => e.world()?.wrapper_opt(Some(p.path_id as i32)),
-                    Some(managed::Value::PPtr(p)) if p.path_id != 0 => match file { Some(file) => crate::native::loader::load_pptr(e, vm, file, *p)?, None => Value::Null },
-                    _ => Value::Null,
-                };
-                let _ = vm.set_field(obj, dst, v);
-            }
-            out.push(Value::Object(obj));
-        }
-        Ok(Some(Value::Object(vm.new_array(ty, out)?)))
-    });
+    lightmaps::install(vm, e);
     // ---- XR: no device in the standalone player ----
     const XRS: &str = "UnityEngine.XR.XRSettings";
     on(vm, e, XRS, &["get_enabled"], 0, true, |_, _, _| Ok(boolean(false)));
@@ -414,7 +392,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, "UnityEngine.U2D.SpriteAtlas", &["CanBindTo"], 1, false, |e, vm, a| {
-        let (Some(atlas), Some(sprite)) = (e.world()?.try_id(&a[0]), e.world()?.try_id(&a[1])) else { return Ok(boolean(false)) };
+        let ids = { let w = e.world()?; (w.try_id(&a[0]), w.try_id(&a[1])) };
+        let (Some(atlas), Some(sprite)) = ids else { return Ok(boolean(false)) };
         let (af, _) = props::component_fields(e, atlas)?;
         let tag = match props::field(&af, "m_Tag") { Some(managed::Value::String(t)) => t.clone(), _ => return Ok(boolean(false)) };
         let (sf, _) = props::component_fields(e, sprite)?;
@@ -455,4 +434,52 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     let _ = |_: &Engine| ();
+}
+
+#[test]
+#[ignore = "requires installed original Mono UnityEngine modules"]
+fn original_lightmap_texture_references() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use std::{env, fs, path::PathBuf};
+    let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    for name in ["mscorlib", "netstandard", "UnityEngine.ScriptingModule"] {
+        let file = dir.join(format!("{name}.dll"));
+        if file.is_file() { vm.load_assembly(&fs::read(file)?)?; }
+    }
+    let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine_for_target(&version, [800, 600], Some(24));
+    bind::install(&mut vm, &e);
+    let data = vm.find_type(asm, "UnityEngine.LightmapData")?;
+    let texture = vm.find_type(asm, "UnityEngine.Texture2D")?;
+    let entry = vm.new_object(&data)?;
+    let _root = vm.root(entry)?;
+    let mut expected = Vec::new();
+    for name in ["lightmapColor", "lightmapDir", "shadowMask"] {
+        let tex = vm.new_object(&texture)?;
+        bind::material::new_asset(&e, &mut vm, tex, bind::material::CLASS_TEXTURE_2D,
+            name, Default::default())?;
+        let setter = vm.find_method(asm, "UnityEngine.LightmapData", &format!("set_{name}"), 1)?;
+        let getter = vm.find_method(asm, "UnityEngine.LightmapData", &format!("get_{name}"), 0)?;
+        vm.invoke(setter, &[Value::Object(entry), Value::Object(tex)])?;
+        expected.push((getter, Value::Object(tex)));
+    }
+    let set = vm.find_method(asm, "UnityEngine.LightmapSettings", "set_lightmaps", 1)?;
+    let get = vm.find_method(asm, "UnityEngine.LightmapSettings", "get_lightmaps", 0)?;
+    let array = vm.new_array(data.clone(), vec![Value::Object(entry)])?;
+    vm.invoke(set.clone(), &[Value::Object(array)])?;
+    let out = vm.invoke(get.clone(), &[])?.unwrap();
+    let _out_root = vm.root(out.as_object()?)?;
+    let rows = vm.array_values(&out)?;
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0], Value::Object(entry));
+    for (getter, tex) in expected {
+        assert_eq!(vm.invoke(getter, &rows)?, Some(tex));
+    }
+    let empty = vm.new_array(data, vec![])?;
+    vm.invoke(set, &[Value::Object(empty)])?;
+    let cleared = vm.invoke(get, &[])?.unwrap();
+    assert!(vm.array_values(&cleared)?.is_empty());
+    Ok(())
 }

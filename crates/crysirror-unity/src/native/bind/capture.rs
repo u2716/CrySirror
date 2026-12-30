@@ -120,7 +120,18 @@ fn capture_texture(
 pub(super) fn install(vm: &mut Runtime, e: &crate::native::Shared) {
     const TY: &str = "UnityEngine.ScreenCapture";
     const NAME: &str = "CaptureScreenshotAsTexture";
-    if e.unity_version == "2017.4.24f1" {
+    use crysirror_dotnet::clr::metadata::TypeSig;
+    // 2018.1 still exposes the one-parameter InternalCall. Later
+    // assemblies have a managed overload that selects the stereo mode.
+    let mono_capture = e.unity_version == "2018.1.9f2" && vm.assemblies().any(|(id, asm)| {
+        asm.name == "UnityEngine.ScreenCaptureModule"
+            && vm.find_method(id, TY, NAME, 1).and_then(|h| asm.method(h.token)).is_ok_and(|m| {
+                let TypeSig::Class(token) = m.signature.return_type else { return false };
+                asm.type_name(token).ok().as_deref() == Some("UnityEngine.Texture2D")
+                    && super::matches_static_icall(m, &[TypeSig::I4], &TypeSig::Class(token))
+            })
+    });
+    if e.unity_version == "2017.4.24f1" || mono_capture {
         // EC 2017.4.24f1 registers the one-argument native callback at
         // RVA 0xb4cb80. The capture at 0x9af280 scales only when superSize > 1.
         super::on(vm, e, TY, &[NAME], 1, true, |e, vm, a| {
@@ -142,16 +153,32 @@ pub(super) fn install(vm: &mut Runtime, e: &crate::native::Shared) {
 #[test]
 #[ignore = "requires the original EC 2017.4.24f1 modules in UNITY_MODULES_2017"]
 fn installed_ec_capture_screenshot_as_texture() -> anyhow::Result<()> {
-    use crysirror_dotnet::clr::Value;
     let Ok(dir) = std::env::var("UNITY_MODULES_2017") else {
         anyhow::bail!("set UNITY_MODULES_2017 to the original EC Managed folder");
     };
     let dir = std::path::Path::new(&dir);
+    check_mono_capture_texture(dir, "2017.4.24f1")
+}
+
+#[test]
+#[ignore = "requires original 2018.1 Win64 ScreenCaptureModule and CoreModule"]
+fn original_mono_single_argument_screen_capture() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    assert_eq!(version, "2018.1.9f2");
+    check_mono_capture_texture(&dir, &version)
+}
+
+#[cfg(test)]
+fn check_mono_capture_texture(dir: &std::path::Path, version: &str) -> anyhow::Result<()> {
+    use crysirror_dotnet::clr::Value;
     let mut vm = Runtime::with_game_config(Default::default());
-    vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
+    if dir.join("mscorlib.dll").is_file() {
+        vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
+    }
     vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
     let screen = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.ScreenCaptureModule.dll"))?)?;
-    let e = crate::native::session::empty_engine("2017.4.24f1", [2, 1]);
+    let e = crate::native::session::empty_engine_for_target(version, [2, 1], Some(19));
     install(&mut vm, &e);
     let h = vm.find_method(screen, "UnityEngine.ScreenCapture", "CaptureScreenshotAsTexture", 1)?;
     assert!(matches!(vm.invoke(h.clone(), &[Value::I32(1)])?, Some(Value::Null)));

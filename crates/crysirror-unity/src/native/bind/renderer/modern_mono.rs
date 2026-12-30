@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exact Renderer base-class calls for the surveyed standalone Linux Mono
-//! modules. Reuse state consumed by the existing renderer; do not publish
-//! properties that only store a value without affecting a supported path.
-use super::super::{matches_static_icall, props};
+//! Renderer instance calls and checked native-pointer wrappers share
+//! component state with culling and shadow submission.
+use super::super::{matches_static_icall, native_entry, on, props};
 use crate::managed::Value as FieldValue;
 use crate::native::{
     Engine, R, Shared, host,
@@ -97,6 +96,7 @@ enum Property {
     ForceRenderingOff,
     ReceiveShadows,
     ShadowCastingMode,
+    ForceMeshLod,
 }
 
 impl Property {
@@ -107,6 +107,7 @@ impl Property {
             Self::ForceRenderingOff => "get_forceRenderingOff_Injected",
             Self::ReceiveShadows => "get_receiveShadows_Injected",
             Self::ShadowCastingMode => "get_shadowCastingMode_Injected",
+            Self::ForceMeshLod => "get_forceMeshLod_Injected",
         }
     }
 
@@ -117,12 +118,16 @@ impl Property {
             Self::ForceRenderingOff => "set_forceRenderingOff_Injected",
             Self::ReceiveShadows => "set_receiveShadows_Injected",
             Self::ShadowCastingMode => "set_shadowCastingMode_Injected",
+            Self::ForceMeshLod => "set_forceMeshLod_Injected",
         })
     }
 
     fn get(self, e: &Engine, id: i32) -> R<Option<Value>> {
         match self {
             Self::Visible => Ok(boolean(super::is_visible(e, id)?)),
+            Self::ForceMeshLod => Ok(Some(Value::I32(props::with_fields(e, id, |f, _| {
+                i32::from(f.int("m_ForceMeshLod").unwrap_or(-1) as i16)
+            })?))),
             Self::Enabled => {
                 let w = e.world()?;
                 let Kind::Component(c) = &w.obj(id)?.kind else {
@@ -173,6 +178,12 @@ impl Property {
                     props::set_field(f, "m_CastShadows", FieldValue::Int(i64::from(mode)));
                 })?;
             }
+            Self::ForceMeshLod => {
+                let level = value.as_i32()? as i16;
+                props::update_fields(e, id, |f| {
+                    props::set_field(f, "m_ForceMeshLod", FieldValue::Int(i64::from(level)));
+                })?;
+            }
             Self::Visible => return Err(host("Renderer.isVisible is read-only")),
         }
         Ok(None)
@@ -216,22 +227,121 @@ fn profile(e: &Engine, mvid: [u8; 16]) -> bool {
         && PROFILE_MVIDS.contains(&(e.unity_version.as_str(), mvid))
 }
 
+// Linux 6000.7 Renderer +0x30, virtual slot +0x40. Only the MeshRenderer
+// implementation reads the live MeshFilter mesh (+0x1d8) when the static
+// submesh count (+0xf2) is nonzero. The batch root is a transform, not the id.
+fn install_batch_id(vm: &mut Runtime, e: &Shared, renderer: &TypeHandle) {
+    const KEY: &str = "get_staticBatchIndex_Injected";
+    if !matches!(e.unity_version.as_str(), "6000.6.12f1" | "6000.7.0f1") {
+        return;
+    }
+    let asm = renderer.assembly;
+    let Ok(entity) = vm.find_type(asm, "UnityEngine.EntityId") else {
+        return;
+    };
+    let out = TypeSig::ByRef(Box::new(TypeSig::ValueType(entity.token)));
+    if !vm
+        .find_method(asm, OWNER, KEY, 2)
+        .and_then(|h| vm.assembly(asm)?.method(h.token))
+        .is_ok_and(|m| {
+            m.owner == renderer.token && matches_static_icall(m, &[TypeSig::I, out], &TypeSig::Void)
+        })
+        || vm.has_any_binding(OWNER, KEY, 2, true)
+    {
+        return;
+    }
+    let e = e.clone();
+    let renderer = renderer.clone();
+    vm.bind(
+        MethodKey::new(
+            OWNER,
+            KEY,
+            &["System.IntPtr", "UnityEngine.EntityId&"],
+            true,
+        ),
+        move |vm, a| {
+            let [raw, dest @ Value::ByRef(slot)] = a else {
+                return Err(host("Renderer.staticBatchIndex expects an EntityId output"));
+            };
+            let id = receiver(&e, vm, &renderer, raw)?;
+            if !props::mono6::valid_reference(vm, dest, Some(&entity))? {
+                return Err(host("Renderer.staticBatchIndex invalid EntityId output"));
+            }
+            let mesh_renderer = e.world()?.obj(id)?.class == 23;
+            let batch = if mesh_renderer
+                && props::with_fields(&e, id, |fields, _| {
+                    super::static_batch_range(fields).is_some()
+                })?
+                && let Some(mesh) = super::renderer_mesh(&e, vm, id)?
+            {
+                e.world()?.instance_id(mesh)?
+            } else {
+                0
+            };
+            let value = super::super::entity_ids::encode(vm, &entity, batch)?;
+            vm.write_byref(slot, value)?;
+            Ok(None)
+        },
+    );
+}
+
+// Direct instance calls pass the managed wrapper, not m_CachedPtr.
+// Check the actual signatures independently: stripping can leave just
+// one accessor. Never replace a managed setter that calls an injected API.
+fn install_instance_properties(vm: &mut Runtime, e: &Shared) {
+    let Ok(renderer) = e.managed_type(vm, OWNER) else { return };
+    let asm = renderer.assembly;
+    for property in [
+        Property::Enabled,
+        Property::ForceRenderingOff,
+        Property::ReceiveShadows,
+        Property::ShadowCastingMode,
+    ] {
+        let ty = match property {
+            Property::ShadowCastingMode => {
+                let Ok(mode) = vm.find_type(asm, SHADOW_MODE) else { continue };
+                TypeSig::ValueType(mode.token)
+            }
+            _ => TypeSig::Bool,
+        };
+        let getter = property.getter().strip_suffix("_Injected").unwrap();
+        if native_entry(vm, asm, OWNER, getter, 0).is_some_and(|s| s.has_this && s.return_type == ty) {
+            on(vm, e, OWNER, &[getter], 0, false, move |e, _, a| {
+                let id = e.world()?.id(&a[0])?;
+                property.get(e, id)
+            });
+        }
+        let Some(setter) = property.setter().and_then(|s| s.strip_suffix("_Injected")) else { continue };
+        if native_entry(vm, asm, OWNER, setter, 1).is_some_and(|s| {
+            s.has_this && s.return_type == TypeSig::Void && s.params == [ty]
+        }) {
+            on(vm, e, OWNER, &[setter], 1, false, move |e, _, a| {
+                let id = e.world()?.id(&a[0])?;
+                property.set(e, id, &a[1])
+            });
+        }
+    }
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    if super::super::props::mono6::conflicting_core_target(vm, e) {
+        return;
+    }
+    install_instance_properties(vm, e);
     let Some((asm, mvid)) = vm
         .assemblies()
         .find_map(|(i, a)| (a.name == CORE).then_some((i, a.module_version_id)))
     else {
         return;
     };
-    if !profile(e, mvid) {
-        return;
-    }
     let Ok(renderer) = vm.find_type(asm, OWNER) else {
         return;
     };
-    let Ok(enum_ty) = vm.find_type(asm, SHADOW_MODE) else {
-        return;
-    };
+    // The static batch index implementation depends on the native
+    // player. Scalar wrappers below depend only on their exact ABI.
+    if profile(e, mvid) {
+        install_batch_id(vm, e, &renderer);
+    }
 
     for property in [
         Property::Enabled,
@@ -239,43 +349,39 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Property::ForceRenderingOff,
         Property::ReceiveShadows,
         Property::ShadowCastingMode,
+        Property::ForceMeshLod,
     ] {
         let (ty, name) = match property {
-            Property::ShadowCastingMode => (TypeSig::ValueType(enum_ty.token), SHADOW_MODE),
+            Property::ShadowCastingMode => {
+                let Ok(enum_ty) = vm.find_type(asm, SHADOW_MODE) else { continue };
+                (TypeSig::ValueType(enum_ty.token), SHADOW_MODE)
+            }
+            Property::ForceMeshLod => (TypeSig::I2, "System.Int16"),
             _ => (TypeSig::Bool, "System.Boolean"),
         };
         let key = |name: &str, parameters: &[TypeSig], ret: &TypeSig, names: &[&str]| {
             let method = vm.find_method(asm, OWNER, name, parameters.len()).ok()?;
             let def = vm.assembly(asm).ok()?.method(method.token).ok()?;
-            if !matches_static_icall(def, parameters, ret) {
+            if def.owner != renderer.token || !matches_static_icall(def, parameters, ret)
+                || vm.has_any_binding(OWNER, name, parameters.len(), true)
+            {
                 return None;
             }
             Some(MethodKey::new(OWNER, name, names, true))
         };
-        let Some(getter) = key(property.getter(), &[TypeSig::I], &ty, &["System.IntPtr"]) else {
-            continue;
-        };
-        let setter = match property.setter() {
-            Some(method) => {
-                let Some(key) = key(
-                    method,
-                    &[TypeSig::I, ty],
-                    &TypeSig::Void,
-                    &["System.IntPtr", name],
-                ) else {
-                    continue;
-                };
-                Some(key)
-            }
-            None => None,
-        };
-        let (engine, owner) = (e.clone(), renderer.clone());
-        vm.bind(getter, move |vm, args| {
-            let [arg] = args else {
-                return Err(host("bad Renderer getter arguments"));
-            };
-            property.get(&engine, receiver(&engine, vm, &owner, arg)?)
+        let getter = key(property.getter(), &[TypeSig::I], &ty, &["System.IntPtr"]);
+        let setter = property.setter().and_then(|method| {
+            key(method, &[TypeSig::I, ty], &TypeSig::Void, &["System.IntPtr", name])
         });
+        if let Some(getter) = getter {
+            let (engine, owner) = (e.clone(), renderer.clone());
+            vm.bind(getter, move |vm, args| {
+                let [arg] = args else {
+                    return Err(host("bad Renderer getter arguments"));
+                };
+                property.get(&engine, receiver(&engine, vm, &owner, arg)?)
+            });
+        }
         if let Some(setter) = setter {
             let (engine, owner) = (e.clone(), renderer.clone());
             vm.bind(setter, move |vm, args| {
@@ -299,6 +405,59 @@ mod reference_tests {
     };
     use anyhow::Context;
     use std::{env, fs, path::PathBuf};
+
+    #[test]
+    #[ignore = "requires original Mono CoreModule with Renderer calls"]
+    fn installed_renderer_accessors_match_live_state() -> anyhow::Result<()> {
+        let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+        let version = env::var("UNITY_FRAMEWORK_VERSION")?;
+        let mut vm = Runtime::with_game_config(Default::default());
+        let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+        let e = session::empty_engine(&version, [320, 180]);
+        bind::install(&mut vm, &e);
+        let scene = e.world()?.new_scene("Renderer", "Renderer.unity", 0);
+        e.world()?.active_scene = scene;
+        let go = core::create_game_object(&e, &mut vm, None, "New renderer", false)?;
+        let ty = vm.find_type(asm, "UnityEngine.MeshRenderer")?;
+        let id = core::add_component(&e, &mut vm, go, &ty)?;
+        let wrapper = e.world()?.wrapper(id)?;
+        let get = |vm: &mut Runtime, name: &str| -> anyhow::Result<i32> {
+            let method = vm.find_method(asm, OWNER, &format!("get_{name}"), 0)?;
+            if vm.assembly(asm)?.method(method.token)?.body.is_some() {
+                assert!(!vm.has_any_binding(OWNER, &format!("get_{name}"), 0, false));
+            }
+            Ok(vm.invoke(method, std::slice::from_ref(&wrapper))?.context("result")?.as_i32()?)
+        };
+        let set = |vm: &mut Runtime, name: &str, value: i32| -> anyhow::Result<()> {
+            let method = vm.find_method(asm, OWNER, &format!("set_{name}"), 1)?;
+            assert_eq!(vm.invoke(method, &[wrapper.clone(), Value::I32(value)])?, None);
+            Ok(())
+        };
+        assert_eq!(get(&mut vm, "enabled")?, 1);
+        assert_eq!(get(&mut vm, "receiveShadows")?, 1);
+        assert_eq!(get(&mut vm, "shadowCastingMode")?, 1);
+        assert_eq!(static_world::candidates(&e)?, [(id, 0)]);
+        set(&mut vm, "enabled", 0)?;
+        assert_eq!(get(&mut vm, "enabled")?, 0);
+        assert!(matches!(&e.world()?.obj(id)?.kind, Kind::Component(c) if !c.enabled));
+        assert!(static_world::candidates(&e)?.is_empty());
+        set(&mut vm, "enabled", 1)?;
+        if vm.find_method(asm, OWNER, "get_forceRenderingOff", 0).is_ok() {
+            set(&mut vm, "forceRenderingOff", 1)?;
+            assert_eq!(get(&mut vm, "enabled")?, 1);
+            assert_eq!(get(&mut vm, "forceRenderingOff")?, 1);
+            assert!(static_world::candidates(&e)?.is_empty());
+            set(&mut vm, "forceRenderingOff", 0)?;
+        }
+        assert_eq!(static_world::candidates(&e)?, [(id, 0)]);
+        set(&mut vm, "receiveShadows", 0)?;
+        set(&mut vm, "shadowCastingMode", 3)?;
+        let (f, _) = props::component_fields(&e, id)?;
+        assert_eq!(f.bool("m_ReceiveShadows"), Some(false));
+        assert_eq!(f.int("m_CastShadows"), Some(3));
+        assert_eq!(get(&mut vm, "shadowCastingMode")?, 3);
+        Ok(())
+    }
 
     #[test]
     fn renderer_profile_never_accepts_wrong_build_or_module() {
@@ -382,6 +541,67 @@ mod reference_tests {
         e.gfx()?.visible_world.remove(&mesh);
         assert_eq!(get(&mut vm, &wrapper, "isVisible")?, 0);
 
+        if vm.find_method(asm, OWNER, "get_forceMeshLod", 0).is_ok() {
+            assert_eq!(get(&mut vm, &wrapper, "forceMeshLod")?, -1);
+            set(&mut vm, &wrapper, "forceMeshLod", 2)?;
+            assert_eq!(get(&mut vm, &wrapper, "forceMeshLod")?, 2);
+            assert_eq!(get(&mut vm, &skinned, "forceMeshLod")?, -1);
+            let (f, _) = props::component_fields(&e, mesh)?;
+            assert_eq!(static_world::mesh_level(&f, 3), 2);
+            set(&mut vm, &wrapper, "forceMeshLod", -1)?;
+            let (f, _) = props::component_fields(&e, mesh)?;
+            assert_eq!(static_world::mesh_level(&f, 3), 0);
+        }
+        if matches!(version.as_str(), "6000.6.12f1" | "6000.7.0f1") {
+            let info = vm.find_method(asm, OWNER, "SetStaticBatchInfo", 2)?;
+            let index = vm.find_method(asm, OWNER, "get_staticBatchIndex", 0)?;
+            let filter_ty = vm.find_type(asm, "UnityEngine.MeshFilter")?;
+            let filter = core::add_component(&e, &mut vm, mesh_go, &filter_ty)?;
+            let filter = e.world()?.wrapper(filter)?;
+            let setter = vm.find_method(asm, "UnityEngine.MeshFilter", "set_sharedMesh", 1)?;
+            let read = |vm: &mut Runtime, renderer: &Value| -> anyhow::Result<i32> {
+                let result = vm
+                    .invoke(index.clone(), std::slice::from_ref(renderer))?
+                    .context("staticBatchIndex")?;
+                assert!(matches!(&result, Value::Struct(_)));
+                Ok(bind::entity_ids::decode(vm, &result)?)
+            };
+            let set_range = |vm: &mut Runtime, renderer: &Value, n: i32| {
+                vm.invoke(
+                    info.clone(),
+                    &[renderer.clone(), Value::I32(7), Value::I32(n)],
+                )
+            };
+            set_range(&mut vm, &wrapper, 1)?;
+            assert_eq!(read(&mut vm, &wrapper)?, 0);
+            let mt = vm.find_type(asm, "UnityEngine.Mesh")?;
+            let ctor = vm.find_method(asm, "UnityEngine.Mesh", ".ctor", 0)?;
+            let mut last = 0;
+            for _ in 0..2 {
+                let m = Value::Object(vm.new_object(&mt)?);
+                vm.invoke(ctor.clone(), std::slice::from_ref(&m))?;
+                let id = e.world()?.id(&m)?;
+                let entity = e.world()?.instance_id(id)?;
+                assert_ne!(entity, last);
+                last = entity;
+                vm.invoke(setter.clone(), &[filter.clone(), m])?;
+                assert_eq!(read(&mut vm, &wrapper)?, entity);
+                for count in [0, 65536] {
+                    set_range(&mut vm, &wrapper, count)?;
+                    assert_eq!(read(&mut vm, &wrapper)?, 0);
+                }
+                set_range(&mut vm, &wrapper, 65537)?;
+                assert_eq!(read(&mut vm, &wrapper)?, entity);
+                let (fields, _) = props::component_fields(&e, mesh)?;
+                assert_eq!(super::super::static_batch_range(&fields), Some((7, 1)));
+            }
+            set_range(&mut vm, &skinned, 1)?;
+            assert_eq!(read(&mut vm, &skinned)?, 0);
+            vm.invoke(setter, &[filter, Value::Null])?;
+            assert_eq!(read(&mut vm, &wrapper)?, 0);
+            set_range(&mut vm, &wrapper, 0)?;
+            set_range(&mut vm, &skinned, 0)?;
+        }
         for mode in [2, 3, 0, 1] {
             set(&mut vm, &wrapper, "shadowCastingMode", mode)?;
             assert_eq!(get(&mut vm, &wrapper, "shadowCastingMode")?, mode);

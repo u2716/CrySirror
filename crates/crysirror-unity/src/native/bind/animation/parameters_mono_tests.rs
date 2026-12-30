@@ -197,14 +197,15 @@ fn unity_mono_animator_param_ownership_and_real_pose() -> Result<()> {
     ] {
         assert!(vm.has_any_binding(OWNER, leaf, 2, true), "{leaf}");
     }
-    for leaf in [
-        "SetFloatIDDamp_Injected",
-        "GetParameterInternal_Injected",
-        "IsParameterControlledByCurveID_Injected",
+    for (leaf, count) in [
+        ("SetFloatIDDamp_Injected", 5),
+        ("SetFloatStringDamp_Injected", 5),
+        ("IsParameterControlledByCurveID_Injected", 2),
+        ("IsParameterControlledByCurveString_Injected", 2),
     ] {
-        let count = if leaf.contains("Damp") { 5 } else { 2 };
-        assert!(!vm.has_any_binding(OWNER, leaf, count, true), "{leaf}");
+        assert!(vm.has_any_binding(OWNER, leaf, count, true), "{leaf}");
     }
+    assert!(!vm.has_any_binding(OWNER, "GetParameterInternal_Injected", 2, true));
     let get = vm.find_method(asm, OWNER, "GetFloatID_Injected", 2)?;
     let get_name = vm.find_method(asm, OWNER, "GetFloatString_Injected", 2)?;
     let trigger = vm.find_method(asm, OWNER, "SetTriggerID_Injected", 2)?;
@@ -287,5 +288,193 @@ fn unity_mono_animator_param_ownership_and_real_pose() -> Result<()> {
     println!(
         "{version}: original mounted asset consumes typed Animator params; actual Transform clips 1→3→7, independent Controller owner stays 1; wrong target/type and stale receiver refused"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires original Animator injected ABI modules in UNITY_FRAMEWORK_DIR"]
+fn installed_animator_parameter_abi_and_curves() -> Result<()> {
+    use crate::{ObjectInfo, SerializedFile};
+    let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    for module in [
+        "SharedInternals",
+        "ManagedKernel",
+        "Scripting",
+        "Core",
+        "Animation",
+    ] {
+        let p = dir.join(format!("UnityEngine.{module}Module.dll"));
+        if p.is_file() {
+            vm.load_assembly(&std::fs::read(p)?)?;
+        }
+    }
+    let e = session::empty_engine(&version, [64, 64]);
+    let asm = verified(&vm, &e).context("Animation module")?;
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Test", "Test.unity", 0);
+    e.world()?.active_scene = scene;
+    e.world()?.scene_mut(scene).unwrap().loaded = true;
+    let ty = vm.find_type(asm, OWNER)?;
+    let go = create_game_object(&e, &mut vm, None, "Motion", false)?;
+    let id = add_component(&e, &mut vm, go, &ty)?;
+    // Supply a decoded controller in the same file cache that prepare uses.
+    let object = ObjectInfo {
+        path_id: 1,
+        offset: 0,
+        size: 0,
+        type_id: 91,
+        class_id: 91,
+        type_index: None,
+    };
+    let file = SerializedFile {
+        unity_version: version,
+        platform: 0,
+        format: 17,
+        big_endian: false,
+        types: vec![],
+        ref_types: vec![],
+        objects: vec![object],
+        externals: vec![],
+        by_path: HashMap::from([(1, 0)]),
+        external_guids: vec![],
+        source: crysirror_resource::io::memory(Vec::new()),
+    };
+    let index = e
+        .files()?
+        .register_content("motion".into(), file, vec![], HashMap::new());
+    e.animators()?.controllers.insert(
+        Source {
+            file: index,
+            path_id: 1,
+        },
+        Ok(Arc::new(
+            crate::native::bind::animation::blend::curve_motion()?,
+        )),
+    );
+    {
+        let mut w = e.world()?;
+        let ObjectKind::Component(c) = &mut w.obj_mut(id)?.kind else {
+            unreachable!()
+        };
+        c.file = Some(index);
+        c.fields.0.push((
+            "m_Controller".into(),
+            managed::Value::PPtr(PPtr {
+                file_id: 0,
+                path_id: 1,
+            }),
+        ));
+    }
+    let mut call = |name: &str, args: &[Value]| -> Result<_> {
+        let method = vm.find_method(asm, OWNER, name, args.len())?;
+        Ok(vm.invoke(method, args).with_context(|| name.to_owned())?)
+    };
+    let get = "GetFloatID_Injected";
+    let damp = "SetFloatIDDamp_Injected";
+    let curve = "IsParameterControlledByCurveID_Injected";
+    assert_eq!(
+        call(curve, &[ptr(id), id_param("amplitude")])?,
+        Some(Value::I32(1))
+    );
+    assert_eq!(
+        call(curve, &[ptr(id), id_param("mix")])?,
+        Some(Value::I32(0))
+    );
+    assert_eq!(call(curve, &[ptr(id), Value::I32(0)])?, Some(Value::I32(0)));
+    assert!(call(get, &[ptr(go), id_param("mix")]).is_err());
+    assert_eq!(
+        call(get, &[ptr(id), id_param("mix")])?,
+        Some(Value::F32(0.25))
+    );
+    call(
+        damp,
+        &[
+            ptr(id),
+            id_param("mix"),
+            Value::F32(1.),
+            Value::F32(0.5),
+            Value::F32(-0.25),
+        ],
+    )?;
+    assert_eq!(
+        call(get, &[ptr(id), id_param("mix")])?,
+        Some(Value::F32(0.5))
+    );
+    call("set_speed_Injected", &[ptr(id), Value::F32(1.5)])?;
+    assert_eq!(
+        call("get_speed_Injected", &[ptr(id)])?,
+        Some(Value::F32(1.5))
+    );
+    assert_eq!(
+        call("get_layerCount_Injected", &[ptr(id)])?,
+        Some(Value::I32(1))
+    );
+    call(
+        "Play_Injected",
+        &[ptr(id), Value::I32(1), Value::I32(0), Value::F32(0.)],
+    )?;
+    call("Update_Injected", &[ptr(id), Value::F32(0.25)])?;
+    assert_eq!(
+        call(get, &[ptr(id), id_param("amplitude")])?,
+        Some(Value::F32(6.))
+    );
+    let count = "GetAnimatorClipInfoCount_Injected";
+    assert_eq!(
+        call(count, &[ptr(id), Value::I32(0), Value::I32(1)])?,
+        Some(Value::I32(2))
+    );
+    call(
+        "SetFloatID_Injected",
+        &[ptr(id), id_param("mix"), Value::F32(1.)],
+    )?;
+    assert_eq!(
+        call(count, &[ptr(id), Value::I32(0), Value::I32(1)])?,
+        Some(Value::I32(1))
+    );
+    let wrapper = e.world()?.wrapper(id)?;
+    let method = vm.find_method(asm, OWNER, "GetLayerName", 1)?;
+    let layer = vm
+        .invoke(method, &[wrapper.clone(), Value::I32(0)])?
+        .context("layer name")?;
+    assert_eq!(crate::native::text(&vm, &layer)?, "Motion 雪");
+    let string_method = |name: &str, argc: usize| -> Result<_> {
+        let module = vm.assembly(asm)?;
+        let token = module
+            .type_def(ty.token)?
+            .methods
+            .iter()
+            .copied()
+            .find(|t| {
+                module.method(*t).is_ok_and(|m| {
+                    m.name == name
+                        && m.signature.params.len() == argc
+                        && m.signature.params.first() == Some(&TypeSig::String)
+                })
+            })
+            .context("public string overload")?;
+        Ok(crysirror_dotnet::clr::MethodHandle::new(asm, token))
+    };
+    let set = string_method("SetFloat", 4)?;
+    let curve = string_method("IsParameterControlledByCurve", 1)?;
+    let mix = Value::Object(vm.string("mix")?);
+    vm.invoke(
+        set,
+        &[
+            wrapper.clone(),
+            mix,
+            Value::F32(0.),
+            Value::F32(0.25),
+            Value::F32(0.25),
+        ],
+    )?;
+    let method = vm.find_method(asm, OWNER, get, 2)?;
+    assert_eq!(
+        vm.invoke(method, &[ptr(id), id_param("mix")])?,
+        Some(Value::F32(0.5))
+    );
+    let name = Value::Object(vm.string("amplitude")?);
+    assert_eq!(vm.invoke(curve, &[wrapper, name])?, Some(Value::I32(1)));
     Ok(())
 }

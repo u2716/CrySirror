@@ -254,6 +254,10 @@ impl DecoderRegistry {
         self.formats.insert(id, format);
         Ok(())
     }
+    /// Borrow the registered plugin for identity checks across registry clones.
+    pub fn format_handle(&self, id: &str) -> Option<&Arc<dyn ImageFormat>> {
+        self.formats.get(id)
+    }
     pub fn format_ids(&self) -> Vec<&'static str> {
         self.formats.keys().copied().collect()
     }

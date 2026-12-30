@@ -2518,8 +2518,9 @@ struct Vc1MvData {
     has_coeffs: bool,
 }
 
+/// DC step for VC-1 intra blocks at the decoded picture quantizer.
 #[inline(always)]
-fn vc1_dc_scale(q: i32) -> i32 {
+pub fn vc1_dc_scale(q: i32) -> i32 {
     const T: [i32; 32] = [
         0, 2, 4, 8, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18,
         18, 19, 19, 20, 20, 21, 21,
@@ -3081,6 +3082,8 @@ pub struct MacroblockDecoder {
     wmv2_cbpc: VlcTable,
     /// WMV2 reference frame (single-reference; no B-frame support)
     wmv2_ref: Option<YuvFrame>,
+    /// Level and direction replacing the next intra DC prediction (WMV1).
+    wmv1_dc: Option<(i32, i32)>,
     // ── WMV2/MSMPEG4 (upstream-aligned) VLCs / state ─────────────────────────
     wmv2_mb_i_vlc: VlcTree,
     wmv2_dc_vlc: [[VlcTree; 2]; 2], // [dc_table_index][is_chroma]
@@ -3236,6 +3239,7 @@ impl MacroblockDecoder {
             wmv2_cbpy: wmv2_cbpy_vlc(),
             wmv2_cbpc: wmv2_cbpc_p_vlc(),
             wmv2_ref: None,
+            wmv1_dc: None,
 
             // upstream-aligned WMV2/MSMPEG4 state
             wmv2_mb_i_vlc,
@@ -6008,7 +6012,7 @@ impl MacroblockDecoder {
 // These tables match the conventional MPEG-4 Part 2 DC scale tables.
 // (They are also used by MSMPEG4/WMV1-family decoders.)
 #[inline(always)]
-fn wmv2_dc_scale(pquant: i32, is_luma: bool) -> i32 {
+pub fn wmv2_dc_scale(pquant: i32, is_luma: bool) -> i32 {
     // upstream: ff_wmv1_y_dc_scale_table / ff_wmv1_c_dc_scale_table (used for WMV1/WMV2).
     const Y: [i32; 32] = [
         0, 8, 8, 8, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18,
@@ -6526,10 +6530,13 @@ impl MacroblockDecoder {
 
         // DC diff VLC + sign, predictor in DC level domain.
         let diff = self.wmv2_decode_dc_diff(br, !is_luma);
-        let (pred_level, dir) = self.wmv2_dc_pred.predict(mb_row, mb_col, blk, dc_scale);
+        let forced = self.wmv1_dc.take();
+        let (pred_level, dir) =
+            forced.unwrap_or_else(|| self.wmv2_dc_pred.predict(mb_row, mb_col, blk, dc_scale));
         let level = pred_level + diff;
         self.wmv2_dc_pred
             .store(mb_row, mb_col, blk, level * dc_scale);
+        let level = if forced.is_some() { level.max(0) } else { level };
 
         let mut block = [0i16; 64];
         block[0] = level as i16;
@@ -7420,3 +7427,6 @@ impl MacroblockDecoder {
         Ok(())
     }
 }
+
+#[path = "wmv1.rs"]
+pub mod wmv1;

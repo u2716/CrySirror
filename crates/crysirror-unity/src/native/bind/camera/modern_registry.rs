@@ -7,7 +7,7 @@ use crate::native::{
     Engine, R, Shared,
     bind::{
         props::mono6::{matches_call, verified_linux_core},
-        rendertexture::CLASS_RENDER_TEXTURE,
+        rendertexture::is_render_texture,
     },
     host,
 };
@@ -15,14 +15,14 @@ use crysirror_dotnet::clr::{
     Runtime, TypeHandle, Value, metadata::TypeSig, runtime::MethodKey, value::ObjectData,
 };
 
-fn active_wrappers(e: &Engine, vm: &mut Runtime) -> R<Vec<Value>> {
+pub(super) fn active_wrappers(e: &Engine, vm: &mut Runtime) -> R<Vec<Value>> {
     let mut screen = Vec::new();
     let mut textures = Vec::new();
     for id in cameras(e)? {
         let target = props::object_id(e, vm, id, "m_TargetTexture")?;
         let w = e.world()?;
         let destination =
-            if target.is_some_and(|t| w.obj(t).is_ok_and(|o| o.class == CLASS_RENDER_TEXTURE)) {
+            if target.is_some_and(|t| w.obj(t).is_ok_and(|o| is_render_texture(o.class))) {
                 &mut textures
             } else {
                 &mut screen
@@ -33,7 +33,7 @@ fn active_wrappers(e: &Engine, vm: &mut Runtime) -> R<Vec<Value>> {
     Ok(screen)
 }
 
-fn write_cameras(
+pub(super) fn write_cameras(
     e: &Engine,
     vm: &mut Runtime,
     element: &TypeHandle,
@@ -113,6 +113,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     );
 }
 
+#[cfg(test)]
+use crate::native::bind::rendertexture::CLASS_RENDER_TEXTURE;
 #[cfg(test)]
 #[path = "modern_registry_tests.rs"]
 mod tests;

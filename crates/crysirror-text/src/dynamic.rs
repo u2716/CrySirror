@@ -20,6 +20,35 @@ pub fn outline_source_limit(prefix: &[u8]) -> usize {
         MAX_FONT_BYTES
     }
 }
+/// An immutable TTF, OTF or TTC source for workers that lay out their own glyphs.
+/// All selected faces borrow one allocation. Dropping the source leaves existing
+/// faces usable until the last consumer releases them.
+#[derive(Clone)]
+pub struct OutlineSource(Arc<FontBacking>);
+
+impl OutlineSource {
+    /// Admit encoded bytes under the same limit as a dynamic outline face.
+    /// Face and collection index validation happens in [Self::face].
+    pub fn new(bytes: Arc<[u8]>) -> Result<Self> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= outline_source_limit(&bytes),
+            "font byte limit"
+        );
+        Ok(Self(FontBacking::new(bytes)))
+    }
+
+    /// Borrow a collection face through the shared outline backend.
+    pub fn face(&self, index: u32) -> Result<FontArc, ab_glyph::InvalidFont> {
+        crate::font_arc(self.0.clone(), index)
+    }
+}
+
+impl std::fmt::Debug for OutlineSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutlineSource").field("bytes", &self.0.len()).finish()
+    }
+}
+
 /// Worker-prepared outline/shaping font; publication performs no parsing.
 pub struct PreparedFontFace {
     pub(crate) font: Option<FontArc>,

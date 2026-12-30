@@ -10,9 +10,12 @@ use crate::{
 use crysirror_dotnet::clr::{Runtime, Value};
 use std::collections::HashMap;
 
+#[cfg(test)]
+mod any_state;
+
 #[path = "parameters_mono.rs"]
 mod modern_mono;
-pub(super) use modern_mono::verified as verified_linux_animation;
+pub(super) use modern_mono::verified as animator_module;
 
 #[derive(Clone, Copy)]
 pub(super) enum Scalar {
@@ -44,6 +47,7 @@ struct Condition {
 pub(super) struct Table {
     declarations: Vec<Decl>,
     conditions: Vec<Vec<Vec<Vec<Condition>>>>,
+    any_state: Vec<Vec<Vec<Condition>>>,
 }
 pub(super) type Scalars = HashMap<u32, Scalar>;
 impl Table {
@@ -100,41 +104,43 @@ impl Table {
             }
         }
         let machines: Vec<_> = items(graph, "m_StateMachineArray").collect();
+        let read = |t: &Fields| -> R<Vec<Condition>> {
+            let mut list = Vec::new();
+            for c in items(t, "m_ConditionConstantArray") {
+                let mode = c
+                    .int("m_ConditionMode")
+                    .ok_or_else(|| host("Animator condition mode"))?;
+                if !matches!(mode, 1..=4 | 6 | 7) {
+                    return Err(host(format!("unknown Animator condition mode {mode}")));
+                }
+                list.push(Condition {
+                    mode,
+                    param: c
+                        .int("m_EventID")
+                        .ok_or_else(|| host("condition parameter"))?
+                        as u32,
+                    threshold: c.float("m_EventThreshold").unwrap_or(0.) as f32,
+                });
+            }
+            Ok(list)
+        };
+        let mut any_state = Vec::new();
         let mut conditions = Vec::new();
         for l in items(graph, "m_LayerArray") {
             let machine = machines
                 .get(l.int("m_StateMachineIndex").unwrap_or(0) as usize)
                 .ok_or_else(|| host("Animator machine index"))?;
             let mut states = Vec::new();
-            for s in items(machine, "m_StateConstantArray") {
-                let mut transitions = Vec::new();
-                for t in items(s, "m_TransitionConstantArray") {
-                    let mut list = Vec::new();
-                    for c in items(t, "m_ConditionConstantArray") {
-                        let mode = c
-                            .int("m_ConditionMode")
-                            .ok_or_else(|| host("Animator condition mode"))?;
-                        if !matches!(mode, 1..=4 | 6 | 7) {
-                            return Err(host(format!("unknown Animator condition mode {mode}")));
-                        }
-                        list.push(Condition {
-                            mode,
-                            param: c
-                                .int("m_EventID")
-                                .ok_or_else(|| host("condition parameter"))?
-                                as u32,
-                            threshold: c.float("m_EventThreshold").unwrap_or(0.) as f32,
-                        });
-                    }
-                    transitions.push(list)
-                }
-                states.push(transitions)
+            for state in items(machine, "m_StateConstantArray") {
+                states.push(items(state, "m_TransitionConstantArray").map(read).collect::<R<_>>()?);
             }
+            any_state.push(items(machine, "m_AnyStateTransitionConstantArray").map(read).collect::<R<_>>()?);
             conditions.push(states)
         }
         Ok(Self {
             declarations,
             conditions,
+            any_state,
         })
     }
     pub(super) fn initial(&self) -> Scalars {
@@ -144,15 +150,36 @@ impl Table {
             .map(|d| (d.hash, d.default))
             .collect()
     }
-    pub(super) fn test(
+    // All Animator layers observe the same trigger values. Only edges that
+    // won their queue consume triggers, and only after the last layer.
+    pub(super) fn evaluate(
         &self,
-        layer: usize,
-        state: usize,
-        transition: usize,
         floats: &Values,
         scalars: &mut Scalars,
+        layers: impl FnOnce(&mut dyn FnMut(usize, Option<usize>, usize) -> bool),
+    ) {
+        let mut consumed = Vec::new();
+        layers(&mut |layer, state, edge| self.test(layer, state, edge, floats, scalars, &mut consumed));
+        for key in consumed {
+            if let Some(Scalar::Trigger(v)) = scalars.get_mut(&key) {
+                *v = false;
+            }
+        }
+    }
+
+    fn test(
+        &self,
+        layer: usize,
+        state: Option<usize>,
+        transition: usize,
+        floats: &Values,
+        scalars: &Scalars,
+        consumed: &mut Vec<u32>,
     ) -> bool {
-        let list = &self.conditions[layer][state][transition];
+        let list = match state {
+            Some(state) => &self.conditions[layer][state][transition],
+            None => &self.any_state[layer][transition],
+        };
         for c in list {
             let value = scalars
                 .get(&c.param)
@@ -177,8 +204,8 @@ impl Table {
             }
         }
         for c in list {
-            if let Some(Scalar::Trigger(v)) = scalars.get_mut(&c.param) {
-                *v = false
+            if matches!(scalars.get(&c.param), Some(Scalar::Trigger(true))) {
+                consumed.push(c.param);
             }
         }
         true
@@ -272,6 +299,18 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let id = super::subject(e, vm, &a[0])?;
         Ok(Some(declarations(e, vm, id)?))
     });
+    for (ty, is_static) in [(super::ANIMATOR, false), (super::ACP, true)] {
+    crate::native::bind::on(vm, e, ty, &["GetParameterInternal"], if is_static { 2 } else { 1 }, is_static, |e, vm, a| {
+        let id = super::subject(e, vm, &a[0])?;
+        let all = declarations(e, vm, id)?;
+        let found = usize::try_from(a[1].as_i32()?).ok().and_then(|i| vm.array_values(&all).ok()?.get(i).cloned());
+        found.map(Some).ok_or_else(|| crysirror_dotnet::clr::Error::Managed {
+            type_name: "System.IndexOutOfRangeException".into(),
+            message: "Index must be between 0 and the Animator's parameter count".into(),
+            stack_trace: Vec::new(),
+        })
+    });
+    }
     for (method, kind, write, toggle) in [
         ("GetInteger", 3, false, false),
         ("SetInteger", 3, true, false),
@@ -312,6 +351,7 @@ mod tests {
         let speed = 12;
         let table = Table {
             declarations: Vec::new(),
+            any_state: vec![vec![]],
             conditions: vec![vec![
                 vec![vec![
                     Condition {
@@ -346,17 +386,19 @@ mod tests {
             has_exit_time: true,
             fixed_duration: true,
             conditions: 3,
+            ..Default::default()
         };
         let state = |name, ts| State {
             name_id: name,
             path_id: name,
             full_path_id: name,
             clip: Some(0),
-            speed: 1.,
+            write_defaults: true, speed: 1.,
             transitions: ts,
         };
         let controller = Controller {
             layers: vec![Layer {
+                any_state: Vec::new(),
                 states: vec![state(1, vec![t]), state(2, Vec::new())],
                 default_state: 0,
                 weight: 1.,
@@ -365,8 +407,8 @@ mod tests {
         };
         let mut playback = Playback::new(&controller);
         let tick = |p: &mut Playback, vals: &mut Scalars, dt| {
-            p.advance_if(&controller, &|_| Some(1.), dt, &mut |l, s, t| {
-                table.test(l, s, t, &params, vals)
+            table.evaluate(&params, vals, |test| {
+                p.advance_if(&controller, &|_| Some(1.), dt, test);
             })
         };
         tick(&mut playback, &mut vals, 0.6);

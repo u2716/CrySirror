@@ -11,17 +11,34 @@ use crate::{
 };
 use crysirror_dotnet::clr::{Runtime, Value};
 
+struct StateData {
+    tag: u32,
+    loops: bool,
+    driven_clock: bool,
+    foot_ik: bool,
+}
+
 pub(super) struct LayerData {
     pub(super) mask: super::layers::Mask,
     name: String,
     binding: u32,
     pub(super) synchronized: bool,
-    states: Vec<(u32, bool, bool)>,
+    pub(super) ik_pass: bool,
+    pub(super) has_foot_ik: bool,
+    states: Vec<StateData>,
 }
 
 impl LayerData {
+    pub(super) fn loops(&self, index: usize) -> Option<bool> {
+        self.states.get(index).map(|s| s.loops)
+    }
+
     pub(super) fn has_plain_clock(&self, index: usize) -> bool {
-        self.states.get(index).is_some_and(|&(_, _, driven)| !driven)
+        self.states.get(index).is_some_and(|s| !s.driven_clock)
+    }
+
+    pub(super) fn foot_ik(&self, index: usize) -> bool {
+        self.states.get(index).is_some_and(|s| s.foot_ik)
     }
 }
 
@@ -36,14 +53,13 @@ pub(super) fn layers(fields: &Fields, controller: &Controller) -> R<Vec<LayerDat
             .get(layer.int("m_StateMachineIndex").unwrap_or(0) as usize)
             .ok_or_else(|| host("invalid controller layer state machine"))?;
         let states: Vec<_> = items(machine, "m_StateConstantArray")
-            .map(|s| {
-                (
-                    s.int("m_TagID").unwrap_or(0) as u32,
-                    s.bool("m_Loop").unwrap_or(false),
-                    ["m_SpeedParamID", "m_TimeParamID", "m_CycleOffsetParamID"]
-                        .iter()
-                        .any(|n| s.int(n).is_some_and(|i| i != 0 && i != -1 && i != i64::from(u32::MAX))),
-                )
+            .map(|s| StateData {
+                tag: s.int("m_TagID").unwrap_or(0) as u32,
+                loops: s.bool("m_Loop").unwrap_or(false),
+                driven_clock: ["m_SpeedParamID", "m_TimeParamID", "m_CycleOffsetParamID"]
+                    .iter()
+                    .any(|n| s.int(n).is_some_and(|i| i != 0 && i != -1 && i != i64::from(u32::MAX))),
+                foot_ik: s.bool("m_IKOnFeet").unwrap_or(false),
             })
             .collect();
         if !states.is_empty()
@@ -58,7 +74,9 @@ pub(super) fn layers(fields: &Fields, controller: &Controller) -> R<Vec<LayerDat
         result.push(LayerData {
             name,
             binding: id,
+            ik_pass: layer.bool("m_IKPass").unwrap_or(false),
             synchronized: layer.int("m_StateMachineSynchronizedLayerIndex").unwrap_or(0) != 0,
+            has_foot_ik: states.iter().any(|s| s.foot_ik),
             states,
             mask: super::layers::Mask::read(layer)?,
         });
@@ -95,11 +113,20 @@ fn state_sample(
     let Some((i, elapsed)) = inst.playback.state_cursor(li, index == 1) else {
         return Ok(None);
     };
+    state_at(vm, inst, li, i, elapsed, layout, exact_modern)
+}
+
+/// Messages also need a snapshot of a state that just exited, or that was
+/// interrupted. Neither is necessarily addressable through current/next.
+pub(super) fn state_at(
+    vm: &mut Runtime, inst: &super::Instance, li: usize, i: usize, elapsed: f32,
+    layout: &crate::native::math::Layout, exact_modern: bool,
+) -> R<Option<Value>> {
     let Some(s) = inst.motion.controller.layers[li].states.get(i) else {
         return Ok(None);
     };
-    let (tag, loops, parameter_driven_time) = inst.motion.layers[li].states[i];
-    if exact_modern && parameter_driven_time {
+    let data = &inst.motion.layers[li].states[i];
+    if exact_modern && data.driven_clock {
         return Err(host("parameter-driven Animator state clocks are not implemented"));
     }
     let Value::Struct(mut value) = vm.default_value(&layout.ty)? else {
@@ -119,8 +146,8 @@ fn state_sample(
             "m_Length" => Value::F32(length),
             "m_Speed" => Value::F32(s.speed),
             "m_SpeedMultiplier" => Value::F32(1.),
-            "m_Tag" => Value::I32(tag as i32),
-            "m_Loop" => Value::I32(i32::from(loops)),
+            "m_Tag" => Value::I32(data.tag as i32),
+            "m_Loop" => Value::I32(i32::from(data.loops)),
             _ => return Err(host(format!("unknown AnimatorStateInfo field {name}"))),
         };
         value.fields.insert(field.clone(), v);
@@ -163,7 +190,11 @@ fn clip_info(
     vm: &mut Runtime,
     entries: Vec<(super::overrides::Asset, f32)>,
 ) -> R<Vec<Value>> {
-    let layout = e.layouts.get(vm, "UnityEngine.AnimatorClipInfo")?;
+    let layout = e.layouts.get(vm, if e.unity_version.starts_with("4.") {
+        "UnityEngine.AnimationInfo"
+    } else {
+        "UnityEngine.AnimatorClipInfo"
+    })?;
     let mut out = Vec::with_capacity(entries.len());
     for (clip, weight) in entries {
         let obj = clip.wrapper(e, vm)?;
@@ -173,12 +204,13 @@ fn clip_info(
         };
         for f in &layout.fields {
             let v = match vm.assembly(f.assembly)?.field(f.token)?.name.as_str() {
-                "m_ClipInstanceID" => Value::I32(id),
+                "m_ClipInstanceID" | "m_ClipEntityId" => Value::I32(id),
                 "m_Weight" => Value::F32(weight),
                 n => return Err(host(format!("unknown AnimatorClipInfo field {n}"))),
             };
             s.fields.insert(f.clone(), v);
         }
+        crate::native::bind::entity_ids::fit(vm, &mut s)?;
         out.push(Value::Struct(s));
     }
     Ok(out)
@@ -204,7 +236,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // These release players implement the logging-only name accessor by
     // returning the empty managed string, independent of layer/state. Its
     // native entry is RVA 0x757e40 in 2018.2 and 0x347820 in 2019.4.
-    if e.unity_version == "2018.2.21f1" || e.unity_version == "2019.4.9f1" {
+    if e.since(2018, 1) {
         on(
             vm,
             e,
@@ -235,14 +267,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(Some(Value::I32(clips(e, id, a[1].as_i32()?, next)?.len() as i32)))
         });
     }
-    // Rebind drops the evaluated controller instance, so the next use binds
-    // the hierarchy again and starts every layer in its default state.
-    for arity in [0, 1] {
-        on(vm, e, ANIMATOR, &["Rebind"], arity, false, |e, _, a| {
-            let id = e.world()?.id(&a[0])?;
-            e.animators()?.instances.remove(&id);
-            Ok(None)
-        });
+    // The managed parameterless overload passes true. Bind just the native
+    // overload when a CIL wrapper is present, including MarshalNotNull.
+    if let Ok(Some(ty)) = e.managed_type_if_loaded(vm, ANIMATOR) {
+        for arity in [0, 1] {
+            use crysirror_dotnet::clr::metadata::TypeSig as T;
+            if !crate::native::bind::native_entry(vm, ty.assembly, ANIMATOR, "Rebind", arity)
+                .is_some_and(|sig| sig.has_this && sig.return_type == T::Void
+                    && sig.params == [T::Bool][..arity])
+            {
+                continue;
+            }
+            on(vm, e, ANIMATOR, &["Rebind"], arity, false, |e, vm, a| {
+                let id = e.world()?.id(&a[0])?;
+                let write = a.get(1).map(crate::native::math::bool_arg).transpose()?.unwrap_or(true);
+                super::rebind(e, vm, id, write)?;
+                Ok(None)
+            });
+        }
     }
     super::on_twin(
         vm,
@@ -350,27 +392,74 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // Transition info carries the active cross-fade's duration (seconds)
     // and progress. Transition identities are not tracked by playback, so
     // the name hashes and type are 0.
+    if e.unity_version.starts_with("4.") {
+        for (method, next) in [("GetCurrentAnimationClipState", false), ("GetNextAnimationClipState", true)] {
+            on(vm, e, ANIMATOR, &[method], 1, false, move |e, vm, a| {
+                let id = super::subject(e, vm, &a[0])?;
+                let entries = clips(e, id, a[1].as_i32()?, next)?;
+                let ty = e.managed_type(vm, "UnityEngine.AnimationInfo")?;
+                let values = clip_info(e, vm, entries)?;
+                Ok(Some(Value::Object(vm.new_array(ty, values)?)))
+            });
+        }
+    }
+    const OLD: &str = "UnityEngine.Experimental.Director.AnimatorControllerPlayable";
+    if e.unity_version.starts_with("5.") {
+        for (name, index) in [("INTERNAL_CALL_GetCurrentAnimatorStateInfoInternal", 0), ("INTERNAL_CALL_GetNextAnimatorStateInfoInternal", 1)] {
+            on(vm, e, OLD, &[name, name.trim_start_matches("INTERNAL_CALL_")], 2, true, move |e, vm, a| {
+                let id = super::subject(e, vm, &a[0])?;
+                state_info(e, vm, id, a[1].as_i32()?, index).map(Some)
+            });
+        }
+        on(vm,e,OLD,&["GetAnimatorClipInfoInternal"],4,false,|e,vm,a|{
+            let id=super::subject(e,vm,&a[1])?;
+            let entries=clips(e,id,a[2].as_i32()?,a[3].as_i32()? == 0)?;
+            let values=clip_info(e,vm,entries)?;
+            vm.list_assign(a[4].as_object()?,values)?;
+            Ok(None)
+        });
+        // The managed receiver precedes the actual handle only on this overload.
+        on(vm, e, OLD, &["INTERNAL_CALL_GetAnimatorClipInfoInternal"], 5, true, |e, vm, a| {
+            let id = super::subject(e, vm, &a[1])?;
+            let entries = clips(e, id, a[2].as_i32()?, a[3].as_i32()? == 0)?;
+            let values = clip_info(e, vm, entries)?;
+            vm.list_assign(a[4].as_object()?, values)?;
+            Ok(None)
+        });
+    }
     for (owner, name, arity, is_static) in [
+        (OLD, "GetAnimatorTransitionInfoInternal", 2, true),
+        (OLD, "INTERNAL_CALL_GetAnimatorTransitionInfoInternal", 2, true),
+        (ANIMATOR, "GetAnimatorTransitionInfo", 1, false),
         (ANIMATOR, "GetAnimatorTransitionInfo", 2, false),
         (super::ACP, "GetAnimatorTransitionInfoInternal_Injected", 3, true),
     ] {
         on(vm, e, owner, &[name], arity, is_static, move |e, vm, a| {
             let id = super::subject(e, vm, &a[0])?;
             let layer = a[1].as_i32()?.max(0) as usize;
-            let fade = if prepare(e, id)? { e.animators()?.instances[&id].playback.fade(layer) } else { None };
+            let fade = if prepare(e, id)? {
+                let animators = e.animators()?;
+                let p = &animators.instances[&id].playback;
+                p.fade(layer).zip(p.transition(layer).map(|(t, any)| (t.clone(), any)))
+            } else { None };
             let layout = e.layouts.get(vm, "UnityEngine.AnimatorTransitionInfo")?;
             let Value::Struct(mut value) = vm.default_value(&layout.ty)? else { return Err(host("AnimatorTransitionInfo layout")) };
-            if let Some((elapsed, duration)) = fade {
+            if let Some(((elapsed, duration), (edge, any))) = fade {
                 for field in &layout.fields {
                     let v = match vm.assembly(field.assembly)?.field(field.token)?.name.as_str() {
-                        "m_HasFixedDuration" => Value::I32(1),
-                        "m_Duration" => Value::F32(duration),
+                        "m_FullPath" => Value::I32(edge.full_path_id as i32),
+                        "m_UserName" => Value::I32(edge.user_id as i32),
+                        "m_Name" => Value::I32(edge.id as i32),
+                        "m_AnyState" => Value::I32(i32::from(any)),
+                        "m_HasFixedDuration" => Value::I32(i32::from(edge.fixed_duration)),
+                        "m_Duration" => Value::F32(edge.duration),
                         "m_NormalizedTime" => Value::F32(if duration > 0. { (elapsed / duration).min(1.) } else { 1. }),
                         _ => continue,
                     };
                     value.fields.insert(field.clone(), v);
                 }
             }
+            if arity == 1 || owner == OLD { return Ok(Some(Value::Struct(value))); }
             put(vm, &a[2], Value::Struct(value))?;
             Ok(None)
         });

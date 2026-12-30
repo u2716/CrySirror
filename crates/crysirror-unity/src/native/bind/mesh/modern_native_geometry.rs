@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exact recent Linux Mono NativeArray geometry uploads. The incoming
+//! Exact recent standalone Mono NativeArray geometry uploads. The incoming
 //! pointer is a tracked guest allocation, never an arbitrary host address.
 use super::{CLASS_MESH, SubMesh, buffers, mesh, modern_array, update};
 use crate::native::{
@@ -128,7 +128,7 @@ fn install_vertices(vm: &mut Runtime, e: &Shared, asm: usize, owner: &TypeHandle
                 .chunks_exact(width)
                 .map(|row| modern_array::decode_row(row, color32))
                 .collect::<R<_>>()?;
-            modern_array::publish_rows(&e, id, *ch, values)?;
+            modern_array::publish_rows(&e, id, *ch, *fmt, *dim, values)?;
             Ok(None)
         },
     );
@@ -188,7 +188,7 @@ fn install_indices(vm: &mut Runtime, e: &Shared, asm: usize, owner: &TypeHandle)
             let [
                 raw,
                 Value::I32(sub),
-                Value::I32(0),
+                Value::I32(topology),
                 Value::I32(format),
                 source,
                 Value::I32(start),
@@ -199,12 +199,14 @@ fn install_indices(vm: &mut Runtime, e: &Shared, asm: usize, owner: &TypeHandle)
             ] = args
             else {
                 return Err(host(
-                    "NativeArray Mesh indices require a verified CPU triangle range",
+                    "NativeArray Mesh indices require a verified CPU index range",
                 ));
             };
-            if !matches!((lod, tail), (false, []) | (true, [Value::I32(0)])) {
-                return Err(host("only base Mesh LOD is supported"));
-            }
+            let level = match (lod, tail) {
+                (false, []) => 0,
+                (true, [Value::I32(n)]) => len(*n)?,
+                _ => return Err(host("invalid Mesh LOD argument")),
+            };
             let width = match format {
                 0 => 2,
                 1 => 4,
@@ -215,7 +217,7 @@ fn install_indices(vm: &mut Runtime, e: &Shared, asm: usize, owner: &TypeHandle)
             let recalc = bool_arg(bounds)?;
             let obj = mono6::asset_receiver(&e, vm, &owner, CLASS_MESH, raw)?;
             let id = e.world()?.id(&obj)?;
-            prepare_cpu_submesh(&e, id, sub, count)?;
+            prepare_cpu_submesh(&e, id, sub, *topology, count)?;
             let bytes = read_rows(&e, vm, source, start, count, width, None)?;
             let indices = bytes
                 .chunks_exact(width)
@@ -227,16 +229,37 @@ fn install_indices(vm: &mut Runtime, e: &Shared, asm: usize, owner: &TypeHandle)
                     }
                 })
                 .collect();
-            publish_cpu_submesh(&e, id, sub, base, indices, recalc)?;
+            let part = SubMesh { topology: *topology, indices, base_vertex: base };
+            publish_cpu_submesh(&e, id, sub, part, recalc, level)?;
             Ok(None)
         },
     );
 }
 
-pub(super) fn prepare_cpu_submesh(e: &Engine, id: i32, sub: usize, count: usize) -> R<()> {
+// UnityEngine.MeshTopology (GraphicsEnums.cs). SetIndices takes raw
+// indices: a quad remains four indices, and a line strip shares endpoints.
+fn valid_index_count(topology: i32, count: usize) -> bool {
+    match topology {
+        0 => count % 3 == 0,
+        2 => count % 4 == 0,
+        3 => count % 2 == 0,
+        4 | 5 => true,
+        _ => false, // 1 was the obsolete triangle strip.
+    }
+}
+
+pub(super) fn prepare_cpu_submesh(
+    e: &Engine, id: i32, sub: usize, topology: i32, count: usize,
+) -> R<()> {
     let data = mesh(e, id)?;
-    if data.script_access_disabled || sub >= data.submeshes.len() || count % 3 != 0 {
-        return Err(host("invalid or inaccessible CPU triangle submesh"));
+    if data.script_access_disabled || sub >= data.submeshes.len() {
+        return Err(host("invalid or inaccessible CPU submesh"));
+    }
+    if !valid_index_count(topology, count) {
+        return Err(host("invalid Mesh topology or incomplete index group"));
+    }
+    if topology != 0 && data.lods.is_some() {
+        return Err(host("Mesh LODs require triangle topology"));
     }
     if data
         .submeshes
@@ -255,11 +278,12 @@ pub(super) fn publish_cpu_submesh(
     e: &Engine,
     id: i32,
     sub: usize,
-    base: u32,
-    indices: Vec<u32>,
+    part: SubMesh,
     recalc: bool,
+    level: usize,
 ) -> R<()> {
-    prepare_cpu_submesh(e, id, sub, indices.len())?;
+    let SubMesh { topology, base_vertex: base, indices } = part;
+    prepare_cpu_submesh(e, id, sub, topology, indices.len())?;
     let data = mesh(e, id)?;
     if indices.iter().any(|index| {
         (data.index_format == 0 && *index > u32::from(u16::MAX))
@@ -268,16 +292,40 @@ pub(super) fn publish_cpu_submesh(
                 .is_none_or(|i| (i as usize) >= data.positions.len())
     }) {
         return Err(host(
-            "CPU triangle index outside Mesh vertex range or format",
+            "CPU index outside Mesh vertex range or format",
         ));
     }
+    if level >= data.lod_count() {
+        return Err(host("invalid Mesh LOD"));
+    }
+    let replacement = if data.lods.is_some() {
+        let (span, rows) = super::lod::splice(&data, sub, level, indices.len())?;
+        let count = data.submeshes[sub].indices.len() - span.len() + indices.len();
+        prepare_cpu_submesh(e, id, sub, topology, count)?;
+        super::lod::budget(&data, data.lod_count(), None)?;
+        Some((span, rows))
+    } else {
+        None
+    };
     drop(data);
     update(e, id, |m| {
-        m.submeshes[sub] = SubMesh {
-            topology: 0,
-            indices,
-            base_vertex: base,
-        };
+        if let Some((span, rows)) = replacement {
+            let table = m.lods.as_mut().expect("multi-level mesh");
+            while table.ranges.len() <= sub {
+                let n = m.submeshes[table.ranges.len()].indices.len();
+                table.ranges.push(vec![[0, n as u32]; table.count]);
+            }
+            table.ranges[sub] = rows;
+            let dest = &mut m.submeshes[sub];
+            dest.indices.splice(span, indices);
+            dest.base_vertex = base;
+        } else {
+            m.submeshes[sub] = SubMesh {
+                topology,
+                indices,
+                base_vertex: base,
+            };
+        }
         m.index_starts.clear();
         if recalc {
             m.recalculate_bounds();
@@ -287,9 +335,7 @@ pub(super) fn publish_cpu_submesh(
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     let Ok(owner) = vm.find_type(asm, MESH) else {

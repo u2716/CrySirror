@@ -1,189 +1,175 @@
 # Visual Novel Maker
 
-[Engine Wiki](../README.md) · Adapter ID: `vnm`
+## Engine detection
 
-## Game status
+CrySirror looks for `data/ENGINE.js` and a page such as `index.html` or `GameOffline.html` that loads it.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| PIC | Story | New Game reached the first scene and message box. |
-| INFOHearts | Title | The title appeared without the missing Live2D libraries. |
-| The Trolley Problem | Menu | New Game reached name entry after language selection. |
-| HomeEater | Blocked | The incomplete project lacked data documents and produced a black frame. |
+## Game compatibility
 
-<!-- vndb:begin -->
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## Unverified games (150)
+| Game and edition | Status |
+| --- | --- |
+| PIC | 🟡 In-game |
+| [4HB4 the End of the Road](https://vndb.org/v56808) | ⚪ Unknown |
+| [A Behemoth Undertaking](https://vndb.org/v37505) | ⚪ Unknown |
+| [A Day In The Life: Her Story](https://vndb.org/v65668) | ⚪ Unknown |
+| [Aegis Dilemma: Veritas Omnia Vincit](https://vndb.org/v48396) | ⚪ Unknown |
+| [Aftershot](https://vndb.org/v61793) | ⚪ Unknown |
+| [Ai Yu Ming de Bi Duan](https://vndb.org/v31176) | ⚪ Unknown |
+| [Alice in Wonderland](https://vndb.org/v25892) | ⚪ Unknown |
+| [Angel on the Coastal Front](https://vndb.org/v46327) | ⚪ Unknown |
+| [A simple wish](https://vndb.org/v42485) | ⚪ Unknown |
+| [A Sprinkle of Love](https://vndb.org/v59774) | ⚪ Unknown |
+| [A World of Wishes](https://vndb.org/v67723) | ⚪ Unknown |
+| [Bandits lucky day](https://vndb.org/v42539) | ⚪ Unknown |
+| [Beyond R: Rule Ripper](https://vndb.org/v39825) | ⚪ Unknown |
+| [Billie Beetleneck -A detective tale-](https://vndb.org/v60584) | ⚪ Unknown |
+| [Bluebird's Illusion](https://vndb.org/v2152) | ⚪ Unknown |
+| [Border of her Heart](https://vndb.org/v22531) | ⚪ Unknown |
+| [Brother Perro](https://vndb.org/v22922) | ⚪ Unknown |
+| [Carpe Noctem](https://vndb.org/v45514) | ⚪ Unknown |
+| [Chadpaca City](https://vndb.org/v55463) | ⚪ Unknown |
+| [Changeling](https://vndb.org/v45407) | ⚪ Unknown |
+| [Cherry Boy](https://vndb.org/v26746) | ⚪ Unknown |
+| [Cold: Non-Linear](https://vndb.org/v36061) | ⚪ Unknown |
+| [Conspiracy Girls](https://vndb.org/v30516) | ⚪ Unknown |
+| [/Conspiracy/ Girls &gt;The Madness of Madison Delaroux](https://vndb.org/v38150) | ⚪ Unknown |
+| [Cruel Angel's Simulator](https://vndb.org/v36642) | ⚪ Unknown |
+| [Dear Althea](https://vndb.org/v34885) | ⚪ Unknown |
+| [Deathdays End](https://vndb.org/v24951) | ⚪ Unknown |
+| [Design Hero](https://vndb.org/v21553) | ⚪ Unknown |
+| [Divinity Crush](https://vndb.org/v33169) | ⚪ Unknown |
+| [Dragons mating season](https://vndb.org/v38714) | ⚪ Unknown |
+| [Erfigardr](https://vndb.org/v30076) | ⚪ Unknown |
+| [Even in Sorrow, a Black Lily Blooms](https://vndb.org/v26917) | ⚪ Unknown |
+| [Event-D](https://vndb.org/v24896) | ⚪ Unknown |
+| [Experiment with Sasa](https://vndb.org/v42420) | ⚪ Unknown |
+| [Fantasy Imitation](https://vndb.org/v57103) | ⚪ Unknown |
+| [Fantasy of the sultana](https://vndb.org/v42452) | ⚪ Unknown |
+| [Femdom City M.A.N.T.I.S.](https://vndb.org/v25773) | ⚪ Unknown |
+| ["Gamer"+ Crossroad of Sympathy](https://vndb.org/v69625) | ⚪ Unknown |
+| [Glass Heart](https://vndb.org/v42416) | ⚪ Unknown |
+| [GOS01 - Oshioki no Kyouiku Jikan &#126;Watashi, Kareshi no Tame ni Kyouiku o Ukemasu&#126;](https://vndb.org/v30130) | ⚪ Unknown |
+| [Go To Burger King With Your Boyfriend Char Aznable](https://vndb.org/v34954) | ⚪ Unknown |
+| [Gotouji Hero Sukebe-man](https://vndb.org/v33401) | ⚪ Unknown |
+| [Halloween Trick](https://vndb.org/v56360) | ⚪ Unknown |
+| [Hanapon Princess](https://vndb.org/v26859) | ⚪ Unknown |
+| [Heartbreaker](https://vndb.org/v51655) | ⚪ Unknown |
+| HomeEater | ⚪ Unknown |
+| [HOSPICE](https://vndb.org/v39970) | ⚪ Unknown |
+| [House of Maids](https://vndb.org/v23022) | ⚪ Unknown |
+| [Hypnotized By My Assassin](https://vndb.org/v54954) | ⚪ Unknown |
+| [Hypoxia - One Last Breath](https://vndb.org/v32055) | ⚪ Unknown |
+| [If Miku situation.1 Imadoki no Joshi Kousei](https://vndb.org/v45998) | ⚪ Unknown |
+| [Imitatsiya dushi](https://vndb.org/v38038) | ⚪ Unknown |
+| INFOHearts | ⚪ Unknown |
+| [Into the Dark Abyss](https://vndb.org/v65591) | ⚪ Unknown |
+| [It Wears My Skin](https://vndb.org/v59408) | ⚪ Unknown |
+| [Jellymon-sama sexy mischief](https://vndb.org/v42550) | ⚪ Unknown |
+| [Jinora punishment](https://vndb.org/v42383) | ⚪ Unknown |
+| [Kana and the secret massage place](https://vndb.org/v42594) | ⚪ Unknown |
+| [Keizudo: Duels of Love](https://vndb.org/v28726) | ⚪ Unknown |
+| [Like Sisters](https://vndb.org/v26881) | ⚪ Unknown |
+| [Little bitch in heat](https://vndb.org/v42317) | ⚪ Unknown |
+| [Little Red Riding the Wood](https://vndb.org/v24500) | ⚪ Unknown |
+| [Love Cypher](https://vndb.org/v33987) | ⚪ Unknown |
+| [Love Live! &#126;After School Ends&#126;](https://vndb.org/v53936) | ⚪ Unknown |
+| [Love Live! &#126;After School Idols&#126;](https://vndb.org/v28617) | ⚪ Unknown |
+| [Lovely Heroines](https://vndb.org/v26744) | ⚪ Unknown |
+| [Love ritual](https://vndb.org/v23172) | ⚪ Unknown |
+| [Love Spell: Aslan's Story](https://vndb.org/v38542) | ⚪ Unknown |
+| [Love Spell: Written in the Stars](https://vndb.org/v26749) | ⚪ Unknown |
+| [LVN Fake News](https://vndb.org/v24006) | ⚪ Unknown |
+| [MDF: Magical Defense Force](https://vndb.org/v43244) | ⚪ Unknown |
+| [Missing Time](https://vndb.org/v28357) | ⚪ Unknown |
+| [Mommy And Her Boss](https://vndb.org/v42903) | ⚪ Unknown |
+| [MONSTRUM ACADEMIA](https://vndb.org/v45650) | ⚪ Unknown |
+| [My Boss Is Scaring Me](https://vndb.org/v53106) | ⚪ Unknown |
+| [My Gym Mommy Treats Me Like A Kid](https://vndb.org/v40202) | ⚪ Unknown |
+| [Naomi's Past](https://vndb.org/v26354) | ⚪ Unknown |
+| [Neon Tide](https://vndb.org/v25760) | ⚪ Unknown |
+| [Nighmaher](https://vndb.org/v34212) | ⚪ Unknown |
+| [Night Class: A Vampire Story](https://vndb.org/v25389) | ⚪ Unknown |
+| [Noctis Umbra](https://vndb.org/v25062) | ⚪ Unknown |
+| [Noctis Umbra: Rupture](https://vndb.org/v27954) | ⚪ Unknown |
+| [Norilsk](https://vndb.org/v22924) | ⚪ Unknown |
+| [Oathbreaker](https://vndb.org/v27521) | ⚪ Unknown |
+| [Pervert Action: Timelapse](https://vndb.org/v25343) | ⚪ Unknown |
+| [Peter Who](https://vndb.org/v44285) | ⚪ Unknown |
+| [Play time](https://vndb.org/v42602) | ⚪ Unknown |
+| [Pleasure Airlines](https://vndb.org/v25753) | ⚪ Unknown |
+| [RB: Axolotl](https://vndb.org/v23883) | ⚪ Unknown |
+| [Rebels - Under the Spell of Magic](https://vndb.org/v30164) | ⚪ Unknown |
+| [ReDo](https://vndb.org/v54684) | ⚪ Unknown |
+| [Red Riding Hood](https://vndb.org/v25896) | ⚪ Unknown |
+| [Red Snow](https://vndb.org/v70341) | ⚪ Unknown |
+| [Renascent Blood](https://vndb.org/v34432) | ⚪ Unknown |
+| [Retrocausality](https://vndb.org/v43337) | ⚪ Unknown |
+| [Reviving Ellie](https://vndb.org/v37486) | ⚪ Unknown |
+| [Sanguis: Veil of the Forgotten](https://vndb.org/v60901) | ⚪ Unknown |
+| [San Hao Zi Da Maoxian](https://vndb.org/v36539) | ⚪ Unknown |
+| [SBU: The Last Laugh](https://vndb.org/v33523) | ⚪ Unknown |
+| [Scarcity](https://vndb.org/v71787) | ⚪ Unknown |
+| [Seduction Crime](https://vndb.org/v59279) | ⚪ Unknown |
+| [Shaltear and Tanya fun fun girly night!](https://vndb.org/v42645) | ⚪ Unknown |
+| [Silian Yu Nide Zhongyan](https://vndb.org/v56317) | ⚪ Unknown |
+| [Silver:Line](https://vndb.org/v25685) | ⚪ Unknown |
+| [Siren's Call](https://vndb.org/v34778) | ⚪ Unknown |
+| [Siren's Call: Second Wind](https://vndb.org/v60845) | ⚪ Unknown |
+| [Sisntea](https://vndb.org/v29231) | ⚪ Unknown |
+| [Soft Fantasies](https://vndb.org/v28269) | ⚪ Unknown |
+| [Someone Tell Vedal There is a Problem with My AI](https://vndb.org/v54193) | ⚪ Unknown |
+| [Sugar Mom](https://vndb.org/v27285) | ⚪ Unknown |
+| [Summer Rose](https://vndb.org/v36852) | ⚪ Unknown |
+| [Sunflower](https://vndb.org/v26172) | ⚪ Unknown |
+| [Supersize My Heart](https://vndb.org/v53571) | ⚪ Unknown |
+| [Synthetic Lover](https://vndb.org/v25819) | ⚪ Unknown |
+| [Tada no Ai](https://vndb.org/v26173) | ⚪ Unknown |
+| [Tales of Raetrethra - Legends of the Past](https://vndb.org/v33276) | ⚪ Unknown |
+| [Tanya and a little magic](https://vndb.org/v42277) | ⚪ Unknown |
+| [Tanya cutest face](https://vndb.org/v42384) | ⚪ Unknown |
+| [Tanya promotion](https://vndb.org/v42560) | ⚪ Unknown |
+| [The Abduction](https://vndb.org/v23873) | ⚪ Unknown |
+| [The Alchemist and the Slave](https://vndb.org/v43211) | ⚪ Unknown |
+| [The Bet](https://vndb.org/v33170) | ⚪ Unknown |
+| [The Big Score](https://vndb.org/v31182) | ⚪ Unknown |
+| [The blind bandit never gives up](https://vndb.org/v42620) | ⚪ Unknown |
+| [The Bodyguard Girl Is Too Strong](https://vndb.org/v34982) | ⚪ Unknown |
+| [The Chikafag and Chika](https://vndb.org/v23052) | ⚪ Unknown |
+| [The Curse of a Thousand Stars](https://vndb.org/v47283) | ⚪ Unknown |
+| [Theft of Mona Lisa](https://vndb.org/v51718) | ⚪ Unknown |
+| [The Legend of Arcadieu](https://vndb.org/v26302) | ⚪ Unknown |
+| [The Lustful Champion](https://vndb.org/v71400) | ⚪ Unknown |
+| [The Orphaned Soul](https://vndb.org/v24307) | ⚪ Unknown |
+| [The Pirate's Fate](https://vndb.org/v19798) | ⚪ Unknown |
+| [The Serpent Prince](https://vndb.org/v29614) | ⚪ Unknown |
+| [The servant of death Part 1: The little Fairy](https://vndb.org/v28199) | ⚪ Unknown |
+| [The Sound of Fireworks: The Haiku](https://vndb.org/v30540) | ⚪ Unknown |
+| [The Stonecutter](https://vndb.org/v25894) | ⚪ Unknown |
+| The Trolley Problem | ⚪ Unknown |
+| [The way home](https://vndb.org/v45947) | ⚪ Unknown |
+| [Togetherness](https://vndb.org/v22300) | ⚪ Unknown |
+| [Villa of Amnesia](https://vndb.org/v28783) | ⚪ Unknown |
+| [Vision Ghost](https://vndb.org/v40652) | ⚪ Unknown |
+| [Vision Ghost 2](https://vndb.org/v43028) | ⚪ Unknown |
+| [Welcome To... Chichester 2 - Part I : The Spy of Chichester and the Eager Tourist Guide](https://vndb.org/v23376) | ⚪ Unknown |
+| [Welcome To... Chichester : Episode 0](https://vndb.org/v23162) | ⚪ Unknown |
+| [Wet Nightmares](https://vndb.org/v30513) | ⚪ Unknown |
+| [Witch College](https://vndb.org/v26255) | ⚪ Unknown |
+| [Witch College 2](https://vndb.org/v26858) | ⚪ Unknown |
+| [Withering Flowers](https://vndb.org/v40550) | ⚪ Unknown |
+| [Yakusoku no Kiseki](https://vndb.org/v24718) | ⚪ Unknown |
+| [You &amp; Me - Dulæ hi di Thisud](https://vndb.org/v42911) | ⚪ Unknown |
+| [Zavod](https://vndb.org/v39757) | ⚪ Unknown |
+| [Zeta Wolf Chronicles](https://vndb.org/v31996) | ⚪ Unknown |
+| [Zetsubou no Yuri](https://vndb.org/v29175) | ⚪ Unknown |
+| [Zhi Yu Zhe: Zhui Yue Zhi Zhao](https://vndb.org/v35539) | ⚪ Unknown |
 
-[VNDB catalog](../README.md#vndb-catalog) · 2026-12-15 · Visual Novel Maker
+## References
 
-At least one release uses the listed engine. **Unverified** means this page has no CrySirror run result for that game.
+[Adapter guide](../../../crates/crysirror-vnm/README.md)
 
-- [4HB4 the End of the Road](https://vndb.org/v56808)
-- [A Behemoth Undertaking](https://vndb.org/v37505)
-- [A Day In The Life: Her Story](https://vndb.org/v65668)
-- [Aegis Dilemma: Veritas Omnia Vincit](https://vndb.org/v48396)
-- [Aftershot](https://vndb.org/v61793)
-- [Ai Yu Ming de Bi Duan](https://vndb.org/v31176)
-- [Alice in Wonderland](https://vndb.org/v25892)
-- [Angel on the Coastal Front](https://vndb.org/v46327)
-- [A simple wish](https://vndb.org/v42485)
-- [A Sprinkle of Love](https://vndb.org/v59774)
-- [A World of Wishes](https://vndb.org/v67723)
-- [Bandits lucky day](https://vndb.org/v42539)
-- [Beyond R: Rule Ripper](https://vndb.org/v39825)
-- [Billie Beetleneck -A detective tale-](https://vndb.org/v60584)
-- [Bluebird's Illusion](https://vndb.org/v2152)
-- [Border of her Heart](https://vndb.org/v22531)
-- [Brother Perro](https://vndb.org/v22922)
-- [Carpe Noctem](https://vndb.org/v45514)
-- [Chadpaca City](https://vndb.org/v55463)
-- [Changeling](https://vndb.org/v45407)
-- [Cherry Boy](https://vndb.org/v26746)
-- [Cold: Non-Linear](https://vndb.org/v36061)
-- [Conspiracy Girls](https://vndb.org/v30516)
-- [/Conspiracy/ Girls &gt;The Madness of Madison Delaroux](https://vndb.org/v38150)
-- [Cruel Angel's Simulator](https://vndb.org/v36642)
-- [Dear Althea](https://vndb.org/v34885)
-- [Deathdays End](https://vndb.org/v24951)
-- [Design Hero](https://vndb.org/v21553)
-- [Divinity Crush](https://vndb.org/v33169)
-- [Dragons mating season](https://vndb.org/v38714)
-- [Erfigardr](https://vndb.org/v30076)
-- [Even in Sorrow, a Black Lily Blooms](https://vndb.org/v26917)
-- [Event-D](https://vndb.org/v24896)
-- [Experiment with Sasa](https://vndb.org/v42420)
-- [Fantasy Imitation](https://vndb.org/v57103)
-- [Fantasy of the sultana](https://vndb.org/v42452)
-- [Femdom City M.A.N.T.I.S.](https://vndb.org/v25773)
-- ["Gamer"+ Crossroad of Sympathy](https://vndb.org/v69625)
-- [Glass Heart](https://vndb.org/v42416)
-- [GOS01 - Oshioki no Kyouiku Jikan &#126;Watashi, Kareshi no Tame ni Kyouiku o Ukemasu&#126;](https://vndb.org/v30130)
-- [Go To Burger King With Your Boyfriend Char Aznable](https://vndb.org/v34954)
-- [Gotouji Hero Sukebe-man](https://vndb.org/v33401)
-- [Halloween Trick](https://vndb.org/v56360)
-- [Hanapon Princess](https://vndb.org/v26859)
-- [Heartbreaker](https://vndb.org/v51655)
-- [HOSPICE](https://vndb.org/v39970)
-- [House of Maids](https://vndb.org/v23022)
-- [Hypnotized By My Assassin](https://vndb.org/v54954)
-- [Hypoxia - One Last Breath](https://vndb.org/v32055)
-- [If Miku situation.1 Imadoki no Joshi Kousei](https://vndb.org/v45998)
-- [Imitatsiya dushi](https://vndb.org/v38038)
-- [Into the Dark Abyss](https://vndb.org/v65591)
-- [It Wears My Skin](https://vndb.org/v59408)
-- [Jellymon-sama sexy mischief](https://vndb.org/v42550)
-- [Jinora punishment](https://vndb.org/v42383)
-- [Kana and the secret massage place](https://vndb.org/v42594)
-- [Keizudo: Duels of Love](https://vndb.org/v28726)
-- [Like Sisters](https://vndb.org/v26881)
-- [Little bitch in heat](https://vndb.org/v42317)
-- [Little Red Riding the Wood](https://vndb.org/v24500)
-- [Love Cypher](https://vndb.org/v33987)
-- [Love Live! &#126;After School Ends&#126;](https://vndb.org/v53936)
-- [Love Live! &#126;After School Idols&#126;](https://vndb.org/v28617)
-- [Lovely Heroines](https://vndb.org/v26744)
-- [Love ritual](https://vndb.org/v23172)
-- [Love Spell: Aslan's Story](https://vndb.org/v38542)
-- [Love Spell: Written in the Stars](https://vndb.org/v26749)
-- [LVN Fake News](https://vndb.org/v24006)
-- [MDF: Magical Defense Force](https://vndb.org/v43244)
-- [Missing Time](https://vndb.org/v28357)
-- [Mommy And Her Boss](https://vndb.org/v42903)
-- [MONSTRUM ACADEMIA](https://vndb.org/v45650)
-- [My Boss Is Scaring Me](https://vndb.org/v53106)
-- [My Gym Mommy Treats Me Like A Kid](https://vndb.org/v40202)
-- [Naomi's Past](https://vndb.org/v26354)
-- [Neon Tide](https://vndb.org/v25760)
-- [Nighmaher](https://vndb.org/v34212)
-- [Night Class: A Vampire Story](https://vndb.org/v25389)
-- [Noctis Umbra](https://vndb.org/v25062)
-- [Noctis Umbra: Rupture](https://vndb.org/v27954)
-- [Norilsk](https://vndb.org/v22924)
-- [Oathbreaker](https://vndb.org/v27521)
-- [Pervert Action: Timelapse](https://vndb.org/v25343)
-- [Peter Who](https://vndb.org/v44285)
-- [Play time](https://vndb.org/v42602)
-- [Pleasure Airlines](https://vndb.org/v25753)
-- [RB: Axolotl](https://vndb.org/v23883)
-- [Rebels - Under the Spell of Magic](https://vndb.org/v30164)
-- [ReDo](https://vndb.org/v54684)
-- [Red Riding Hood](https://vndb.org/v25896)
-- [Red Snow](https://vndb.org/v70341)
-- [Renascent Blood](https://vndb.org/v34432)
-- [Retrocausality](https://vndb.org/v43337)
-- [Reviving Ellie](https://vndb.org/v37486)
-- [Sanguis: Veil of the Forgotten](https://vndb.org/v60901)
-- [San Hao Zi Da Maoxian](https://vndb.org/v36539)
-- [SBU: The Last Laugh](https://vndb.org/v33523)
-- [Seduction Crime](https://vndb.org/v59279)
-- [Shaltear and Tanya fun fun girly night!](https://vndb.org/v42645)
-- [Silian Yu Nide Zhongyan](https://vndb.org/v56317)
-- [Silver:Line](https://vndb.org/v25685)
-- [Siren's Call](https://vndb.org/v34778)
-- [Siren's Call: Second Wind](https://vndb.org/v60845)
-- [Sisntea](https://vndb.org/v29231)
-- [Soft Fantasies](https://vndb.org/v28269)
-- [Someone Tell Vedal There is a Problem with My AI](https://vndb.org/v54193)
-- [Sugar Mom](https://vndb.org/v27285)
-- [Summer Rose](https://vndb.org/v36852)
-- [Sunflower](https://vndb.org/v26172)
-- [Supersize My Heart](https://vndb.org/v53571)
-- [Synthetic Lover](https://vndb.org/v25819)
-- [Tada no Ai](https://vndb.org/v26173)
-- [Tales of Raetrethra - Legends of the Past](https://vndb.org/v33276)
-- [Tanya and a little magic](https://vndb.org/v42277)
-- [Tanya cutest face](https://vndb.org/v42384)
-- [Tanya promotion](https://vndb.org/v42560)
-- [The Abduction](https://vndb.org/v23873)
-- [The Alchemist and the Slave](https://vndb.org/v43211)
-- [The Bet](https://vndb.org/v33170)
-- [The Big Score](https://vndb.org/v31182)
-- [The blind bandit never gives up](https://vndb.org/v42620)
-- [The Bodyguard Girl Is Too Strong](https://vndb.org/v34982)
-- [The Chikafag and Chika](https://vndb.org/v23052)
-- [The Curse of a Thousand Stars](https://vndb.org/v47283)
-- [Theft of Mona Lisa](https://vndb.org/v51718)
-- [The Legend of Arcadieu](https://vndb.org/v26302)
-- [The Lustful Champion](https://vndb.org/v71400)
-- [The Orphaned Soul](https://vndb.org/v24307)
-- [The Pirate's Fate](https://vndb.org/v19798)
-- [The Serpent Prince](https://vndb.org/v29614)
-- [The servant of death Part 1: The little Fairy](https://vndb.org/v28199)
-- [The Sound of Fireworks: The Haiku](https://vndb.org/v30540)
-- [The Stonecutter](https://vndb.org/v25894)
-- [The way home](https://vndb.org/v45947)
-- [Togetherness](https://vndb.org/v22300)
-- [Villa of Amnesia](https://vndb.org/v28783)
-- [Vision Ghost](https://vndb.org/v40652)
-- [Vision Ghost 2](https://vndb.org/v43028)
-- [Welcome To... Chichester 2 - Part I : The Spy of Chichester and the Eager Tourist Guide](https://vndb.org/v23376)
-- [Welcome To... Chichester : Episode 0](https://vndb.org/v23162)
-- [Wet Nightmares](https://vndb.org/v30513)
-- [Witch College](https://vndb.org/v26255)
-- [Witch College 2](https://vndb.org/v26858)
-- [Withering Flowers](https://vndb.org/v40550)
-- [Yakusoku no Kiseki](https://vndb.org/v24718)
-- [You &amp; Me - Dulæ hi di Thisud](https://vndb.org/v42911)
-- [Zavod](https://vndb.org/v39757)
-- [Zeta Wolf Chronicles](https://vndb.org/v31996)
-- [Zetsubou no Yuri](https://vndb.org/v29175)
-- [Zhi Yu Zhe: Zhui Yue Zhi Zhao](https://vndb.org/v35539)
+[Adapter notes](../../native-api/guides/vnm.md)
 
-<!-- vndb:end -->
-
-## Implementation and references
-
-- [Adapter guide](../../../crates/crysirror-vnm/README.md)
-- [Implementation](../../../crates/crysirror-vnm/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/vnm.rs)
-
-## Known gaps
-
-| # | Item | Current behaviour | Done when |
-| --- | --- | --- | --- |
-| 1 | Viewport `lod_blur` (inference) | read through a mipmapped backdrop (`Paint::Backdrop { mip_canvas }`): levels are 2×2 averages of the stored colour over the power-of-two canvas, as `generateMipmap`; the original filters between texels in stored (gamma) values, here in linear light. Stale levels (a mipmapped min filter left from the texture's creation, read without a fresh `generateMipmap`) are not kept: such reads use level 0 | traced against the original renderer |
-| 2 | Live2D | through `crysirror-puppet-live2d` (see its README's known gaps); checked with Cubism sample models in synthetic pages, as no corpus game has a Live2D model. Inferences: Cubism 4 culling in ENGINE's render-texture path follows the GL state (ENGINE flips y there but sets `cullFace` only for 2.1); textures drawn from canvases are not implemented (fails by name) | a game with a Live2D model is run |
-| 3 | Inferences | blend 2 (SRC_ALPHA_SATURATE, ONE_MINUS_SRC_COLOR) drawn as screen; quads reaching past a texture are clipped (WebGL clamps to edge texels; equal for transparent edges); the wobble effect's per-corner texture offsets are not affine and follow the first three corners; rule-image transitions sample the mask with flipped v, as the original's bottom-up screen texture does; `drawScreenRect` draws with blending off, here with normal blending over the opaque frame (equal while the program keeps alpha 1) | traced against the original renderer |
-| 4 | Video | gs.Video's element plays on the host media service; its `currentTime` follows the page clock (inferred equal to the host media clock, both driven by frames); `playbackRate` scales both clocks, with the sound time-stretched (pitch kept) by default | traced against a browser |
-| 5 | Platforms | macOS desktop only | each host runs a scripted boot |
+[Game catalog sources](../README.md#vndb-catalog)

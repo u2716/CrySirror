@@ -87,13 +87,14 @@ impl VfsProvider for SoundBank {
     }
 }
 pub fn mount(rt: &mut crysirror_runtime::Runtime) -> anyhow::Result<()> {
-    if !rt.project.clients.iter().any(|c| c.adapter == "rgss") {
+    let uses_bank = |adapter: &str| matches!(adapter, "rgss" | "entisgds");
+    if !rt.project.clients.iter().any(|c| uses_bank(&c.adapter)) {
         return Ok(());
     }
     if let Some(bank) = std::env::var_os("CRYSIRROR_MIDI_SOUNDFONT") {
         let bank = Arc::new(SoundBank(PathBuf::from(bank).canonicalize()?));
         for i in 0..rt.project.clients.len() {
-            if rt.project.clients[i].adapter == "rgss" {
+            if uses_bank(&rt.project.clients[i].adapter) {
                 rt.mount_provider(ClientId(i as u32 + 1), "__midi", bank.clone())?;
             }
         }

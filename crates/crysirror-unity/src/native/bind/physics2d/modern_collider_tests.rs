@@ -5,7 +5,7 @@ use anyhow::Context;
 use std::{env, fs, path::PathBuf};
 
 #[test]
-#[ignore = "exact official Linux x64 Mono modules, 2023.1–2023.2 and 6000.0–6000.7"]
+#[ignore = "exact official desktop x64 Mono modules, 2023.1–2023.2 and 6000.0–6000.7"]
 fn original_modern_collider2d_properties_reach_owned_geometry() -> anyhow::Result<()> {
     let version = env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
@@ -17,7 +17,7 @@ fn original_modern_collider2d_properties_reach_owned_geometry() -> anyhow::Resul
     }
     vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.Physics2DModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(fixture_target()?));
     bind::install(&mut vm, &e);
     let scene = e.world()?.new_scene("Collider shapes", "Collider.unity", 0);
     e.world()?.active_scene = scene;
@@ -122,6 +122,7 @@ fn original_modern_collider2d_properties_reach_owned_geometry() -> anyhow::Resul
         triggers: false,
         mask: Some(1 << 4),
         depth: None,
+        normal: None,
     };
     assert_eq!(overlap(&colliders(&e)?, &filter, &query, None), [id]);
     assert_eq!(

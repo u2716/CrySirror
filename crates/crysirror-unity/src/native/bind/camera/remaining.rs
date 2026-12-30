@@ -24,11 +24,7 @@ struct Motion {
 
 #[derive(Default)]
 struct State {
-    stereo_view: HashMap<i32, [Mat4; 2]>,
-    stereo_projection: HashMap<i32, [Mat4; 2]>,
     motion: HashMap<i32, Motion>,
-    layer_cull: HashMap<i32, Vec<f32>>,
-    scene_mask: HashMap<i32, u64>,
 }
 
 fn state() -> R<std::sync::MutexGuard<'static, State>> {
@@ -122,25 +118,19 @@ fn raycast_try(e: &Engine, vm: &mut Runtime, r: &Value, distance: &Value, mask: 
     Ok(Some(w.wrapper_opt(hit.and_then(|c| w.owner(c).ok()))))
 }
 
-fn stereo_get(e: &Engine, vm: &mut Runtime, id: i32, projection: bool) -> R<[Mat4; 2]> {
-    let stored = { let s = state()?; if projection { s.stereo_projection.get(&id).copied() } else { s.stereo_view.get(&id).copied() } };
-    if let Some(m) = stored {
-        return Ok(m);
+pub(super) fn stereo_get(e: &Engine, vm: &mut Runtime, id: i32, projection: bool) -> R<[Mat4; 2]> {
+    let _ = vm;
+    let stored = stereo::overrides(e, id, projection)?;
+    if let [Some(left), Some(right)] = stored {
+        return Ok([left, right]);
     }
     let v = view(e, id)?;
     if projection {
-        return Ok([v.projection; 2]);
+        return Ok(stored.map(|m| m.unwrap_or(v.projection)));
     }
     let sep = props::get_num(e, id, "m_StereoSeparation", 0.022)? as f32;
-    let _ = vm;
     let eye = |sign: f32| Mat4::from_translation(Vec3::new(-sign * sep * 0.5, 0.0, 0.0)) * v.world_to_camera;
-    Ok([eye(-1.0), eye(1.0)])
-}
-
-fn matrix_array(e: &Engine, vm: &mut Runtime, m: [Mat4; 2]) -> R<Option<Value>> {
-    let ty = e.managed_type(vm, "UnityEngine.Matrix4x4")?;
-    let values = m.iter().map(|m| e.layouts.make(vm, "UnityEngine.Matrix4x4", &m.to_cols_array())).collect::<R<Vec<_>>>()?;
-    Ok(Some(Value::Object(vm.new_array(ty, values)?)))
+    Ok([stored[0].unwrap_or_else(|| eye(-1.0)), stored[1].unwrap_or_else(|| eye(1.0))])
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
@@ -223,49 +213,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
 
     // ---- Stereo without an XR device ----
-    on(vm, e, C, &["GetStereoViewMatrices"], 0, false, |e, vm, a| { let id = camera_id(e, &a[0])?; let m = stereo_get(e, vm, id, false)?; matrix_array(e, vm, m) });
-    on(vm, e, C, &["GetStereoProjectionMatrices"], 0, false, |e, vm, a| { let id = camera_id(e, &a[0])?; let m = stereo_get(e, vm, id, true)?; matrix_array(e, vm, m) });
-    for (name, projection) in [("INTERNAL_CALL_GetStereoViewMatrix", false), ("INTERNAL_CALL_GetStereoProjectionMatrix", true)] {
-        on(vm, e, C, &[name], 3, true, move |e, vm, a| {
-            let id = camera_id(e, &a[0])?;
-            let eye = (a[1].as_i32()? == 1) as usize;
-            let m = stereo_get(e, vm, id, projection)?[eye];
-            e.layouts.put_mat4(vm, &a[2], m)?;
-            Ok(None)
-        });
-    }
-    on(vm, e, C, &["GetStereoNonJitteredProjectionMatrix_Injected"], 2, false, |e, vm, a| {
-        let id = camera_id(e, &a[0])?;
-        let eye = (a[1].as_i32()? == 1) as usize;
-        let m = stereo_get(e, vm, id, true)?[eye];
-        e.layouts.put_mat4(vm, &a[2], m)?;
-        Ok(None)
-    });
-    let set_one = |e: &Engine, vm: &mut Runtime, this: &Value, eye: &Value, m: &Value, projection: bool| -> R<Option<Value>> {
-        let id = camera_id(e, this)?;
-        let eye = (eye.as_i32()? == 1) as usize;
-        let m = e.layouts.mat4(vm, m)?;
-        let mut current = stereo_get(e, vm, id, projection)?;
-        current[eye] = m;
-        let mut s = state()?;
-        if projection { s.stereo_projection.insert(id, current); } else { s.stereo_view.insert(id, current); }
-        Ok(None)
-    };
-    on(vm, e, C, &["SetStereoViewMatrix_Injected"], 2, false, move |e, vm, a| set_one(e, vm, &a[0], &a[1], &a[2], false));
-    on(vm, e, C, &["INTERNAL_CALL_SetStereoViewMatrix"], 3, true, move |e, vm, a| set_one(e, vm, &a[0], &a[1], &a[2], false));
-    on(vm, e, C, &["SetStereoProjectionMatrix_Injected"], 2, false, move |e, vm, a| set_one(e, vm, &a[0], &a[1], &a[2], true));
-    on(vm, e, C, &["INTERNAL_CALL_SetStereoProjectionMatrix"], 3, true, move |e, vm, a| set_one(e, vm, &a[0], &a[1], &a[2], true));
-    let set_both = |e: &Engine, vm: &mut Runtime, this: &Value, l: &Value, r: &Value, projection: bool| -> R<Option<Value>> {
-        let id = camera_id(e, this)?;
-        let pair = [e.layouts.mat4(vm, l)?, e.layouts.mat4(vm, r)?];
-        let mut s = state()?;
-        if projection { s.stereo_projection.insert(id, pair); } else { s.stereo_view.insert(id, pair); }
-        Ok(None)
-    };
-    on(vm, e, C, &["INTERNAL_CALL_SetStereoViewMatrices"], 3, true, move |e, vm, a| set_both(e, vm, &a[0], &a[1], &a[2], false));
-    on(vm, e, C, &["INTERNAL_CALL_SetStereoProjectionMatrices"], 3, true, move |e, vm, a| set_both(e, vm, &a[0], &a[1], &a[2], true));
-    on(vm, e, C, &["ResetStereoViewMatrices"], 0, false, |e, _, a| { let id = camera_id(e, &a[0])?; state()?.stereo_view.remove(&id); Ok(None) });
-    on(vm, e, C, &["ResetStereoProjectionMatrices"], 0, false, |e, _, a| { let id = camera_id(e, &a[0])?; state()?.stereo_projection.remove(&id); Ok(None) });
     on(vm, e, C, &["CopyStereoDeviceProjectionMatrixToNonJittered"], 1, false, |_, _, _| Ok(None));
     on(vm, e, C, &["get_areVRStereoViewMatricesWithinSingleCullTolerance"], 0, false, |_, _, _| Ok(boolean(false)));
 
@@ -332,65 +279,26 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, C, &["INTERNAL_CALL_ResetReplacementShader"], 1, true, |_, _, _| Ok(None));
-    on(vm, e, C, &["INTERNAL_CALL_CalculateFrustumCornersInternal"], 5, true, |e, vm, a| {
-        let id = camera_id(e, &a[0])?;
-        let r = e.layouts.rect(vm, &a[1])?;
-        let z = f32_arg(&a[2])?;
-        let inv = view(e, id)?.projection.inverse();
-        let corner = |x: f32, y: f32| {
-            let (nx, ny) = (x * 2.0 - 1.0, y * 2.0 - 1.0);
-            let near = inv * Vec4::new(nx, ny, -1.0, 1.0);
-            let far = inv * Vec4::new(nx, ny, 1.0, 1.0);
-            let (near, far) = (near.truncate() / near.w, far.truncate() / far.w);
-            let dir = far - near;
-            let t = if dir.z.abs() < 1e-12 { 0.0 } else { (-z - near.z) / dir.z };
-            let p = near + dir * t;
-            Vec3::new(p.x, p.y, -p.z)
-        };
-        let corners = [corner(r[0], r[1]), corner(r[0], r[1] + r[3]), corner(r[0] + r[2], r[1] + r[3]), corner(r[0] + r[2], r[1])];
-        if a[4].is_null() {
-            return Err(host("CalculateFrustumCorners requires a Vector3[4] buffer"));
-        }
-        let array = a[4].as_object()?;
-        for (index, c) in corners.into_iter().enumerate() {
-            let v = e.layouts.new_vec3(vm, c)?;
-            vm.write_byref(&crysirror_dotnet::clr::value::ManagedByRef::ArrayElement { array, index }, v)?;
-        }
-        Ok(None)
-    });
 
     // ---- Settings and state ----
-    let get_cull = |e: &Engine, vm: &mut Runtime, this: &Value| -> R<Option<Value>> {
-        let id = camera_id(e, this)?;
-        let values = if sorting_2017::active(e) {
-            super::culling_2017::layer_values(e, id)?.to_vec()
-        } else {
-            state()?.layer_cull.get(&id).cloned().unwrap_or_else(|| vec![0.0; 32])
-        };
-        let ty = vm.builtin("System.Single");
-        Ok(Some(Value::Object(vm.new_array(ty, values.into_iter().map(Value::F32).collect())?)))
-    };
-    on(vm, e, C, &["get_layerCullDistances", "GetLayerCullDistances"], 0, false, move |e, vm, a| get_cull(e, vm, &a[0]));
-    on(vm, e, C, &["set_layerCullDistances", "SetLayerCullDistances"], 1, false, |e, vm, a| {
-        let id = camera_id(e, &a[0])?;
-        if sorting_2017::active(e) {
-            return super::culling_2017::set_layer_values(e, vm, id, &a[1]).map(|_| None);
-        }
-        let mut values = if a[1].is_null() { Vec::new() } else { vm.array_values(&a[1])?.iter().map(f32_arg).collect::<R<Vec<_>>>()? };
-        values.resize(32, 0.0);
-        state()?.layer_cull.insert(id, values);
-        Ok(None)
-    });
     on(vm, e, C, &["get_overrideSceneCullingMask"], 0, false, |e, _, a| {
         let id = camera_id(e, &a[0])?;
-        Ok(Some(Value::I64(*state()?.scene_mask.get(&id).unwrap_or(&0) as i64)))
+        let value = props::with_fields(e, id, |f, _| override_scene_mask(f))?;
+        Ok(Some(Value::I64(value)))
     });
     on(vm, e, C, &["set_overrideSceneCullingMask"], 1, false, |e, _, a| {
         let id = camera_id(e, &a[0])?;
         let v = match &a[1] { Value::I64(v) => *v as u64, v => v.as_i32()? as u32 as u64 };
-        state()?.scene_mask.insert(id, v);
+        props::update_fields(e, id, |f| props::set_field(f, "crysirror.overrideSceneCullingMask", crate::managed::Value::Int(v as i64)))?;
         Ok(None)
     });
+    if e.since(2020, 1) {
+        on(vm, e, C, &["get_sceneCullingMask"], 0, false, |e, _, a| {
+            let id = camera_id(e, &a[0])?;
+            let mask = props::with_fields(e, id, |f, _| scene_mask(e, f))?;
+            Ok(Some(Value::I64(mask as i64)))
+        });
+    }
     // TransparencySortMode.Default with the default axis.
     on(vm, e, C, &["ResetTransparencySortSettings"], 0, false, |e, _, a| {
         let id = camera_id(e, &a[0])?;
@@ -409,7 +317,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, C, &["RenderDontRestore"], 0, false, |e, vm, a| {
         let id = camera_id(e, &a[0])?;
-        render_target(e, vm, id)?;
+        crate::native::bind::srp::render_camera(e, vm, id)?;
         Ok(None)
     });
     let _ = (bool_arg, put);
@@ -479,7 +387,8 @@ fn install_misc(vm: &mut Runtime, e: &Shared) {
         on(vm, e, C, names, arity, false, |e, vm, a| {
             let id = me(e, a)?;
             let h = props::get_num(e, id, "crysirror.scene", 0.0)? as i32;
-            let v = crate::native::bind::text::make_struct(e, vm, "UnityEngine.SceneManagement.Scene", &[("m_Handle", Value::I32(h))])?;
+            let ty = e.managed_type(vm, "UnityEngine.SceneManagement.Scene")?;
+            let v = crate::native::bind::scenes::handle::scene_value(vm, ty, h)?;
             put(vm, &a[1], v)?;
             Ok(None)
         });
@@ -487,7 +396,8 @@ fn install_misc(vm: &mut Runtime, e: &Shared) {
     on(vm, e, C, &["set_scene_Injected", "INTERNAL_set_scene"], 1, false, |e, vm, a| {
         let id = me(e, a)?;
         let v = crate::native::math::deref(vm, &a[1])?;
-        let h = crate::native::bind::extras::get_field(vm, &v, "m_Handle")?.as_i32()?;
+        let h = crate::native::bind::extras::get_field(vm, &v, "m_Handle")?;
+        let h = crate::native::bind::entity_ids::decode(vm, &h)?;
         props::update_fields(e, id, |f| props::set_field(f, "crysirror.scene", crate::managed::Value::Int(i64::from(h))))?;
         Ok(None)
     });
@@ -498,17 +408,7 @@ fn install_misc(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[1], v)?;
         Ok(None)
     });
-    // Scripted camera rendering into cubemaps needs device rendering of
-    // the scene, which scripts cannot read back here: unsupported (false).
-    for (name, arity) in [("Internal_RenderToCubemapRT", 2usize), ("Internal_RenderToCubemapTexture", 2), ("RenderToCubemapImpl", 2), ("RenderToCubemapEyeImpl", 3)] {
-        on(vm, e, C, &[name], arity, false, |e, _, _| {
-            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                e.warn("Camera.RenderToCubemap is not supported: scene rendering is not read back into textures");
-            }
-            Ok(boolean(false))
-        });
-    }
+    cubemap::install(vm, e);
     // 2017.4 target-buffer forms; device buffers are not separate here.
     on(vm, e, C, &["SetTargetBuffersImpl", "SetTargetBuffersMRTImpl"], 2, false, |_, _, _| Ok(None));
 }

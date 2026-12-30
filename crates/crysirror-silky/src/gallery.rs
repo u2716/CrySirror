@@ -26,25 +26,26 @@ pub struct Catalogue {
     overview_captions: BTreeMap<u32, String>,
 }
 
+pub(crate) fn image(pe: &PeData<'_>, va: u32) -> Result<String> {
+    let raw = pe.va_slice(u64::from(va), 32)?;
+    let end = raw
+        .iter()
+        .position(|v| *v == 0)
+        .context("unterminated Silky CG filename")?;
+    let name = std::str::from_utf8(&raw[..end])?.to_ascii_uppercase();
+    ensure!(
+        name.strip_suffix(".AKB")
+            .is_some_and(|stem| !stem.is_empty()
+                && stem.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')),
+        "invalid Silky CG image name"
+    );
+    Ok(format!("silky/layer/{name}"))
+}
+
 impl Catalogue {
     pub fn load(pe: &PeData<'_>) -> Result<Self> {
         fn word(b: &[u8]) -> u32 {
             u32::from_le_bytes(b[..4].try_into().unwrap())
-        }
-        fn image(pe: &PeData<'_>, va: u32) -> Result<String> {
-            let raw = pe.va_slice(u64::from(va), 32)?;
-            let end = raw
-                .iter()
-                .position(|v| *v == 0)
-                .context("unterminated Silky CG filename")?;
-            let name = std::str::from_utf8(&raw[..end])?.to_ascii_uppercase();
-            ensure!(
-                name.strip_suffix(".AKB")
-                    .is_some_and(|stem| !stem.is_empty()
-                        && stem.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')),
-                "invalid Silky CG image name"
-            );
-            Ok(format!("silky/layer/{name}"))
         }
         let mut images = Vec::with_capacity(IMAGES);
         for row in pe.rva_slice(0x169fd0, (IMAGES + 1) * 36)?.chunks_exact(36) {

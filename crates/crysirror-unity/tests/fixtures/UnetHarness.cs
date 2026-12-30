@@ -112,13 +112,11 @@ public static class UnetHarness {
         if (!T.Send(first,c,0,bytes,2,out error) || error!=0) return 44;
         if (T.ReceiveFromHost(second,out peer,out channel,bytes,20,out count,out error)!=NetworkEventType.ConnectEvent) return 45;
         if (T.ReceiveFromHost(second,out peer,out channel,bytes,20,out count,out error)!=NetworkEventType.DataEvent || count!=2) return 46;
-#if !AI
         UnityEngine.Networking.Types.NetworkID network;
         UnityEngine.Networking.Types.NodeID node;
         T.GetConnectionInfo(first,c,out address,out port,out network,out node,out error);
         if (port!=25431 || address!="127.0.0.1" || error!=0) return 47;
         if (T.GetIncomingMessageQueueSize(second,out error)!=0 || error!=0) return 48;
-#endif
 #if !KKS
         if (T.GetCurrentRtt(first,c,out error)!=0 || T.GetNetworkLostPacketNum(first,c,out error)!=0) return 49;
 #endif

@@ -110,6 +110,11 @@ pub trait VmAdapter {
     fn snapshot(&self) -> Result<Vec<u8>>;
     /// Implementations must validate before replacing live VM state.
     fn restore(&mut self, bytes: &[u8]) -> Result<()>;
+    /// Visit client-relative immutable RGBA uploads that this VM's snapshot
+    /// can reproduce through `restore_resources`. The host checks the paths
+    /// against the client's live leases and the staged, content-addressed
+    /// uploads. Worker publications and replaceable surfaces are ineligible.
+    fn visit_snapshot_uploads(&self, _visit: &mut dyn FnMut(&str)) {}
     /// Rebuild immutable generated assets after validated restore, without
     /// advancing the VM. The supplied host rejects writes and scene mutations.
     fn restore_resources(&mut self, _host: &mut dyn HostServices) -> Result<()> {

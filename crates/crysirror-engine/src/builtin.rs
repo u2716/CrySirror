@@ -445,7 +445,9 @@ fn parse_spawn(cx: &mut EngineContext, spec: &Value, id: u32) -> Result<EntitySp
             Some(l) => Some(parse_light(l)?),
             None => None,
         },
+        light_layers: None,
         diffuse_probe: None,
+        probe_occlusion: None,
         reflection_probe: spec.field("reflectionProbe").map(parse_probe).transpose()?,
         irradiance_volume: spec
             .field("irradianceVolume")

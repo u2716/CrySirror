@@ -54,7 +54,7 @@ fn compare(
     assert_eq!(actual, expected, "{relative}");
 }
 #[test]
-#[ignore = "requires complete pinned arc_unpacker checkout via ARC_UNPACKER_SOURCE; no fixture binaries are distributed"]
+#[ignore = "requires complete pinned upstream checkout via ARC_UNPACKER_SOURCE; no fixture binaries are distributed"]
 fn original_cpp_declared_fixture_outputs_match_the_rust_archive_plugins() {
     let root = PathBuf::from(
         std::env::var_os("ARC_UNPACKER_SOURCE").expect("ARC_UNPACKER_SOURCE required"),

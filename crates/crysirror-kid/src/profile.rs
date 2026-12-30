@@ -8,7 +8,7 @@
 /// block, `f` attribute word and file, `n` index in the file name table, `c` selector
 /// byte with an expression after selectors 0 and 2, `s` string, `l` number of 32 bits,
 /// `z` zero byte, digit: raw bytes, `.`: ends the block.
-/// `z` and `.` are not operands. Groups `fe` and `ff` have no operation byte.
+/// `z` and `.` are not operands. Groups `fd`, `fe` and `ff` have no operation byte.
 pub type Instruction = (u16, &'static str, Option<Op>);
 
 /// Meanings. The numbers are operand positions; `transition` is one whose value
@@ -181,6 +181,35 @@ pub enum Op {
 pub enum System {
     /// Nothing happens; the operands are read and dropped.
     Nothing,
+    /// Never7win_3d.exe's commands, table 0x434b70.
+    NeverScreen,
+    NeverSprite,
+    NeverCursor,
+    RestoreBackground,
+    RestoreCharacters,
+    NeverAlbum,
+    Prompt,
+    PromptCursor,
+    ReleaseThread,
+    BlockAddress,
+    CopyFlag,
+    WaitKey,
+    TimedKey,
+    ScriptBlock,
+    TimerRamp,
+    AppendLog,
+    CdMusic,
+    CdSound,
+    TimerWait,
+    ClearBackground,
+    MoveCharacter,
+    CharacterPair,
+    Score,
+    CalendarPage,
+    SaveProgress,
+    ReadProgress,
+    ShowBox,
+    NewStory,
     /// `0x4270e0`: everything starts again from `startup`.
     Restart,
     /// `0x427f70`: the game ends.
@@ -395,10 +424,10 @@ pub enum Slot {
     Fixed(i32),
 }
 
-/// Conversation tokens; every other byte from 0x20 on, tab and line feed are text.
+/// Conversation tokens. Control bytes 09 and 0a carry expressions in both Windows VMs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TokenKind {
-    /// No known meaning; the layout uses `a` and `b`.
+    /// Edition-specific control; the layout uses `a` and `b`.
     Other(&'static str),
     NewLine,
     /// Waits for the reader; the page stays open.
@@ -419,7 +448,7 @@ pub enum TokenKind {
     Option,
     /// A subtype: 4 ends the page.
     Format,
-    /// A size; from here on the page has large letters. Only 3 is known.
+    /// A byte indexing the font sizes at 0x4156b0.
     Size,
 }
 
@@ -455,6 +484,8 @@ pub enum Stops {
 /// Named as in the references. How they look here is this crate's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Effect {
+    Map,
+    MapRoute,
     StrongShake,
     Shake,
     LongShake,
@@ -532,7 +563,59 @@ pub fn find<T: Copy>(table: &[(i32, T)], number: i32) -> Option<T> {
     table.iter().find(|row| row.0 == number).map(|row| row.1)
 }
 
+// Same dispatch in Ever17PC (0x44dac4/0x44db8c) and Never7win_3d
+// (0x435544/0x43560c). Only handlers with different immediates need a second row.
 const COMMON: &[Instruction] = &[
+    (0x0002, "a", Some(Op::System(System::ReleaseThread))),
+    (0x0009, "d", Some(Op::System(System::BlockAddress))),
+    (0x0014, "aa", Some(Op::System(System::CopyFlag))),
+    (0x0016, "aa", Some(Op::System(System::WaitKey))),
+    (0x0017, "aaa", Some(Op::System(System::TimedKey))),
+    (0x0018, "aa", Some(Op::Own { index: 0, value: 1 })),
+    (0x001b, "", Some(Op::Mark)),
+    (0x001c, "aa", Some(Op::System(System::Nothing))),
+    (0x001e, "sw.", Some(Op::System(System::ScriptBlock))),
+    (0x001f, "", Some(Op::System(System::AppendLog))),
+    (0x800c, "bw", Some(Op::FarJump { slot: 0, target: 1 })),
+    (0x800d, "bw", Some(Op::FarCall { slot: 0, target: 1 })),
+    (
+        0x800f,
+        "ww",
+        Some(Op::Loop {
+            target: 0,
+            count: 1,
+        }),
+    ),
+    (
+        0x8010,
+        "bwe",
+        Some(Op::FlagJump {
+            wanted: 0,
+            flag: 1,
+            target: 2,
+        }),
+    ),
+    (0x8014, "ww", Some(Op::System(System::CopyFlag))),
+    (
+        0x8015,
+        "blbe",
+        Some(Op::KeyJump {
+            buttons: 1,
+            target: 3,
+        }),
+    ),
+    (0x8016, "lb", Some(Op::System(System::WaitKey))),
+    (0x8017, "wlb", Some(Op::System(System::TimedKey))),
+    (
+        0x8019,
+        "bb",
+        Some(Op::Group {
+            group: 0,
+            action: 1,
+        }),
+    ),
+    (0x801c, "bb", Some(Op::Mark)),
+    (0x8101, "lw", Some(Op::System(System::PictureWait))),
     (0x0000, "", Some(Op::Exit)),
     (
         0x0001,
@@ -598,6 +681,8 @@ const COMMON: &[Instruction] = &[
             action: 1,
         }),
     ),
+    // 0x421188 / 0x426df7 both branch FD and FF to the same u16 talk index.
+    (0xfd00, "w", Some(Op::Talk(0))),
     (0xfe00, "a", Some(Op::Store(0))),
     (0xff00, "w", Some(Op::Talk(0))),
 ];
@@ -630,6 +715,24 @@ const fn image(view: View, transition: usize, keep: bool) -> Op {
 const LAST_SLOT: Slot = Slot::Fixed(4);
 
 const EVER17_INSTRUCTIONS: &[Instruction] = &[
+    (0x001d, "", Some(Op::Yield)), // 0x426f70 modal diagnostic
+    (0x0022, "a", Some(Op::System(System::TimerWait))),
+    (0x0029, "aaaa", Some(Op::System(System::TimerRamp))),
+    // The last entries of both table pairs point to 0x426f60 (bare ret).
+    (0x002a, "", Some(Op::System(System::Stall))),
+    (0x011a, "", Some(Op::System(System::Stall))),
+    (
+        0x8001,
+        "bbe",
+        Some(Op::Thread {
+            group: 0,
+            slot: 1,
+            target: 2,
+        }),
+    ),
+    (0x8011, "bw", Some(Op::FlagWait { value: 0, flag: 1 })),
+    (0x8012, "w", Some(Op::SetFlag(0))),
+    (0x8119, "w", Some(Op::System(System::Wait))),
     (0x001a, "", Some(Op::Handle)),
     (0x0003, "", Some(Op::System(System::Restart))),
     (0x0020, "", Some(Op::System(System::Quit))),
@@ -681,7 +784,6 @@ const EVER17_GROUPS: &[Instruction] = &[
     (0x0117, "aa", Some(Op::System(System::MaskSweep))),
     (0x0118, "", Some(Op::System(System::KeepScreen))),
     (0x0119, "a", Some(Op::System(System::Wait))),
-    (0x1000, "", None),
     (0x1001, "s.", Some(Op::Script(0))),
     (
         0x1003,
@@ -701,10 +803,8 @@ const EVER17_GROUPS: &[Instruction] = &[
         }),
     ),
     (0x1006, "", Some(Op::SoundStop)),
-    // `0x41da30`: waits until sound channel 0 ends; a confirm press or skipping stops
-    // it. The reader's own pace already covers it here.
-    (0x1007, "", Some(Op::Mark)),
-    (0x1008, "s2", Some(Op::Chapter(0))),
+    // 0x41dc13..0x41dc24 advances by strlen + 1. Use the program's
+    // voice routine here too. The following two bytes are a new opcode.
     (0x100c, "faa", Some(image(View::Whole, 1, false))),
     (
         0x100d,
@@ -714,7 +814,6 @@ const EVER17_GROUPS: &[Instruction] = &[
             transition: 1,
         }),
     ),
-    (0x100e, "a", None),
     (
         0x100f,
         "afaa",
@@ -751,9 +850,6 @@ const EVER17_GROUPS: &[Instruction] = &[
         }),
     ),
     (0x1014, "aaa", Some(Op::Order(0))),
-    // `0x41fcb0`: brightness of character slot 0 or 1 (and the slots in bits 2 and 3) in
-    // fifteenths; above 15 a mode. Characters keep their own look here.
-    (0x1015, "aa", Some(Op::Mark)),
     (
         0x1016,
         "fffaaaa",
@@ -767,7 +863,7 @@ const EVER17_GROUPS: &[Instruction] = &[
         }),
     ),
     (0x1018, "", Some(Op::HideBox)),
-    (0x1019, "", Some(Op::Mark)),
+    (0x1019, "", Some(Op::System(System::ShowBox))),
     (
         0x101a,
         "aa",
@@ -776,38 +872,18 @@ const EVER17_GROUPS: &[Instruction] = &[
             id: Some(1),
         }),
     ),
-    (0x101b, "a", None),
     (0x101d, "f", Some(WHOLE)),
     (0x101e, "a", Some(Op::Delay(0))),
     (0x101f, "aa", Some(Op::Clock(0, 1))),
     (0x1020, "a", Some(Op::Effect(0))),
     (0x1021, "a", Some(Op::EffectStop(0))),
-    (0x1023, "a", None),
     (0x1024, "a", Some(Op::Section(0))),
-    (0x1025, "a", None),
-    (0x1026, "a", None),
     (0x1027, "faa", Some(image(View::Whole, 1, false))),
-    // `0x422cf0`: shows the character picture queued by `10-27`.
-    (0x1028, "", None),
-    (0x1029, "", None),
-    (0x102a, "a", None),
     // `0x4236e0`: the text box's picture (0 to 2) and fading (3, 4); own look here.
-    (0x102b, "a", Some(Op::Mark)),
-    (0x102c, "c", None),
-    (0x102d, "a", None),
-    (0x102e, "aa", None),
+    (0x102b, "a", Some(Op::System(System::TextBoxLook))),
     (0x1037, "f", Some(Op::Wallpaper(0))),
-    (0x1038, "", None),
     (0x1039, "s", Some(Op::Movie(0))),
-    // `0x424fa0` closes the movie and starts the music again, `0x425130` shows (1) or
-    // hides (0) its layer and `0x4251d0` leaves in thread variable 7 whether it still
-    // plays. The player plays a movie through at `1039`, so it has ended by then.
-    (0x103a, "", Some(Op::Mark)),
-    (0x103b, "a", Some(Op::Mark)),
     (0x103c, "", Some(Op::MovieDone)),
-    // `0x4252f0`: two data blocks.
-    (0x103e, "dd", None),
-    (0x103f, "a", None),
     (0x1040, "faaaaaa", Some(image(View::Rect(3), 1, true))),
     (
         0x1041,
@@ -818,30 +894,12 @@ const EVER17_GROUPS: &[Instruction] = &[
             scale: 1,
         }),
     ),
-    // `0x424c50`: music volume in hundredths of the setting; the player keeps its own.
-    (0x1043, "a", Some(Op::Mark)),
-    (0x1044, "", None),
     (0x1045, "aa", Some(Op::TransitionTime(0))),
     (0x1046, "a", Some(Op::Perspective(0))),
     // `0x427280` reads a word.
     (0x8005, "w", Some(Op::Delay(0))),
     (0x8013, "w", Some(Op::ClearFlag(0))),
     (0x8018, "bl", Some(Op::Own { index: 0, value: 1 })),
-    // Group 10 layouts read from the handler table at `0x44ccb0`.
-    (0x1002, "as", None),
-    (0x1009, "", None),
-    (0x100a, "faaa", None),
-    (0x100b, "aa", None),
-    (0x101c, "aad", None),
-    (0x102f, "a", None),
-    (0x1030, "f", None),
-    (0x1031, "aaa", None),
-    (0x1032, "aa", None),
-    (0x1033, "a", None),
-    (0x1034, "aa", None),
-    (0x1035, "aaa", None),
-    (0x1036, "aaa", None),
-    (0x103d, "a", None),
 ];
 
 /// *Ever17*'s group 10 by its handler table at `0x44ccb0`, for the program's own start.
@@ -850,7 +908,7 @@ const EVER17_PROGRAM: &[Instruction] = &[
     (0x1000, "", Some(Op::System(System::Reset))),
     // `0x41d3b0` loads into the thread's slot and goes to its start.
     (0x1001, "s.", Some(Op::Script(0))),
-    (0x1002, "as.", Some(Op::System(System::CallScript))),
+    (0x1002, "as", Some(Op::System(System::CallScript))),
     (0x1003, "aa", Some(Op::System(System::Music))),
     (0x1004, "", Some(Op::System(System::MusicFade))),
     (0x1005, "saa", Some(Op::System(System::Sound))),
@@ -871,7 +929,7 @@ const EVER17_PROGRAM: &[Instruction] = &[
     (0x1014, "aaa", Some(Op::System(System::Order))),
     (0x1015, "aa", Some(Op::System(System::Brightness))),
     (0x1016, "fffaaaa", Some(Op::System(System::ThreeCharacters))),
-    (0x1017, "", None),
+    (0x1017, "", Some(Op::System(System::Stall))),
     (0x1018, "", Some(Op::System(System::CloseTextBox))),
     (0x1019, "", Some(Op::System(System::OpenTextBox))),
     (0x101a, "aa", Some(Op::System(System::Choice))),
@@ -914,23 +972,15 @@ const EVER17_PROGRAM: &[Instruction] = &[
     (0x103f, "a", Some(Op::System(System::ClearDrawing))),
     (0x1040, "faaaaaa", Some(Op::System(System::BackgroundPart))),
     (0x1041, "aaaaa", Some(Op::System(System::Zoom))),
-    (0x1042, "", None),
+    (0x1042, "", Some(Op::System(System::Stall))),
     (0x1043, "a", Some(Op::System(System::MusicVolume))),
     (0x1044, "", Some(Op::System(System::ShowQueuedBackground))),
     (0x1045, "aa", Some(Op::System(System::Flash))),
     (0x1046, "a", Some(Op::System(System::TextBoxColor))),
-    (0x1047, "", None),
+    (0x1047, "", Some(Op::System(System::Stall))),
 ];
 
 /// Meanings that the descendant engine shows, with the same numbers and operands.
-/// *Ever17*'s program confirms them (its handler tables are at `0x44dac4` for group 00
-/// and `0x44db8c` for group 80, which is group 00 with plain numbers in place of
-/// expressions); *Never7*'s program has not been read, so they stay unconfirmed there.
-const DESCENT: &[u16] = &[
-    0x0000, 0x0001, 0x0004, 0x000c, 0x000d, 0x000f, 0x0010, 0x0011, 0x0012, 0x0013, 0x0019,
-];
-const NEVER7_DESCENT: &[u16] = &[0x8001, 0x8011, 0x8012];
-
 pub static EVER17: Profile = Profile {
     name: "Ever17",
     start: "op00",
@@ -955,13 +1005,19 @@ pub static EVER17: Profile = Profile {
         (0x03, TokenKind::Page),
         (0x04, TokenKind::Pause),
         (0x05, TokenKind::Other("a")),
-        (0x0a, TokenKind::Condition),
+        (0x06, TokenKind::Other("aa")),
+        (0x07, TokenKind::Other("aa")),
+        (0x08, TokenKind::Other("")),
+        (0x09, TokenKind::Other("a")),
+        (0x0a, TokenKind::Other("a")),
         (0x0b, TokenKind::Choice),
         (0x0c, TokenKind::Other("")),
         (0x0d, TokenKind::Voice),
         (0x0e, TokenKind::Section),
+        (0x0f, TokenKind::Other("")),
         (0x10, TokenKind::Format),
         (0x11, TokenKind::Size),
+        (0x12, TokenKind::Other("")),
         (0x14, TokenKind::Other("b")),
     ],
     // e17p marks 3 as unconfirmed.
@@ -984,20 +1040,42 @@ pub static EVER17: Profile = Profile {
         (0, Effect::StrongShake),
         (1, Effect::StrongShake),
         (2, Effect::Shake),
+        (3, Effect::Shake),
         (4, Effect::StrongShake),
         (5, Effect::Shake),
+        (6, Effect::Shake),
         (8, Effect::LongShake),
+        (9, Effect::LongShake),
+        (10, Effect::LongShake),
         (12, Effect::LongShake),
+        (13, Effect::LongShake),
+        (14, Effect::LongShake),
+        (15, Effect::Petals),
+        (16, Effect::Petals),
+        (17, Effect::Petals),
         (18, Effect::Petals),
         (19, Effect::Mist),
+        (20, Effect::Mist),
+        (21, Effect::Mist),
+        (22, Effect::Mist),
+        (23, Effect::Mist),
+        (24, Effect::Mist),
         (26, Effect::Rain),
         (27, Effect::Rays),
+        (28, Effect::Rays),
+        (29, Effect::Rays),
+        (30, Effect::Rays),
+        (31, Effect::Rays),
         (32, Effect::WhiteEdges),
+        // 33..40 and 43 use system threads and their surface cells.
         (41, Effect::Snow),
+        (42, Effect::Snow),
         (44, Effect::Filter),
         (45, Effect::Blink),
         (46, Effect::Flash),
         (47, Effect::PinkBars { direction: 570 }),
+        (48, Effect::Map),
+        (49, Effect::MapRoute),
     ],
     // Each group ends the effects whose program tasks (300 to 335) its stop function ends.
     groups: &[
@@ -1035,18 +1113,53 @@ pub static EVER17: Profile = Profile {
 };
 
 const NEVER7_INSTRUCTIONS: &[Instruction] = &[
-    (0x0003, "", None),
-    (0x001a, "", None),
-    (0x0020, "", None),
-    (0x0021, "", None),
-    (0x0022, "a", None),
-    (0x0102, "aafad", None),
-    (0x0103, "aaaad", None),
-    (0x0113, "aafad", None),
-    (0x0117, "aa", None),
-    (0x1000, "", None),
+    // The final entries of the three table pairs point to 0x4150a0 (bare ret).
+    (0x0023, "", Some(Op::System(System::Stall))),
+    (0x0118, "", Some(Op::System(System::Stall))),
+    (0x102f, "", Some(Op::System(System::Stall))),
+    (0x001d, "", Some(Op::Mark)),
+    (0x0105, "aa", Some(Op::System(System::FillSurface))),
+    (0x0106, "aad", Some(Op::System(System::SurfaceCells))),
+    (0x0107, "aa", Some(Op::System(System::Motion))),
+    (0x0108, "aaaa", Some(Op::System(System::MotionSet))),
+    (0x0109, "", Some(Op::System(System::MotionClear))),
+    (0x010a, "aa", Some(Op::System(System::HitPoint))),
+    (0x010b, "a", Some(Op::System(System::HitThread))),
+    (0x010c, "a", Some(Op::System(System::HitGroup))),
+    (0x010d, "", Some(Op::Mark)),
+    (0x010e, "", Some(Op::Mark)),
+    (0x010f, "aa", Some(Op::System(System::Nothing))),
+    (0x0110, "a", Some(Op::System(System::ScreenMode(Some(1))))),
+    (0x0111, "", Some(Op::System(System::ScreenMode(Some(4))))),
+    (0x0112, "aa", Some(Op::System(System::MoveSurface))),
+    // 0x435544 and 0x43560c dispatch the expression and immediate forms.
+    (0x8005, "w", Some(Op::Delay(0))),
+    (0x8013, "w", Some(Op::ClearFlag(0))),
+    (0x8018, "bl", Some(Op::Own { index: 0, value: 1 })),
+    // 0x434714. The two image loaders use the same file operand.
+    (0x0100, "d", Some(Op::System(System::SecondProgram))),
+    (0x0101, "aa", Some(Op::System(System::PictureWait))),
+    (0x0104, "a", Some(Op::System(System::FreeSurface))),
+    (0x0114, "aa", Some(Op::System(System::MaskWaves))),
+    (0x0115, "aa", Some(Op::System(System::MaskRamp))),
+    (0x0116, "aa", Some(Op::System(System::MaskStep))),
+    (0x1013, "aa", Some(Op::System(System::MoveCharacter))),
+    (0x1018, "", Some(Op::HideBox)),
+    (0x1019, "", Some(Op::System(System::ShowBox))),
+    (0x101d, "", Some(Op::System(System::ReadProgress))),
+    (0x1024, "a", Some(Op::System(System::MovieShow))),
+    (0x0003, "", Some(Op::System(System::Restart))),
+    (0x001a, "", Some(Op::Handle)),
+    (0x0020, "", Some(Op::System(System::Quit))),
+    (0x0021, "", Some(Op::System(System::TimerStart))),
+    (0x0022, "a", Some(Op::System(System::TimerWait))),
+    (0x0102, "aafad", Some(Op::System(System::LoadSurface))),
+    (0x0103, "aaaad", Some(Op::System(System::CreateSurface))),
+    (0x0113, "aafad", Some(Op::System(System::LoadSurface))),
+    (0x0117, "aa", Some(Op::System(System::MaskSweep))),
+    (0x1000, "", Some(Op::System(System::NewStory))),
     (0x1001, "a", Some(Op::Effect(0))),
-    (0x1002, "a", None),
+    (0x1002, "a", Some(Op::EffectStop(0))),
     (
         0x1003,
         "a",
@@ -1056,22 +1169,15 @@ const NEVER7_INSTRUCTIONS: &[Instruction] = &[
         }),
     ),
     (0x1004, "s.", Some(Op::Script(0))),
-    (0x1005, "as", Some(Op::CallScript(1))),
-    (0x1006, "a", None),
-    (0x1007, "", None),
-    (
-        0x1008,
-        "sa",
-        Some(Op::Sound {
-            name: 0,
-            channel: None,
-        }),
-    ),
-    (0x1009, "", None),
-    (0x100a, "", None),
+    (0x1005, "as", Some(Op::System(System::CallScript))),
+    (0x1006, "a", Some(Op::System(System::CdMusic))),
+    (0x1007, "", Some(Op::MusicStop)),
+    (0x1008, "sa", Some(Op::System(System::CdSound))),
+    (0x1009, "", Some(Op::SoundStop)),
+    (0x100a, "", Some(Op::System(System::SoundWait))),
     (0x100b, "s", Some(Op::Voice(0))),
     (0x100c, "faaa", Some(image(View::Step(1), 2, false))),
-    (0x100d, "a", None),
+    (0x100d, "a", Some(Op::System(System::ClearBackground))),
     // Three ticks per unit is a guess of the reference.
     (
         0x100e,
@@ -1082,7 +1188,14 @@ const NEVER7_INSTRUCTIONS: &[Instruction] = &[
             scale: 3,
         }),
     ),
-    (0x100f, "aaa", None),
+    (
+        0x100f,
+        "aaa",
+        Some(Op::Fill {
+            color: 0,
+            transition: 1,
+        }),
+    ),
     (0x1010, "faa", Some(image(View::Top, 1, false))),
     (
         0x1011,
@@ -1100,7 +1213,7 @@ const NEVER7_INSTRUCTIONS: &[Instruction] = &[
             transition: None,
         }),
     ),
-    (0x1014, "fafa", None),
+    (0x1014, "fafa", Some(Op::System(System::CharacterPair))),
     (
         0x1015,
         "a",
@@ -1109,20 +1222,27 @@ const NEVER7_INSTRUCTIONS: &[Instruction] = &[
             transition: None,
         }),
     ),
-    (0x1016, "aa", None),
+    (0x1016, "aa", Some(Op::System(System::Score))),
     (0x1017, "", Some(Op::ClockVariables(252, 253))),
-    (0x101a, "a", None),
-    (0x101b, "f", None),
-    (0x101c, "", None),
-    (0x101e, "", None),
+    (0x101a, "a", Some(Op::Perspective(0))),
+    (0x101b, "f", Some(Op::System(System::CalendarPage))),
+    (0x101c, "", Some(Op::Mark)),
+    (0x101e, "", Some(Op::System(System::SaveProgress))),
+    (0x101f, "", Some(Op::System(System::Stall))),
     (0x1022, "s", Some(Op::Movie(0))),
-    (0x1023, "", None),
-    (0x1027, "a", None),
-    (0x1028, "", None),
-    (0x1029, "", None),
-    (0x102c, "a", None),
-    (0x102d, "", None),
-    (0x102e, "a", None),
+    (0x1023, "", Some(Op::System(System::MovieClose))),
+    (0x1020, "a", Some(Op::System(System::NeverSprite))),
+    (0x1021, "a", Some(Op::System(System::NeverCursor))),
+    (0x1025, "a", Some(Op::System(System::SystemData))),
+    (0x1026, "a", Some(Op::System(System::TitleMenu))),
+    (0x1027, "a", Some(Op::System(System::NeverScreen))),
+    (0x1028, "", Some(Op::System(System::RestoreBackground))),
+    (0x1029, "", Some(Op::System(System::RestoreCharacters))),
+    (0x102a, "a", Some(Op::System(System::NeverAlbum))),
+    (0x102b, "a", Some(Op::System(System::Prompt))),
+    (0x102c, "a", Some(Op::System(System::PromptCursor))),
+    (0x102d, "", Some(Op::MovieDone)),
+    (0x102e, "a", Some(Op::System(System::MovieBefore))),
     (
         0x8001,
         "bbe",
@@ -1151,8 +1271,8 @@ pub static NEVER7: Profile = Profile {
         system: "system.dat",
     },
     instructions: &[COMMON, NEVER7_INSTRUCTIONS],
-    unconfirmed: &[DESCENT, NEVER7_DESCENT],
-    borrowed: &[EVER17_GROUPS],
+    unconfirmed: &[],
+    borrowed: &[EVER17_GROUPS, EVER17_PROGRAM],
     program: &[],
     tokens: &[
         (0x00, TokenKind::Other("")),
@@ -1161,22 +1281,75 @@ pub static NEVER7: Profile = Profile {
         (0x03, TokenKind::Page),
         (0x04, TokenKind::Pause),
         (0x05, TokenKind::Other("aa")),
+        (0x06, TokenKind::Other("aa")),
+        (0x07, TokenKind::Other("aa")),
+        (0x08, TokenKind::Other("")),
+        (0x09, TokenKind::Other("a")),
+        (0x0a, TokenKind::Other("a")),
         (0x0b, TokenKind::Option),
         (0x0c, TokenKind::Other("")),
     ],
-    colors: &[],
+    colors: &[(0, [0; 3]), (1, [255; 3])],
     tints: &[(0, [32, 32, 32])],
     transitions: &[
         (0, Transition::Fade),
+        (1, Transition::Fade),
+        (2, Transition::Fade),
+        (3, Transition::Fade),
+        (6, Transition::Fade),
+        (7, Transition::Fade),
+        (8, Transition::Fade),
         (4, Transition::Bars { reverse: false }),
         (5, Transition::Bars { reverse: true }),
     ],
-    effects: &[(28, Effect::Rays), (32, Effect::WhiteEdges)],
-    groups: &[],
-    track_prefix: None,
+    // Starts at 0x4349e0, stops at 0x4349a8. The unused start slots
+    // call 0x4150a0 after the dispatcher has consumed the operand.
+    effects: &[
+        (4, Effect::StrongShake),
+        (5, Effect::Shake),
+        (6, Effect::Shake),
+        (12, Effect::LongShake),
+        (13, Effect::LongShake),
+        (14, Effect::LongShake),
+        (15, Effect::Petals),
+        (16, Effect::Petals),
+        (17, Effect::Petals),
+        (18, Effect::Petals),
+        (19, Effect::Mist),
+        (20, Effect::Mist),
+        (21, Effect::Mist),
+        (22, Effect::Mist),
+        (23, Effect::Mist),
+        (24, Effect::Mist),
+        (26, Effect::Rain),
+        (27, Effect::Rays),
+        (28, Effect::Rays),
+        (29, Effect::Rays),
+        (30, Effect::Rays),
+        (31, Effect::Rays),
+        (32, Effect::WhiteEdges),
+        (33, Effect::WhiteEdges),
+    ],
+    groups: &[
+        (0, Stops::Only(&[19, 20, 22, 23])),
+        (1, Stops::Only(&[20, 23])),
+        (2, Stops::Only(&[19, 22])),
+        (3, Stops::Only(&[20, 23])),
+        (4, Stops::Only(&[21, 24])),
+        (5, Stops::Only(&[])),
+        (6, Stops::Only(&[26])),
+        (7, Stops::Only(&[27, 28, 29, 30])),
+        (8, Stops::All),
+        (9, Stops::Only(&[31])),
+        (10, Stops::Only(&[])),
+        (11, Stops::Only(&[4, 5, 6, 12, 13, 14])),
+        (12, Stops::Only(&[15, 16, 17, 18])),
+        (13, Stops::Only(&[32, 33])),
+    ],
+    track_prefix: Some("cdda/track"),
     loop_ending: None,
-    movies: None,
-    kept: &[],
+    movies: Some(["movie", "avi"]),
+    kept: &[200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210],
     placement: Placement::Centre {
         first: 600.0,
         step: -200.0,
@@ -1196,10 +1369,22 @@ impl Profile {
     /// The layout and meaning of an instruction, with [`Profile::program`] first when
     /// `program` is set.
     pub fn instruction_in(&self, code: u16, program: bool) -> Option<(&'static str, Option<Op>)> {
+        // Both dispatchers mask the group with 0x7f before selecting the
+        // high-bit table. Never 7 (0x434a68 / 0x434b70) has identical
+        // handlers. Ever17 (0x44ccb0 / 0x44cdd8) redirects some slots to
+        // 0x426f60, which does not even advance past the opcode.
+        let code = match code {
+            0x9000..=0x902f if self == &NEVER7 => code & 0x7fff,
+            0x9000..=0x9047 if self == &EVER17 => match code as u8 {
+                0..=0x0f | 0x19 | 0x40 | 0x41 | 0x43..=0x46 => code & 0x7fff,
+                _ => return Some(("", Some(Op::System(System::Stall)))),
+            },
+            _ => code,
+        };
         if program && let Some(row) = self.program.iter().find(|row| row.0 == code) {
             return Some((row.1, row.2));
         }
-        let search = |tables: &[&'static [Instruction]]| {
+        let search = |tables: &[&'static [Instruction]], code: u16| {
             tables
                 .iter()
                 .copied()
@@ -1207,9 +1392,23 @@ impl Profile {
                 .find(|row| row.0 == code)
                 .copied()
         };
-        match search(self.instructions) {
+        // 80 and 81 use their immediate forms where present. The remaining
+        // slots point at exactly the corresponding group 00/01 handlers.
+        let direct = search(self.instructions, code).or_else(|| {
+            if matches!(code >> 8, 0x80 | 0x81) {
+                search(self.instructions, code & 0x7fff)
+            } else {
+                None
+            }
+        });
+        match direct {
             Some((_, layout, op)) => Some((layout, op)),
-            None => search(self.borrowed).map(|(_, layout, _)| (layout, None)),
+            None => self
+                .program
+                .iter()
+                .find(|row| row.0 == code)
+                .map(|row| (row.1, row.2))
+                .or_else(|| search(self.borrowed, code).map(|(_, layout, _)| (layout, None))),
         }
     }
 

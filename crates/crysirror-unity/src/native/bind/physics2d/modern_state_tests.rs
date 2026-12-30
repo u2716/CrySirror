@@ -5,7 +5,7 @@ use anyhow::Context;
 use std::{env, fs, path::PathBuf};
 
 #[test]
-#[ignore = "exact official 2023.1–2023.2 and Unity 6 Linux x64 Mono assemblies"]
+#[ignore = "exact official 2023.1–2023.2 and Unity 6 desktop x64 Mono assemblies"]
 fn original_modern_rigidbody2d_immediate_state_and_fixed_publication() -> anyhow::Result<()> {
     let version = env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
@@ -17,7 +17,7 @@ fn original_modern_rigidbody2d_immediate_state_and_fixed_publication() -> anyhow
     }
     vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.Physics2DModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(fixture_target()?));
     e.clock
         .lock()
         .map_err(|_| anyhow::anyhow!("fixture clock"))?
@@ -140,7 +140,7 @@ fn original_modern_rigidbody2d_immediate_state_and_fixed_publication() -> anyhow
     write(&mut vm, "set_angularVelocity", Some(Value::F32(0.0)))?;
     assert_eq!(e.world()?.world_position(tr)?, Vec3::new(2.0, -5.0, 3.0));
 
-    crate::native::bind::physics2d::fixed(&e)?;
+    crate::native::bind::physics2d::fixed(&e, &mut vm)?;
     assert!(
         e.world()?
             .world_position(tr)?

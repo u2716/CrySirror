@@ -1,0 +1,19 @@
+[package]
+name = "crysirror-yuuki"
+description = "Yuuki!Novel WorkFile scenario interpreter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+crysirror-core.workspace = true
+crysirror-runtime.workspace = true
+crysirror-resource.workspace = true
+crysirror-tasks.workspace = true
+encoding_rs = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true

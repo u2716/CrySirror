@@ -162,7 +162,7 @@ fn xtx_rgba_tiling_and_bgi_cbg_use_registered_image_services() {
     );
 }
 #[test]
-#[ignore = "requires pinned external arc_unpacker fixtures, never distributed"]
+#[ignore = "requires pinned external fixtures, never distributed"]
 fn external_glib_and_console_texture_pixels() {
     let root =
         std::path::PathBuf::from(std::env::var("ARC_UNPACKER_SOURCE").unwrap()).join("tests/dec");

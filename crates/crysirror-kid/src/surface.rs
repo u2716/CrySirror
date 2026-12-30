@@ -163,6 +163,13 @@ impl Surface {
 /// Changes to surface pixels, in the order the scripts made them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SurfaceOp {
+    MapLeader {
+        id: i32,
+        row: u8,
+        index: u8,
+    },
+    /// Four spark cells for the particle threads.
+    Sparks,
     /// Cleared to black with alpha 0.
     Create {
         id: i32,

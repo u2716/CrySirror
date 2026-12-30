@@ -30,6 +30,86 @@ impl Runtime {
     pub(super) fn list_fields(list: &TypeHandle) -> (FieldHandle, FieldHandle) {
         (field(list, DATA), field(list, COUNT))
     }
+
+    /// The non-growing case of list_insert_one at Count. A miss must leave
+    /// both operands and storage intact for the ordinary Add instruction.
+    pub(super) fn try_list_append(
+        heap: &mut crate::heap::Heap,
+        list: &TypeHandle,
+        object: ObjectRef,
+        value: &mut Value,
+    ) -> bool {
+        if heap.payload_limited() {
+            return false;
+        }
+        let Ok(ObjectData::Instance { ty, fields }) = heap.get(object) else { return false };
+        if ty != list {
+            return false;
+        }
+        let (Some(Value::Object(array)), Some(Value::I32(size)), Some(Value::I32(version))) = (
+            fields.synthetic(list, DATA),
+            fields.synthetic(list, COUNT),
+            fields.synthetic(list, VERSION),
+        ) else { return false };
+        let (array, size, version) = (*array, *size, *version);
+        let Ok(ObjectData::Array { elements, element_type, .. }) = heap.get(array) else { return false };
+        let index = size as usize;
+        if index >= elements.len() || elements.len() > i32::MAX as usize
+            || list.generic_args.first() != Some(element_type)
+        {
+            return false;
+        }
+
+        // Strict subset of typed_collection_argument + value_fits. Keep
+        // narrowing, variance, boxing, nullable and enum rules in list_api.
+        let exact = if element_type.is_primitive_scalar() {
+            matches!((element_type.token, &*value),
+                (2..=9, Value::I32(_)) | (10 | 11, Value::I64(_))
+                | (12, Value::F32(_)) | (13, Value::F64(_)) | (24 | 25, Value::NativeInt(_)))
+        } else {
+            match &*value {
+                Value::Struct(s) => !element_type.is_builtin() && &s.ty == element_type,
+                Value::Object(o) if !element_type.is_builtin() => {
+                    matches!(heap.get(*o), Ok(ObjectData::Instance { ty, .. }) if ty == element_type)
+                }
+                _ => false,
+            }
+        };
+        if !exact {
+            return false;
+        }
+
+        // A malformed nested field can fail partway through packing. Stage
+        // small records on the stack so only a successful write is visible.
+        let mut bytes = [0u8; 64];
+        if let Some(packed) = elements.packed() {
+            if packed.stride() > bytes.len() || &packed.layout().ty != element_type
+                || packed.layout().write(value, &mut bytes[..packed.stride()]).is_err()
+            {
+                return false;
+            }
+        } else if heap.admit_array_value_update(array, index, std::slice::from_ref(value)).is_err() {
+            return false;
+        }
+
+        // No allocation of managed objects or safepoint between validation
+        // and commit. Use both write barriers, including for structs with
+        // young references stored in an old backing array.
+        let Ok(ObjectData::Array { elements, .. }) = heap.get_mut(array) else { return false };
+        match elements {
+            crate::value::Elements::Packed(p) => {
+                let stride = p.stride();
+                p.bytes_mut()[index * stride..(index + 1) * stride].copy_from_slice(&bytes[..stride]);
+            }
+            crate::value::Elements::Values(v) => v[index] = std::mem::replace(value, Value::Null),
+        }
+        let Ok(ObjectData::Instance { fields, .. }) = heap.get_mut(object) else {
+            unreachable!("validated list cannot change during append")
+        };
+        fields.set_synthetic(list, COUNT, Value::I32(size + 1));
+        fields.set_synthetic(list, VERSION, Value::I32(version.wrapping_add(1)));
+        true
+    }
 }
 fn field(ty: &TypeHandle, token: u32) -> FieldHandle {
     FieldHandle::new(usize::MAX, token, ty.clone())

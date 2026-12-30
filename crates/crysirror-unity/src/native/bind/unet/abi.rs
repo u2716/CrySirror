@@ -1,8 +1,49 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Internal calls only. Never replace managed wrappers of another generation.
-//! Mask bits 1, 2, 4 select Unity 2017.4, 2018.2 and 2019.4 respectively.
+//! Bits 1, 2, 4 select Unity 2017.4, 2018.1–2 and 2018.3–2022.1. 5.x uses 1 + 8.
 use super::Kind;
 use super::Kind::*;
+
+// 2022.1 standalone UNETModule retains the 2021 handle and byte-buffer
+// conventions. Later players can omit this module altogether. Require the
+// actual native boundary, never bind replacement bodies for public C# APIs.
+pub(super) fn handle_module(vm: &super::Runtime) -> Option<usize> {
+    use crysirror_dotnet::clr::metadata::TypeSig::{Bool, ByRef, Class, I, I4, R4, String, SzArray, U1, Void};
+    let (asm, m) = vm.assemblies().find(|(_, m)| m.name == "UnityEngine.UNETModule")?;
+    let class = |kind| m.type_def_by_name(&format!("UnityEngine.Networking.{kind:?}"));
+    let net = class(NetworkTransport)?;
+    let connection = class(ConnectionConfigInternal)?;
+    let global = class(GlobalConfigInternal)?;
+    let topology = class(HostTopologyInternal)?;
+    let simulator = class(ConnectionSimulatorConfigInternal)?;
+    let call = |owner, name: &str, args: &[_], ret| {
+        m.type_def(owner).is_ok_and(|t| t.methods.iter().filter_map(|&id| m.method(id).ok())
+            .any(|f| f.name == name && super::super::matches_static_icall(f, args, &ret)))
+    };
+    for (owner, args) in [
+        (connection, vec![]),
+        (global, vec![]),
+        (topology, vec![Class(connection), I4]),
+        (simulator, vec![I4, I4, I4, I4, R4]),
+    ] {
+        if !m.type_def(owner).ok()?.fields.iter().filter_map(|&id| m.field(id).ok())
+            .any(|f| f.name == "m_Ptr" && f.flags & 0x10 == 0 && f.ty == I)
+            || !call(owner, "InternalCreate", &args, I)
+            || !call(owner, "InternalDestroy", &[I], Void)
+        {
+            return None;
+        }
+    }
+    let error = ByRef(Box::new(U1));
+    let out = ByRef(Box::new(I4));
+    let bytes = SzArray(Box::new(U1));
+    (call(net, "InitializeClassWithConfig", &[Class(global)], Void)
+        && call(net, "AddHostInternal", &[Class(topology), String, I4, I4, I4], I4)
+        && call(net, "Connect", &[I4, String, I4, I4, error.clone()], I4)
+        && call(net, "SendWrapper", &[I4, I4, I4, bytes.clone(), I4, error.clone()], Bool)
+        && call(net, "PopData", &[out.clone(), out.clone(), out.clone(), bytes, I4, out, error], I4))
+        .then_some(asm)
+}
 #[rustfmt::skip]
 pub(super) const CALLS: &[(u8, Kind, &str, usize, bool)] = &[
     (3, NetworkTransport, "ConnectAsNetworkHost", 7, true),
@@ -140,12 +181,19 @@ pub(super) const CALLS: &[(u8, Kind, &str, usize, bool)] = &[
     (7, NetworkTransport, "GetBroadcastConnectionInfo", 3, true),
     (3, NetworkTransport, "GetBroadcastConnectionMessage", 5, true),
     (4, NetworkTransport, "GetBroadcastConnectionMessageInternal", 5, true),
-    (5, NetworkTransport, "GetConnectionInfo", 6, true),
-    (2, NetworkTransport, "GetCurrentIncomingMessageAmount", 0, true),
+    (7, NetworkTransport, "GetConnectionInfo", 6, true),
+    (8, ConnectionConfigInternal, "InitIsAcksLong", 1, false),
+    (8, NetworkTransport, "Send", 6, true),
+    (8, NetworkTransport, "StartBroadcastDiscovery", 9, true),
+    (8, NetworkTransport, "GetNetIOTimeuS", 0, true),
+    (8, NetworkTransport, "GetPacketReceivedRate", 3, true),
+    (8, NetworkTransport, "GetRemotePacketReceivedRate", 3, true),
+    (8, NetworkTransport, "GetCurrentOutgoingMessageAmount", 0, true),
+    (10, NetworkTransport, "GetCurrentIncomingMessageAmount", 0, true),
     (7, NetworkTransport, "GetCurrentRTT", 3, true),
     (3, NetworkTransport, "GetCurrentRtt", 3, true),
     (6, NetworkTransport, "GetHostPort", 1, true),
-    (5, NetworkTransport, "GetIncomingMessageQueueSize", 2, true),
+    (7, NetworkTransport, "GetIncomingMessageQueueSize", 2, true),
     (7, NetworkTransport, "GetIncomingPacketCount", 3, true),
     (7, NetworkTransport, "GetIncomingPacketCountForAllHosts", 0, true),
     (7, NetworkTransport, "GetIncomingPacketDropCountForAllHosts", 0, true),
@@ -173,7 +221,7 @@ pub(super) const CALLS: &[(u8, Kind, &str, usize, bool)] = &[
     (7, NetworkTransport, "GetOutgoingUserBytesCount", 0, true),
     (7, NetworkTransport, "GetOutgoingUserBytesCountForConnection", 3, true),
     (7, NetworkTransport, "GetOutgoingUserBytesCountForHost", 2, true),
-    (2, NetworkTransport, "GetPacketSentRate", 3, true),
+    (10, NetworkTransport, "GetPacketSentRate", 3, true),
     (7, NetworkTransport, "GetRemoteDelayTimeMS", 4, true),
     (3, NetworkTransport, "InitWithNoParameters", 0, true),
     (3, NetworkTransport, "InitWithParameters", 1, true),

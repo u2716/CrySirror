@@ -15,11 +15,14 @@ use serde_json::json;
 pub type Rt = Runtime<KrkrHost>;
 #[path = "font_class.rs"]
 mod font_class;
+#[path = "core_native.rs"]
+mod core_native;
 #[path = "native_extra.rs"]
 pub(crate) mod native_extra;
 
 pub fn install(rt: &mut Rt) {
     crate::constants::install_tvp_constants(rt);
+    crate::clipboard::install(rt);
     install_system(rt);
     crate::save_struct::install(rt);
     install_debug(rt);
@@ -33,6 +36,8 @@ pub fn install(rt: &mut Rt) {
     crate::menus::install(rt);
     install_window(rt);
     crate::native_rect::install(rt);
+    // krkrz GPU-mode Canvas classes (TVPCreateNativeClass_Gpu*).
+    crate::gpu_canvas::install(rt);
     font_class::install(rt);
     install_layer(rt);
     if let Some(layer)=rt.global_member("Layer").object_handle(){native_extra::install_layer(rt,layer);}
@@ -103,6 +108,16 @@ pub(crate) fn string(args: &[Variant], i: usize, what: &str) -> Result<String> {
     }
 }
 
+/// `TVPIsExistentStorage`: registered media, then the placed-path search
+/// over archives and patches, then the save overlay.
+pub(crate) fn storage_exists(rt: &mut Rt, name: &str) -> Result<bool> {
+    crate::wrapper_plugins::sync_proxy(rt)?;
+    if let Some(found) = crate::media::exists(rt, name) {
+        return found;
+    }
+    let storage = rt.host().storage()?;
+    Ok(storage.resolve(name).is_some() || storage.save_exists(name))
+}
 pub(crate) fn boolean(v: &Variant) -> bool {
     v.is_truthy()
 }
@@ -397,7 +412,7 @@ fn script_storage_context(args:&[Variant])->Result<(String,Option<ObjectHandle>)
 }
 fn exec_storage_with_context(rt:&mut Rt,name:&str,mode:&str,context:Option<ObjectHandle>,eval_result:Option<bool>)->Result<Variant> {
     if let Some(value)=storage_non_text(rt,name,mode,context)? {return Ok(value);}
-    let source=rt.read_storage_text(name,mode)?;
+    let source=core_native::source(rt,name,mode)?;
     if let Some(need_result) = eval_result {
         if source.trim().is_empty() { return Ok(Variant::Void); }
         return run_source(rt,name,&eval_source(&source,need_result),context);
@@ -409,6 +424,7 @@ fn exec_storage_with_context(rt:&mut Rt,name:&str,mode:&str,context:Option<Objec
 
 fn install_system(rt: &mut Rt) {
     let h = static_object(rt, "System");
+    core_native::system(rt,h);
     // SystemIntf.cpp's native defaults are NULL, not no-op functions.
     for member in ["onActivate","onDeactivate","exceptionHandler"] {
         rt.set_object_member(h,member,Variant::Null);
@@ -478,7 +494,6 @@ fn install_system(rt: &mut Rt) {
                 Ok(Variant::Void)
             }),
             // Cache and compaction requests are hints with no observable result.
-            ("touchImages", |_, _, _| Ok(Variant::Void)),
             ("doCompact", |_, _, _| Ok(Variant::Void)),
             ("toActualColor", |_, _, a| {
                 Ok(Variant::Integer(int(&a, 0, 0)?))
@@ -710,25 +725,7 @@ pub(crate) fn compact_continuous_handlers(rt: &mut Rt) {
 
 fn install_debug(rt: &mut Rt) {
     let h = static_object(rt, "Debug");
-    let message: Native = |rt, _, a| {
-        let parts = a
-            .iter()
-            .map(Variant::to_tjs_string)
-            .collect::<Result<Vec<_>>>()?;
-        rt.host_mut().push_log(parts.join(" "));
-        Ok(Variant::Void)
-    };
-    methods(
-        rt,
-        h,
-        &[
-            ("message", message),
-            ("notice", message),
-            ("logAsError", |_, _, _| Ok(Variant::Void)),
-        ],
-    );
-    // Log-to-file is a developer diagnostic; the engine log already records messages.
-    methods(rt, h, &[("startLogToFile", |_, _, _| Ok(Variant::Void))]);
+    core_native::debug(rt,h);
     let console = rt.alloc_ordinary_object();
     rt.set_object_member(console, "visible", Variant::Integer(0));
     rt.set_object_member(h, "console", Variant::Object(console));
@@ -755,13 +752,7 @@ fn install_storages(rt: &mut Rt) {
             ("isExistentStorage", |rt, _, a| {
                 rt.host_mut().before_batch_item()?;
                 let name = string(&a, 0, "Storages.isExistentStorage")?;
-                crate::wrapper_plugins::sync_proxy(rt)?;
-                let found = if let Some(found) = crate::media::exists(rt, &name) {
-                    found?
-                } else {
-                    let storage = rt.host().storage()?;
-                    storage.resolve(&name).is_some() || storage.save_exists(&name)
-                };
+                let found = storage_exists(rt, &name)?;
                 if !found && std::env::var_os("CRYSIRROR_KRKR_TRACE_STORAGE").is_some() {
                     rt.host_mut().push_log(format!("[storage miss] {name}"));
                 }
@@ -770,7 +761,7 @@ fn install_storages(rt: &mut Rt) {
             ("getPlacedPath", |rt, _, a| {
                 let name = string(&a, 0, "Storages.getPlacedPath")?;
                 crate::wrapper_plugins::sync_proxy(rt)?;
-                if crate::varfile_plugin::is_uri(&name)
+                if crate::media::is_clip(rt, &name) || crate::varfile_plugin::is_uri(&name)
                     || crate::memfile_plugin::is_uri(&name)
                     || crate::minizip_plugin::is_uri(&name)
                 {
@@ -785,7 +776,7 @@ fn install_storages(rt: &mut Rt) {
                     crate::varfile_plugin::validate_uri(&name)?;
                     return Ok(Variant::String(name));
                 }
-                if crate::memfile_plugin::is_uri(&name) || crate::minizip_plugin::is_uri(&name) {
+                if crate::media::is_clip(rt, &name) || crate::memfile_plugin::is_uri(&name) || crate::minizip_plugin::is_uri(&name) {
                     return Ok(Variant::String(name));
                 }
                 let full = rt
@@ -874,6 +865,7 @@ fn install_storages(rt: &mut Rt) {
 
 fn install_scripts(rt: &mut Rt) {
     let h = static_object(rt, "Scripts");
+    core_native::scripts(rt,h);
     methods(
         rt,
         h,
@@ -898,10 +890,8 @@ fn install_scripts(rt: &mut Rt) {
                     .collect();
                 Ok(Variant::Object(rt.alloc_array_object(names)))
             }),
-            // Diagnostic text only: the vendored VM exposes no script call
-            // stack to natives, so the trace is empty (documented divergence).
-            ("getTraceString", |_, _, _| {
-                Ok(Variant::String(String::new()))
+            ("getTraceString", |rt, _, args| {
+                Ok(Variant::String(rt.script_trace(int(&args,0,0)?.max(0) as usize)))
             }),
             // Binary data packs (`.pbd`): KBAD100 / TJS ns0 structs.
             ("loadDataPack", |rt, _, a| {
@@ -1140,15 +1130,13 @@ pub(crate) fn draw_device_members(rt: &mut Rt, h: ObjectHandle) {
     rt.register_object_native_property(
         h,
         "interface",
-        |_, _| {
-            Err(unsupported(
-                "BasicDrawDevice.interface",
-                "native draw-device pointers (never exposed)",
-            ))
-        },
+        |rt, t| Ok(Variant::Object(this_of(rt, t, "DrawDevice.interface")?)),
         read_only,
     );
-    methods(rt, h, &[("recreate", |_, _, _| Ok(Variant::Void))]);
+    methods(rt, h, &[("recreate", |rt, t, _| {
+        crate::classic_device::repaint(rt, this_of(rt, t, "DrawDevice.recreate")?);
+        Ok(Variant::Void)
+    })]);
 }
 
 fn install_window(rt: &mut Rt) {
@@ -1159,7 +1147,7 @@ fn install_window(rt: &mut Rt) {
         }
         // Games also derive invisible controller classes from Window. Those
         // objects retain native state without requiring another OS output.
-        // Presentation of a second Window remains an explicit host boundary.
+        // Modeless windows share the host canvas.
         if rt.host().windows.len()>=1024 {return Err(TjsError::runtime("native Window object limit exceeded"));}
         let output=!rt.host().windows.values().any(|window|window.output);
         let [w, height] = rt.host().canvas;
@@ -1167,15 +1155,19 @@ fn install_window(rt: &mut Rt) {
             h.0,
             WindowState {
                 output,
+                origin:[0,0],decorated:false,resizable:false,close_pending:false,caption:String::new(),chrome:None,overlay:None,
+                placement:crate::window_stack::Placement{maximize_box:true,minimize_box:true,..Default::default()},
                 primary: None,
                 views: Vec::new(),
                 device_zoom: None,
+                viewport: None,
                 inner: [w as i64, height as i64],
                 layer_pos:[0,0],
                 visible: false,
                 menu: None,
             },
         );
+        rt.host_mut().stack.order.push(h.0);
         let root = crate::menus::root(rt, h)?;
         rt.host_mut().windows.get_mut(&h.0).unwrap().menu = Some(root.0);
         rt.host_mut().menus_revision += 1;
@@ -1192,8 +1184,13 @@ fn install_window(rt: &mut Rt) {
         }
         Ok(Variant::Void)
     });
+    properties(rt,class,&[("layerTreeOwnerInterface",|rt,t|{
+        let h=this_of(rt,t,"Window.layerTreeOwnerInterface")?;
+        window_of(rt,Some(h))?;
+        Ok(Variant::Integer(h.0 as i64 + 1))
+    },read_only)]);
     // Window.BasicDrawDevice: the engine presentation device. It has no
-    // native `interface` pointer; that member fails visibly.
+    // native pointer. The device object is the client-local interface.
     let device = rt.alloc_native_constructor(|rt: &mut Rt, this: Option<ObjectHandle>, _| {
         let h = this
             .map(|h| rt.bound_this(h).unwrap_or(h))
@@ -1213,7 +1210,11 @@ fn install_window(rt: &mut Rt) {
         class, "HWND",
         |rt, t| {
             window_of(rt, t)?;
-            Ok(Variant::Integer(0))
+            // Local messaging uses opaque, per-session IDs, never OS pointers.
+            let id = if rt.host().loaded_plugins.contains("messenger.dll") || rt.host().loaded_plugins.contains("msgreceiver.dll") {
+                crate::messenger::id(rt, this_of(rt, t, "Window.HWND")?)
+            } else { 0 };
+            Ok(Variant::Integer(id))
         },
         read_only,
     );
@@ -1238,7 +1239,19 @@ fn install_window(rt: &mut Rt) {
                     "an engine-provided draw device",
                 ));
             }
+            let d = object_arg(&v).ok_or_else(TjsError::invalid_param)?;
+            if object_arg(&rt.object_member(h, "__drawDevice")) == Some(d) { return Ok(()); }
+            let viewport = crate::classic_device::validate(rt, h, d)?;
+            crate::gpu_canvas::window::change(rt,h,&v)?;
+            crate::classic_device::bind(rt, h, d, viewport)?;
+            if let Some(old)=object_arg(&rt.object_member(h,"__drawDevice"))
+                && rt.host().irr_devices.contains(&old.0){
+                crate::irrlicht::events::detach(rt,old)?;
+            }
             rt.set_object_member(h, "__drawDevice", v);
+            if rt.host().irr_devices.contains(&d.0){
+                crate::irrlicht::events::attach(rt,d)?;
+            }
             Ok(())
         },
     );
@@ -1370,15 +1383,18 @@ fn install_window(rt: &mut Rt) {
             },
         );
     }
-    // Desktop placement belongs to the engine host window (as with setPos):
-    // the client canvas is at the origin and writes do not move the window.
     for name in ["left", "top"] {
+        let axis = usize::from(name == "top");
         rt.register_object_native_property(
             class,
             name,
-            |_, _| Ok(Variant::Integer(0)),
-            |_, _, v| {
-                v.to_integer()?;
+            move |rt, t| Ok(Variant::Integer(window_of(rt, t)?.origin[axis])),
+            move |rt, t, v| {
+                let h = this_of(rt, t, "Window")?;
+                let w = window_of(rt, Some(h))?;
+                let mut pos = w.origin;
+                pos[axis] = v.to_integer()?;
+                rt.host_mut().place(h.0, pos, w.inner);
                 Ok(())
             },
         );
@@ -1394,6 +1410,7 @@ fn install_window(rt: &mut Rt) {
             let h = this_of(rt, t, "Window.caption")?;
             let text = v.to_tjs_string()?;
             if is_output_window(rt,h) {rt.host_mut().ui_op(json!({"op":"set_title","text":text}));}
+            window_mut(rt,h)?.caption=text.clone();
             rt.set_object_member(h, "__caption", Variant::String(text));
             Ok(())
         },
@@ -1440,6 +1457,8 @@ fn install_window(rt: &mut Rt) {
                 2 | 4 | 5 => (true, true),
                 _ => return Err(TjsError::runtime("unknown Window.borderStyle")),
             };
+            window_mut(rt,h)?.decorated=decorated;
+            window_mut(rt,h)?.resizable=resizable;
             rt.set_object_member(h, "__borderStyle", Variant::Integer(n));
             rt.host_mut().push_log(format!("Window.borderStyle = {n}"));
             if is_output_window(rt,h) {rt.host_mut().ui_op(
@@ -1455,7 +1474,8 @@ fn install_window(rt: &mut Rt) {
             need_int(&a, 1, "Window.setInnerSize")?,
         );
         check_window_size(rt, w, height)?;
-        window_mut(rt, h)?.inner = [w, height];
+        let pos=window_mut(rt,h)?.origin;
+        rt.host_mut().place(h.0,pos,[w,height]);
         Ok(Variant::Void)
     };
     methods(
@@ -1534,8 +1554,17 @@ fn install_window(rt: &mut Rt) {
             ("setSize", set_inner),
             // The desktop frontend owns the OS window; its position and
             // z-order are not script state.
-            ("setPos", |_, _, _| Ok(Variant::Void)),
-            ("bringToFront", |_, _, _| Ok(Variant::Void)),
+            ("setPos", |rt,t,a|{
+                let h=this_of(rt,t,"Window.setPos")?;
+                let size=window_of(rt,Some(h))?.inner;
+                rt.host_mut().place(h.0,[need_int(&a,0,"Window.setPos")?,need_int(&a,1,"Window.setPos")?],size);
+                Ok(Variant::Void)
+            }),
+            ("bringToFront", |rt, t, _| {
+                let h = this_of(rt, t, "Window.bringToFront")?;
+                rt.host_mut().arrange(h.0, true);
+                Ok(Variant::Void)
+            }),
             ("update", |_, _, _| Ok(Variant::Void)),
             ("add", |_, _, _| Ok(Variant::Void)),
             ("remove", |_, _, _| Ok(Variant::Void)),
@@ -1549,7 +1578,13 @@ fn install_window(rt: &mut Rt) {
                     return Ok(Variant::Void);
                 }
                 if !is_output_window(rt,h) {
-                    return Err(unsupported("secondary Window.close","per-window close-query ownership"));
+                    if !window_mut(rt,h)?.close_pending {
+                        window_mut(rt,h)?.close_pending=true;
+                        rt.set_object_member(h,"__closeDecision",Variant::Integer(1));
+                        rt.call_object_method(h,"onCloseQuery",vec![Variant::Integer(1)])?;
+                        if !rt.is_suspended(){finish_secondary(rt,h)?;}
+                    }
+                    return Ok(Variant::Void);
                 }
                 // A program close supersedes an unanswered user close.
                 rt.host_mut().closing_by_user = false;
@@ -1559,7 +1594,7 @@ fn install_window(rt: &mut Rt) {
                 if !rt.is_suspended() && rt.host().modal_windows.is_empty() {
                     rt.host_mut().program_close_pending = false;
                     if rt.host().close_decision {
-                        rt.host_mut().exit_requested = true;
+                        finish_output_close(rt,h)?;
                     }
                 }
                 Ok(Variant::Void)
@@ -1579,7 +1614,7 @@ fn install_window(rt: &mut Rt) {
                 if host.closing_by_user {
                     host.closing_by_user = false;
                     if allow {
-                        host.exit_requested = true;
+                        finish_output_close(rt,h)?;
                     }
                 } else {
                     host.close_decision = allow;
@@ -1603,7 +1638,8 @@ fn install_window(rt: &mut Rt) {
         let height = window_mut(rt, h)?.inner[1];
         let w = v.to_integer()?;
         check_window_size(rt, w, height)?;
-        window_mut(rt, h)?.inner[0] = w;
+        let pos=window_mut(rt,h)?.origin;
+        rt.host_mut().place(h.0,pos,[w,height]);
         Ok(())
     };
     let set_h: Setter = |rt, t, v| {
@@ -1611,7 +1647,8 @@ fn install_window(rt: &mut Rt) {
         let w = window_mut(rt, h)?.inner[0];
         let height = v.to_integer()?;
         check_window_size(rt, w, height)?;
-        window_mut(rt, h)?.inner[1] = height;
+        let pos=window_mut(rt,h)?.origin;
+        rt.host_mut().place(h.0,pos,[w,height]);
         Ok(())
     };
     properties(
@@ -1637,9 +1674,6 @@ fn install_window(rt: &mut Rt) {
                 |rt, t| Ok(Variant::Integer(window_of(rt, t)?.visible as i64)),
                 |rt, t, v| {
                     let h = this_of(rt, t, "Window")?;
-                    if boolean(&v) && !is_output_window(rt,h) && !crate::adapter::modal_window::contains(rt.host(),h.0) {
-                        return Err(unsupported("secondary Window.visible=true","multiple engine output windows"));
-                    }
                     let visible = boolean(&v);
                     set_window_visible(rt, h, visible)?;
                     if !visible {
@@ -1662,15 +1696,34 @@ fn install_window(rt: &mut Rt) {
     );
 }
 
+pub(crate) fn finish_output_close(rt:&mut Rt,h:ObjectHandle)->Result<()> {
+    if rt.host().exit_on_close {
+        rt.host_mut().exit_requested=true;
+    } else {
+        set_window_visible(rt,h,false)?;
+    }
+    Ok(())
+}
+
 fn is_output_window(rt:&Rt,h:ObjectHandle)->bool {
     rt.host().windows.get(&h.0).is_some_and(|window|window.output)
 }
 
+pub(crate) fn finish_secondary(rt:&mut Rt,h:ObjectHandle)->Result<()> {
+    if let Some(w)=rt.host_mut().windows.get_mut(&h.0) {
+        w.close_pending=false;
+        if rt.object_member(h,"__closeDecision").is_truthy(){set_window_visible(rt,h,false)?;}
+    }
+    Ok(())
+}
+
 fn set_window_visible(rt: &mut Rt, h: ObjectHandle, visible: bool) -> Result<()> {
     let window = window_mut(rt, h)?;
+    let raised=visible && !window.visible;
     window.visible = visible;
     let mut roots = Vec::new();
     window.append_roots(&mut roots);
+    if raised {rt.host_mut().arrange(h.0,true);}
     for root in roots {
         if let Some(layer) = rt.host_mut().layers.get_mut(&root) {
             layer.dirty = true;
@@ -1774,8 +1827,14 @@ fn font_metric_size(rt: &Rt, font: ObjectHandle) -> Result<u64> {
         return Err(unsupported("Font.italic", "matching engine canvas text style and metrics"));
     }
     let size = font_property(rt, font, "height").to_integer()?.unsigned_abs();
-    if !(1..=512).contains(&size) {
-        return Err(TjsError::runtime("Font.height must have magnitude 1..512"));
+    // krkrz fd5c4baa GDIFontRasterizer::ApplyFont passes zero through to
+    // LOGFONT. Select the host's default em for rasterization only; the
+    // script property and nominal getTextHeight must still report zero.
+    if size == 0 {
+        return Ok(DEFAULT_FONT_HEIGHT as u64);
+    }
+    if size > 512 {
+        return Err(TjsError::runtime("Font.height magnitude exceeds 512"));
     }
     Ok(size)
 }
@@ -1789,7 +1848,7 @@ fn font_text_width(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Res
         .ok_or_else(|| TjsError::runtime("engine text measurement handle absent"))?;
     let mut pixels = 0.0;
     for run in runs {
-        pixels += measurement.measure_simple(&run.alias, run.raster.measure, run.text)
+        pixels += measurement.measure_simple(&run.alias, run.raster.measure, &run.text)
             .map_err(|e| TjsError::runtime(format!("Font.getTextWidth: {e}")))?.advance;
     }
     Ok(Variant::Integer(pixels.round() as i64))
@@ -1898,7 +1957,7 @@ fn install_layer(rt: &mut Rt) {
             }
         };
         let additional = parent.is_none() && rt.host().windows[&window.0].primary.is_some();
-        if additional && !crate::d2d_view::supported(rt, window) {
+        if additional && rt.host().windows[&window.0].viewport.is_none() && !crate::d2d_view::supported(rt, window) {
             return Err(TjsError::runtime("Window already has a primary layer"));
         }
         if rt.host().layers.contains_key(&h.0) {
@@ -1908,7 +1967,9 @@ fn install_layer(rt: &mut Rt) {
             layer_instance_defaults(rt,h,window)?;
         }
         if parent.is_none() {
-            let [w,height]=rt.host().windows[&window.0].inner;
+            crate::classic_device::attach(rt, window, h);
+            let wstate = &rt.host().windows[&window.0];
+            let [w,height]=wstate.viewport.as_ref().map_or(wstate.inner, |v| v.size);
             if additional {
                 crate::d2d_view::attach(rt, window, h);
             } else {
@@ -1924,6 +1985,7 @@ fn install_layer(rt: &mut Rt) {
         }
         Ok(Variant::Void)
     });
+    crate::edit_dialog::blob::layer_buffers(rt,class);
     // krkrz LayerIntf.cpp: the base accessor returns this layer's Font
     // instance. A script can replace its own member using &layer.font; the
     // native bitmap and a base-qualified read still use the owned instance.
@@ -2942,33 +3004,40 @@ fn check_face(rt: &Rt, h: ObjectHandle, member: &str) -> Result<()> {
     Ok(())
 }
 
-fn layer_load_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
+pub(crate) fn layer_load_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
     rt.host_mut().before_image_work()?;
     let h = this_of(rt, t, "Layer.loadImages")?;
     let name = string(&a, 0, "Layer.loadImages")?;
+    let key = crate::image_api::load_key(int(&a, 1, 0x1fff_ffff)? as u32)?;
     if crate::media::decodes_images(&name) {
-        if int(&a,1,0x1fffffff)?!=0x1fffffff { return Err(unsupported("Layer.loadImages colour key","colour-keyed image decoding")); }
-        return crate::varfile_plugin::load_image(rt,h,&name);
-    }
-
-    if int(&a, 1, 0x1fffffff)? != 0x1fffffff {
-        return Err(unsupported("Layer.loadImages colour key", "colour-keyed image decoding"));
+        if key.is_none() { return crate::varfile_plugin::load_image(rt,h,&name); }
+        let bytes = rt.read_storage_binary(&name, "")?;
+        return crate::image_api::keyed_bytes(rt, h, &name, bytes, key);
     }
     if rt.host().storage()?.save_exists(&name) {
-        let mut bytes = rt.host().storage()?.read_limited(&name, 64 * 1024 * 1024)
+        let bytes = rt.host().storage()?.read_limited(&name, 64 * 1024 * 1024)
             .map_err(|e| TjsError::runtime(format!("read save image `{name}`: {e}")))?;
-        return crate::image_api::load_save_thumbnail(rt, h, &name, bytes);
+        return crate::image_api::load_save_thumbnail(rt, h, &name, bytes, key);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::media::is_clip(rt, &name) {
+        return crate::visual_plugins::clip::load_image(rt, h, &name, key);
     }
     if crate::psbfile_plugin::is_uri(&name) {
-        return crate::psbfile_plugin::load_image(rt, h, &name);
+        return crate::psbfile_plugin::load_image(rt, h, &name, key);
     }
     if crate::psd_plugin::psd_uri(&name).is_some() && rt.host().storage()?.wrappers.psd.is_some() {
+        if key.is_some() {
+            let bytes = rt.host().storage()?.read_named(&name).map_err(|e| TjsError::runtime(e.to_string()))?;
+            return crate::image_api::keyed_bytes(rt, h, &name, bytes, key);
+        }
         return crate::psd_plugin::load_image(rt, h, &name);
     }
-    let resolved = rt
-        .host()
-        .storage()?
-        .resolve_with(&name, &[".tlg", ".png", ".jpg", ".jpeg", ".bmp", ".webp"]);
+    let mut extensions = vec![".tlg", ".png", ".jpg", ".jpeg", ".bmp", ".webp"];
+    if rt.host().loaded_plugins.contains("krwic.dll") {
+        extensions.extend([".gif", ".ico", ".tiff"]);
+    }
+    let resolved = rt.host().storage()?.resolve_with(&name, &extensions);
     // Assumption, not verified against the original: a `dummy_*` storage that no
     // archive provides is a placeholder for a script-drawn control (Yuzusoft
     // hsvcpick). It loads as a transparent pixel and the substitution is logged.
@@ -2998,6 +3067,14 @@ fn layer_load_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> R
     let [w, ht] = images
         .size(&path)
         .map_err(|e| TjsError::runtime(format!("decode `{path}`: {e}")))?;
+    if let Some(effect) = key {
+        let fingerprint = images.fingerprint(&path).map_err(|e| TjsError::runtime(e.to_string()))?;
+        let size = [w, ht];
+        let source = crysirror_core::image_processing::ImageInput::Asset {
+            path, size, fingerprint: Some(fingerprint),
+        };
+        return crate::image_api::keyed_image(rt, h, source, size, effect);
+    }
     let (w, ht) = (i64::from(w), i64::from(ht));
     rt.host_mut().reset_surface(h, w, ht, [255, 255, 255, 0])?;
     let host = rt.host_mut();
@@ -3027,6 +3104,7 @@ fn layer_load_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> R
                     .map_err(|e| TjsError::runtime(e.to_string()))?,
             ),
         });
+    images.trim_image_cache(rt.host().graphic_cache_limit);
     // Retain the immutable Asset description. Shared effects decode on demand;
     // prepare_hit_image resolves the current positive-alpha hit candidate before
     // consuming their input receipt. Hidden native caches need no second RGBA
@@ -3052,7 +3130,7 @@ fn fill_province(rt:&mut Rt,h:ObjectHandle,owner:u32,rect:[i64;4],region:u32)->R
     Ok(Variant::Void)
 }
 
-fn layer_fill_rect(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
+pub(crate) fn layer_fill_rect(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
     let h = this_of(rt, t, "Layer.fillRect")?;
     if raw_draw_face(rt, h) == 3 {
         let owner = rt.host().client;
@@ -3656,7 +3734,11 @@ fn layer_assign_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) ->
 /// `drawText(x, y, text, color, opa = 255, aa = true, shadowlevel = 0, ...)`.
 fn layer_draw_text(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
     let h = this_of(rt, t, "Layer.drawText")?;
-    check_face(rt, h, "Layer.drawText")?;
+    let atop = match draw_face(rt, h) {
+        0 => false,
+        1 => rt.object_member(h, "__lp_holdAlpha").is_truthy(),
+        _ => { check_face(rt, h, "Layer.drawText")?; false }
+    };
     let (x, y) = (
         need_int(&a, 0, "Layer.drawText")?,
         need_int(&a, 1, "Layer.drawText")?,
@@ -3710,7 +3792,7 @@ fn layer_draw_text(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Res
         let y = y.checked_add(i64::from(run.raster.offset_y)).ok_or_else(|| TjsError::runtime("text y overflow"))?;
         let [bold, underline, strikeout] = if run.mapped { [false; 3] } else { styled };
         if i + 1 < run_count {
-            pen += measurement()?.measure_simple(&alias, f32::from(size), run.text)
+            pen += measurement()?.measure_simple(&alias, f32::from(size), &run.text)
                 .map_err(|e| TjsError::runtime(e.to_string()))?.advance;
         }
         if !bold && shadow_level == 0 && !underline && !strikeout {
@@ -3720,7 +3802,7 @@ fn layer_draw_text(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Res
         if text.len() > 4096 {
             return Err(TjsError::runtime("native positioned text exceeds 4096 bytes"));
         }
-        let glyphs = measurement()?.position_simple(&alias, size, run.text)
+        let glyphs = measurement()?.position_simple(&alias, size, &run.text)
             .map_err(|e| TjsError::runtime(e.to_string()))?
             .into_iter()
             .map(|g| json!({"character":g.character.to_string(),"baseline":g.baseline,"style":{"bold":bold,"underline":underline,"strikeout":strikeout}}))
@@ -3735,13 +3817,14 @@ fn layer_draw_text(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Res
         foreground.push(json!({"op":"draw","id":slot,"layer":{"id":0,"rect":[x,y,image_width.max(1),image_height.max(1)],"paint":{"kind":"glyph_run","font":alias,"size":size,"color":color,"bold":bold,"glyphs":glyphs}}}));
     }
     let host = rt.host_mut();
-    if host.layer(h)?.full_alpha != Some(255) {
+    if !atop && host.layer(h)?.full_alpha != Some(255) {
         host.layer_mut(h)?.full_alpha = None;
     }
-    for draw in shadows.into_iter().chain(foreground) {
+    for mut draw in shadows.into_iter().chain(foreground) {
+        if atop { draw["atop"] = json!("normal"); }
         host.canvas_op(draw);
     }
-    host.layer_mut(h)?.blank = false;
+    if !atop { host.layer_mut(h)?.blank = false; }
     host.api_calls += 1;
     Ok(Variant::Void)
 }
@@ -3779,21 +3862,31 @@ fn transform_blit(
     opacity: Option<u8>,
     member: &str,
 ) -> Result<Variant> {
-    check_face(rt, h, member)?;
+    // Alpha-on-alpha writes both planes. On the opaque face HoldAlpha
+    // retains the destination alpha for both copies and normal blends.
+    let hold = rt.object_member(h, "__lp_holdAlpha").is_truthy();
+    let atop = match draw_face(rt, h) {
+        0 => None,
+        1 if hold => Some(if opacity.is_none() { "copy" } else { "normal" }),
+        _ => { check_face(rt, h, member)?; None }
+    };
     if rect[2] <= 0. || rect[3] <= 0. || opacity == Some(0) {
         return Ok(Variant::Void);
     }
+    crate::image_api::before_bitmap_call(rt)?;
     let source = rt.host().layer(src)?.clone();
     let dest = rt.host().layer(h)?.clone();
     let host = rt.host_mut();
-    let replace = opacity.is_none() && !dest.blank;
+    let replace = opacity.is_none() && atop.is_none() && !dest.blank;
     host.canvas_op(
         json!({"op":"transform_copy","source":source.slot,"destination":dest.slot,
         "rect":rect,"matrix":matrix,"replace":replace,"clip":dest.draw_clip,
-        "opacity":opacity.unwrap_or(255)}),
+        "opacity":opacity.unwrap_or(255),"atop":atop}),
     );
-    host.layer_mut(h)?.blank = dest.blank && source.blank;
-    host.layer_mut(h)?.full_alpha = None;
+    if atop.is_none() {
+        host.layer_mut(h)?.blank = dest.blank && source.blank;
+        host.layer_mut(h)?.full_alpha = None;
+    }
     host.api_calls += 1;
     Ok(Variant::Void)
 }
@@ -3825,15 +3918,12 @@ fn layer_stretch_copy(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> 
 
 /// `Layer.operateStretch(dl, dt, dw, dh, src, sl, st, sw, sh, mode, opacity,
 /// type)`: stretchCopy's geometry blended like operateRect. Normal alpha
-/// modes (omAuto/omAlpha) without holdAlpha are engine blends; others fail
+/// modes (omAuto/omAlpha) use the resolved draw face. Other modes fail
 /// visibly. The stretch filter type selects interpolation quality only; the
 /// renderer's filtered sampling stands in for every type, as in stretchCopy.
 fn layer_operate_stretch(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
     const M: &str = "Layer.operateStretch";
     let h = this_of(rt, t, M)?;
-    if rt.object_member(h, "__lp_holdAlpha").to_integer().unwrap_or(0) != 0 {
-        return Err(unsupported(&format!("{M} with holdAlpha"), "keep-alpha transformed canvas blend"));
-    }
     let mode = int(&a, 9, 128)?;
     if !matches!(mode, 2 | 128) {
         return Err(unsupported(&format!("{M} mode {mode}"), "canvas blend operation modes"));
@@ -3929,16 +4019,13 @@ fn affine_matrix(a: &[Variant], [sl, st, sw, sh]: [f64; 4], affine: bool) -> Res
 /// `Layer.operateAffine(src, sl, st, sw, sh, affine, a/x0, b/y0, c/x1, d/y1,
 /// tx/x2, ty/y2, mode=omAuto, opa=255, type)` (krkrz LayerIntf.cpp:7455):
 /// affineCopy's geometry blended like operateStretch -- alpha modes
-/// (omAlpha, or omAuto) without holdAlpha are engine blends, other modes fail
+/// (omAlpha or omAuto) use the resolved draw face. Other modes fail
 /// visibly; the filter type is the renderer's sampling.
 fn layer_operate_affine(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant> {
     const M: &str = "Layer.operateAffine";
     let h = this_of(rt, t, M)?;
     if a.len() < 12 {
         return Err(TjsError::bad_param_count());
-    }
-    if rt.object_member(h, "__lp_holdAlpha").to_integer().unwrap_or(0) != 0 {
-        return Err(unsupported(&format!("{M} with holdAlpha"), "keep-alpha transformed canvas blend"));
     }
     let mode = int(&a, 12, 128)?;
     if !matches!(mode, 2 | 128) {

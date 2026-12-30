@@ -63,3 +63,34 @@ pub fn encode(
     }
     Ok(out)
 }
+
+/// Expand one-bit scanlines with high bits on the left. Ignore byte padding
+/// and unused tail bits, including on non-byte-aligned widths.
+pub fn mono_msb(
+    [width, height]: [u32; 2],
+    stride: usize,
+    pixels: &[u8],
+    colors: [[u8; 4]; 2],
+) -> Result<ImageSurface> {
+    let size = rgba_len(width, height)?;
+    ensure!(stride != 0 && stride >= width.div_ceil(8) as usize
+        && stride.checked_mul(height as usize) == Some(pixels.len()), "mono row layout");
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(size)?;
+    for row in pixels.chunks_exact(stride) {
+        for x in 0..width as usize {
+            let index = (row[x / 8] >> (7 - x % 8)) & 1;
+            rgba.extend_from_slice(&colors[index as usize]);
+        }
+    }
+    Ok(ImageSurface { width, height, rgba })
+}
+
+#[test]
+fn mono_rows_ignore_padding_and_check_stride() {
+    let colors = [[255; 4], [0, 0, 0, 255]];
+    let image = mono_msb([2, 2], 2, &[0xbf, 0xff, 0x40, 0], colors).unwrap();
+    assert_eq!(image.rgba, [colors[1], colors[0], colors[0], colors[1]].concat());
+    assert!(mono_msb([9, 1], 1, &[0], colors).is_err());
+    assert!(mono_msb([1, 2], 1, &[0], colors).is_err());
+}

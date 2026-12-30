@@ -1,22 +1,29 @@
 # YU-RIS / ERIS
 
-[Engine Wiki](../README.md) · Adapter IDs: `yuris` (ERIS), `yuris-yst` (standalone loose YST), `yuris-ys119` (2003 script version 119) · Mode: `adopt`
+## Engine detection
 
-Loose-source support covers five ERIS releases and the separate 0.276
-standalone YST demo bundle. Compiled `ysbin` projects (loose or in YPF)
-have been played headless with retail and free titles: the 0.220 trial
-of *Kaketa Tsuki wa Modoranai* and the 0.238 *Inakoi! Fan Disc* to
-dialogue, choices and saves; the 0.480 *Justice* through both endings,
-including its E-mote stand sprite; and the 0.555 *Nekonin Exheart SPIN*
-titles into their stories with quick save and load.
-The 2003 generation (YPF 118, script version 119) has its own VM and has
-been played headless with one retail title, including saves and the
-built-in menus.
-The original runtime is not embedded or called.
+CrySirror looks for YU-RIS scripts in `ysbin` or YPF archives, or for a loose project with YST scripts and ERIS configuration files.
 
-Known gaps: 0.225 and releases between the witnessed ones have no real
-sample; PRODUCT comment/folder dialogs; blend modes 4 and
-6–18; the 2003 opening MPEG does not present in headless runs.
+## Game compatibility
 
-- [adapter setup and limitations](../../../crates/crysirror-yuris/README.md)
-- [native source contracts](../../native-api/yuris.md)
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
+
+| Game and edition | Status |
+| --- | --- |
+| [Ina☆Koi! Fandisc](https://vndb.org/v512) | 🟢 Playable |
+| Justice (0.480) | 🟢 Playable |
+| [Kaketa Tsuki wa Modoranai](https://vndb.org/v359) (trial) | 🟢 Playable |
+| [NEKO-NIN exHeart SPIN!](https://vndb.org/v45381) | 🟢 Playable |
+| [NEKO-NIN exHeart Spin! 2](https://vndb.org/v58009) | 🟢 Playable |
+| [NEKO-NIN exHeart SPIN! LOVE+PLUS](https://vndb.org/v53385) | 🟢 Playable |
+| [Pastel Kitchen &#126;Blue Bell e Youkoso!&#126;](https://vndb.org/v6041) | 🟢 Playable |
+
+## References
+
+[Browse 518 more games · 2 pages](../games/yuris/01.md)
+
+[Adapter guide](../../../crates/crysirror-yuris/README.md)
+
+[Adapter notes](../../native-api/guides/yuris.md)
+
+[Game catalog sources](../README.md#vndb-catalog)

@@ -259,13 +259,15 @@ fn unity_mono_modern_clone_original_cil_and_ownership() -> Result<()> {
     e.world()?.set_local_position(par, Vec3::ZERO)?;
     e.world()?.tr_mut(par)?.scale = Vec3::ZERO;
     e.world()?.mark_changed(par);
-    let count = e.world()?.objects.len();
-    let err = vm
-        .invoke(with_parent, &[data.clone(), holder_tr, Value::I32(1)])
-        .unwrap_err()
-        .to_string();
-    ensure!(err.contains("singular or invalid pose"), "{err}");
-    assert_eq!(e.world()?.objects.len(), count);
+    let collapsed = vm.invoke(with_parent, &[data.clone(), holder_tr, Value::I32(1)])?
+        .context("clone under collapsed parent")?;
+    {
+        let w = e.world()?;
+        let t = w.transform_of(w.id(&collapsed)?)?;
+        assert_eq!(w.tr(t)?.scale, Vec3::ZERO);
+        assert_eq!(w.local_position(t)?, Vec3::ZERO);
+        assert!(w.world_matrix(t)?.is_finite());
+    }
     assert!(e.world()?.id(&data).is_ok());
     if version != "6000.7.0f1" {
         assert!(!vm.has_any_binding("UnityEngine.GameObject", "IsDestroying_Injected", 1, true));

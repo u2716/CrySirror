@@ -1,37 +1,32 @@
 # N-System
 
-[Engine Wiki](../README.md) · Adapter ID: `nsystem`
+## Engine detection
 
-## Game status
+CrySirror checks the extensionless FJSYS archives beside the game executable for `start.MSD`.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| [A Kiss For The Petals - The New Generation!](https://vndb.org/v16262) | Ending | The 2015 build reached the staff roll and title. Quick load and a normal slot restored dialogue. |
+## Game compatibility
 
-<!-- vndb:begin -->
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## Unverified games (9)
+| Game and edition | Status |
+| --- | --- |
+| [A Kiss For The Petals - The New Generation!](https://vndb.org/v16262) | 🟢 Playable |
+| [Aki no Urara no &#126;Akaneiro Shoutengai&#126;](https://vndb.org/v250) | ⚪ Unknown |
+| [Aki no Urara no Gaiden Mayu no Osanazuma Nikki](https://vndb.org/v1853) | ⚪ Unknown |
+| [A Kiss For The Petals - Maidens of Michael](https://vndb.org/v10700) | ⚪ Unknown |
+| [Elf no Kyoudai &#126;Netori Haramase Koibito Koukan&#126;](https://vndb.org/v2298) | ⚪ Unknown |
+| [Haramase Saimin Princess](https://vndb.org/v5528) | ⚪ Unknown |
+| [Idol★Harem](https://vndb.org/v3057) | ⚪ Unknown |
+| [Iemoto no Oyako ni Nyuujoku Sarete...](https://vndb.org/v10604) | ⚪ Unknown |
+| [Inkou Karen Doukoukai](https://vndb.org/v2658) | ⚪ Unknown |
+| [Konayuki Fururi &#126;Yuzuhara-chou Curling-bu&#126;](https://vndb.org/v1248) | ⚪ Unknown |
+| [Minami-kun no Junan &#126;Kyousei Seitenkan Gorankou&#126;](https://vndb.org/v7814) | ⚪ Unknown |
+| [Nami no Mani Mani Gaiden Yumiko-san no Shinkon Nikki](https://vndb.org/v6344) | ⚪ Unknown |
+| [Nami no Mani Mani &#126;Sazanami Shinryoujo&#126;](https://vndb.org/v4131) | ⚪ Unknown |
+| [Nipponkoku Naikaku Souri Daijin - Yamato Souichirou](https://vndb.org/v26707) | ⚪ Unknown |
 
-[VNDB catalog](../README.md#vndb-catalog) · 2026-12-15 · NSystem
+## References
 
-At least one release uses the listed engine. **Unverified** means this page has no CrySirror run result for that game.
+[Adapter guide](../../../crates/crysirror-nsystem/README.md)
 
-- [Aki no Urara no &#126;Akaneiro Shoutengai&#126;](https://vndb.org/v250)
-- [Aki no Urara no Gaiden Mayu no Osanazuma Nikki](https://vndb.org/v1853)
-- [A Kiss For The Petals - Maidens of Michael](https://vndb.org/v10700)
-- [Elf no Kyoudai &#126;Netori Haramase Koibito Koukan&#126;](https://vndb.org/v2298)
-- [Haramase Saimin Princess](https://vndb.org/v5528)
-- [Iemoto no Oyako ni Nyuujoku Sarete...](https://vndb.org/v10604)
-- [Konayuki Fururi &#126;Yuzuhara-chou Curling-bu&#126;](https://vndb.org/v1248)
-- [Nami no Mani Mani Gaiden Yumiko-san no Shinkon Nikki](https://vndb.org/v6344)
-- [Nipponkoku Naikaku Souri Daijin - Yamato Souichirou](https://vndb.org/v26707)
-
-<!-- vndb:end -->
-
-## Implementation and references
-
-- [Adapter guide](../../../crates/crysirror-nsystem/README.md)
-- [Technical reference](../../native-api/nsystem.md)
-- [Implementation](../../../crates/crysirror-nsystem/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/nsystem.rs)
-
+[Game catalog sources](../README.md#vndb-catalog)

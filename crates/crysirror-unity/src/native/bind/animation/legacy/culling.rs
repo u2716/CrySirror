@@ -2,7 +2,7 @@
 //! Legacy Animation visibility follows the renderers on the owner's hierarchy.
 use super::*;
 use crate::managed::Fields;
-use crate::native::bind::{camera, mesh, renderer};
+use crate::native::bind::{camera, renderer};
 use glam::{Mat4, Vec3};
 
 fn canonical(mode: i32) -> i32 {
@@ -139,26 +139,10 @@ pub(super) fn visible(e: &Engine, vm: &mut Runtime, go: i32, views: &[View]) -> 
             unknown = Some(class);
             continue;
         }
-        let Some(mesh) = renderer::renderer_mesh(e, vm, id)? else {
+        if renderer::renderer_mesh(e, vm, id)?.is_none() {
             continue;
-        };
-        let (center, extent) = if class == 137
-            && let Some(bounds) = skinned_bounds(e, vm, id)?
-        {
-            bounds
-        } else {
-            // Reading only the cached bounds avoids cloning the vertex and
-            // index arrays for every visibility test. New meshes use the
-            // renderer's normal decoding and revision cache.
-            let cached = e.gfx()?.meshes.get(&mesh).map(|m| m.bounds);
-            let (center, extent) = match cached {
-                Some(bounds) => bounds,
-                None => mesh::mesh(e, mesh)?.bounds,
-            };
-            let w = e.world()?;
-            let m = w.world_matrix(w.transform_of(w.owner(id)?)?)?;
-            world_bounds(m, center, extent)
-        };
+        }
+        let (center, extent) = renderer::world_bounds(e, vm, id)?;
         if views
             .iter()
             .any(|v| v.mask & layer != 0 && overlaps(v.clip_from_world, center, extent))
@@ -173,39 +157,6 @@ pub(super) fn visible(e: &Engine, vm: &mut Runtime, go: i32, views: &[View]) -> 
     }
     Ok(false)
 }
-fn skinned_bounds(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<(Vec3, Vec3)>> {
-    let (f, _) = props::component_fields(e, id)?;
-    let Some(b) = f.fields("m_AABB") else {
-        return Ok(None);
-    };
-    let center = b
-        .components("m_Center")
-        .filter(|v| v.len() == 3)
-        .ok_or_else(|| host("invalid skinned renderer bounds center"))?;
-    let extent = b
-        .components("m_Extent")
-        .filter(|v| v.len() == 3)
-        .ok_or_else(|| host("invalid skinned renderer bounds extent"))?;
-    let root = props::object_id(e, vm, id, "m_RootBone")?;
-    let w = e.world()?;
-    let transform = match root {
-        Some(tr) => tr,
-        None => w.transform_of(w.owner(id)?)?,
-    };
-    let m = w.world_matrix(transform)?;
-    Ok(Some(world_bounds(
-        m,
-        Vec3::from_slice(&center),
-        Vec3::from_slice(&extent),
-    )))
-}
-fn world_bounds(m: Mat4, center: Vec3, extent: Vec3) -> (Vec3, Vec3) {
-    let extent = m.x_axis.truncate().abs() * extent.x
-        + m.y_axis.truncate().abs() * extent.y
-        + m.z_axis.truncate().abs() * extent.z;
-    (m.transform_point3(center), extent)
-}
-
 #[test]
 fn frustum_intersects_near_and_side_planes_without_camera_center_shortcut() {
     let m = Mat4::perspective_rh_gl(90f32.to_radians(), 1., 1., 10.);

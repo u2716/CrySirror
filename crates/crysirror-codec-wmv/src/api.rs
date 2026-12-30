@@ -493,6 +493,7 @@ impl Wvc1Decoder {
 }
 
 enum VideoCodecDecoder {
+    Wmv1(crate::Wmv1Decoder),
     Wmv12(Wmv2Decoder),
     Wmv3(Wmv3Decoder),
     Wvc1(Wvc1Decoder),
@@ -506,6 +507,7 @@ impl VideoCodecDecoder {
         pts_ms: u32,
     ) -> Result<Option<YuvFrame>> {
         match self {
+            Self::Wmv1(d) => d.decode_frame_owned(payload),
             Self::Wmv12(d) => d.decode_frame_owned(payload, is_key),
             Self::Wmv3(d) => d.decode_frame_owned(payload, is_key, pts_ms),
             Self::Wvc1(d) => d.decode_frame_owned(payload, is_key, pts_ms),
@@ -654,10 +656,6 @@ pub struct AsfWmv2Decoder<R: Read + Seek> {
     decoder: VideoCodecDecoder,
 }
 
-/// ASF + WMA decoding pipeline (WMA v1/v2 and WMA Professional).
-///
-/// This type owns the `Read+Seek` source, parses ASF headers, reassembles media objects
-/// and decodes WMA packets into PCM.
 #[cfg(feature = "audio")]
 enum AudioCodecDecoder {
     Wma12(Box<WmaDecoder>),
@@ -666,40 +664,55 @@ enum AudioCodecDecoder {
 }
 
 #[cfg(feature = "audio")]
-impl AudioCodecDecoder {
+pub struct WmaPacketDecoder(AudioCodecDecoder);
+
+#[cfg(feature = "audio")]
+impl WmaPacketDecoder {
+    /// Container-independent WMA decoder for reassembled ASF or AVI sound data.
+    pub fn new(info: &crate::asf::AudioStreamInfo) -> Result<Self> {
+        Ok(Self(match info.format_tag {
+            0x0160 | 0x0161 => AudioCodecDecoder::Wma12(Box::new(WmaDecoder::new(info)?)),
+            0x0162 => AudioCodecDecoder::WmaPro(Box::new(WmaProDecoder::new(info)?)),
+            0x0163 => AudioCodecDecoder::WmaLossless(Box::new(WmaLosslessDecoder::new(info)?)),
+            _ => return Err(DecoderError::Unsupported("unknown WMA format tag".into())),
+        }))
+    }
+
     fn sample_rate(&self) -> u32 {
-        match self {
-            Self::Wma12(d) => d.sample_rate(),
-            Self::WmaPro(d) => d.sample_rate(),
-            Self::WmaLossless(d) => d.sample_rate(),
+        match &self.0 {
+            AudioCodecDecoder::Wma12(d) => d.sample_rate(),
+            AudioCodecDecoder::WmaPro(d) => d.sample_rate(),
+            AudioCodecDecoder::WmaLossless(d) => d.sample_rate(),
         }
     }
 
     fn channels(&self) -> u16 {
-        match self {
-            Self::Wma12(d) => d.channels(),
-            Self::WmaPro(d) => d.channels(),
-            Self::WmaLossless(d) => d.channels(),
+        match &self.0 {
+            AudioCodecDecoder::Wma12(d) => d.channels(),
+            AudioCodecDecoder::WmaPro(d) => d.channels(),
+            AudioCodecDecoder::WmaLossless(d) => d.channels(),
         }
     }
 
-    fn decode_packet(&mut self, packet: &[u8], pts_ms: u32) -> Result<Option<PcmFrameF32>> {
-        match self {
-            Self::Wma12(d) => d.decode_packet(packet, pts_ms),
-            Self::WmaPro(d) => d.decode_packet(packet, pts_ms),
-            Self::WmaLossless(d) => d.decode_packet(packet, pts_ms),
+    /// An empty packet drains the codec at end of stream.
+    pub fn decode_packet(&mut self, packet: &[u8], pts_ms: u32) -> Result<Option<PcmFrameF32>> {
+        match &mut self.0 {
+            AudioCodecDecoder::Wma12(d) => d.decode_packet(packet, pts_ms),
+            AudioCodecDecoder::WmaPro(d) => d.decode_packet(packet, pts_ms),
+            AudioCodecDecoder::WmaLossless(d) => d.decode_packet(packet, pts_ms),
         }
     }
 }
 
 #[cfg(feature = "audio")]
+/// ASF demuxing and WMA packet decoding.
 pub struct AsfWmaDecoder<R: Read + Seek> {
     reader: R,
     asf: AsfFile,
     audio_stream_number: u8,
     audio_format_tag: u16,
     audio_block_align: u16,
-    decoder: AudioCodecDecoder,
+    decoder: WmaPacketDecoder,
     assembler: FrameAssembler,
     /// Completed ASF media objects already returned by `AsfFile::read_packet`
     /// but not yet consumed by `next_frame`. As with WMV video, one ASF packet
@@ -733,13 +746,7 @@ impl<R: Read + Seek> AsfWmaDecoder<R> {
         };
 
         reader.seek(SeekFrom::Start(asf.data_offset))?;
-        let decoder = match audio_info.format_tag {
-            0x0162 => AudioCodecDecoder::WmaPro(Box::new(WmaProDecoder::new(&audio_info)?)),
-            0x0163 => {
-                AudioCodecDecoder::WmaLossless(Box::new(WmaLosslessDecoder::new(&audio_info)?))
-            }
-            _ => AudioCodecDecoder::Wma12(Box::new(WmaDecoder::new(&audio_info)?)),
-        };
+        let decoder = WmaPacketDecoder::new(&audio_info)?;
 
         Ok(Self {
             reader,
@@ -864,7 +871,12 @@ impl<R: Read + Seek> AsfWmv2Decoder<R> {
         let four_cc = std::str::from_utf8(&video_info.codec_four_cc)
             .unwrap_or("")
             .to_uppercase();
-        let decoder = if four_cc == "WMV3" {
+        let decoder = if four_cc == "WMV1" {
+            VideoCodecDecoder::Wmv1(crate::Wmv1Decoder::new(
+                video_info.width,
+                video_info.height,
+            ))
+        } else if four_cc == "WMV3" {
             VideoCodecDecoder::Wmv3(Wmv3Decoder::new(
                 video_info.width,
                 video_info.height,

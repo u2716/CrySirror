@@ -132,7 +132,7 @@ pub(in crate::native::bind) fn scene_value(vm: &Runtime, ty: TypeHandle, id: i32
     Ok(Value::Struct(Box::new(s)))
 }
 
-pub(super) fn scene_id(vm: &Runtime, ty: &TypeHandle, value: &Value) -> R<i32> {
+pub(in crate::native::bind) fn scene_id(vm: &Runtime, ty: &TypeHandle, value: &Value) -> R<i32> {
     let owned;
     let value = match value {
         Value::ByRef(r) => {

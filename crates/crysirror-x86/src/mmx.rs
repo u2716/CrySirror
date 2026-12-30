@@ -65,7 +65,13 @@ fn undo_on_fault(x: &mut Ins, f: impl FnOnce(&mut Ins) -> R<()>) -> R<()> {
 }
 
 pub(crate) fn execute(x: &mut Ins, op: u8) -> R<()> {
-    undo_on_fault(x, |x| mmx_op(x, op))
+    // A register is written last here, after everything that can fault.
+    let saved = (x.cpu.fpu.top, x.cpu.fpu.empty);
+    let r = mmx_op(x, op);
+    if r.is_err() {
+        (x.cpu.fpu.top, x.cpu.fpu.empty) = saved;
+    }
+    r
 }
 
 fn mmx_op(x: &mut Ins, op: u8) -> R<()> {

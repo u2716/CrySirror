@@ -42,6 +42,13 @@ CrySirror checkpoints restore pending input. Permanent unlocks survive
 slot loads and restarts. CG, Scene and Music link to one another.
 Movie playback requires the corresponding assets.
 
+The [Fuyukuru 1.01 profile](../crates/crysirror-silky/FUYUKURU.md) uses the same
+MES interpreter for all three choices. Two paths return to the title early
+and two reach the credits in `FK035`. Manual, quick and rolling saves and
+history jumps replay checked inputs from `START`. The profile keeps unlocks
+in a separate file so an older save cannot roll back progress. It cannot
+import the original game's saves.
+
 ## KiriKiri
 
 KiriKiri 2, KiriKiri Z and KAG3 games use their original TJS scripts and XP3
@@ -213,7 +220,7 @@ containers may use a different scenario language.
 
 ## N-System
 
-Supports the 2015 *その花びらにくちづけを にゅーじぇね！* build (HANANYU.EXE).
+Supports the 2015 *A Kiss For The Petals - The New Generation!* build (HANANYU.EXE).
 Features include MSD decryption with the build's title key, layers, the
 original transitions (fade, rule wipe, rotate, bound, door flip), message
 window with name plates and glyph images, choices, scroll actions, BGM, voice,

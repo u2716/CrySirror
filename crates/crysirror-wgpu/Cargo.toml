@@ -30,6 +30,9 @@ serde.workspace = true
 naga = { version = "=30.0.1", features = ["wgsl-in"] }
 pollster.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLDevice"] }
+
 [dev-dependencies]
 crysirror-puppet-eluna = { path = "../crysirror-puppet-eluna" }
 crysirror-puppet-live2d.workspace = true

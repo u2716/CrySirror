@@ -7,19 +7,22 @@
 //! shared worker image service. Canvas commits retire the temporary publication
 //! while native layers and frozen frames keep their own image references.
 //!
-//! Profile from the game scripts (psdlayer.tjs `loadPIMG`): `new PSBFile()`,
-//! `load(storage)` returning success, `root`, and Layer.loadImages on
-//! `psb://<lowercased extractStorageName>/<id>.tlg`.
-use crate::natives::{Rt, methods, native_class, read_only, string, this_of, unsupported};
+//! krkr2-mp 7149e207, psbfile/main.cpp, PSBValue.cpp and PSBMediaRegistry.cpp.
+//! Named files expose dictionary and list leaves through read-only storage.
+//! An octet-backed instance has no global storage name.
+use crate::natives::{Rt, methods, native_class, read_only, this_of};
+use crysirror_core::image_processing::{ImageJob, ImageResource};
 use crysirror_core::{service::HostServices, state::ClientId};
 use crysirror_tjs2::{
     Result, TjsError,
-    runtime::{ObjectHandle, Variant},
+    runtime::{ObjectHandle, StorageAction, StorageRequest, Variant},
 };
 use eluna::psb::{PsbFile, PsbNormalizeOptions, PsbValue};
 use serde_json::json;
-use std::{collections::{BTreeMap, VecDeque}, sync::{Arc, Mutex, Weak}};
-use crysirror_core::image_processing::{ImageJob, ImageResource};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex, Weak},
+};
 
 pub struct Loaded {
     mounted_path: Option<String>,
@@ -30,9 +33,20 @@ pub struct Loaded {
 
 impl Loaded {
     fn parse(name: &str, bytes: Vec<u8>, mounted_path: Option<String>) -> Result<Arc<Self>> {
+        if bytes.len() > RETAINED_BYTES {
+            return Err(err("package exceeds PSB read limit"));
+        }
         let (plain, psb) = PsbFile::parse_normalized_owned(bytes, &PsbNormalizeOptions::default())
             .map_err(|e| err(format!("{name}: {e}")))?;
-        Ok(Arc::new(Self { mounted_path, plain: plain.into(), psb: Arc::new(psb), decoded: Default::default() }))
+        if plain.len() > RETAINED_BYTES {
+            return Err(err("normalized PSB exceeds read limit"));
+        }
+        Ok(Arc::new(Self {
+            mounted_path,
+            plain: plain.into(),
+            psb: Arc::new(psb),
+            decoded: Default::default(),
+        }))
     }
 }
 
@@ -67,12 +81,12 @@ struct CachedMember {
 #[derive(Default)]
 pub struct State {
     registered: bool,
-    /// Lowercased storage file name → loaded PSB; the `psb://` domain.
+    /// Storage file name with a normalized extension → loaded PSB.
     files: BTreeMap<String, Arc<Loaded>>,
     /// Load order of `files`, oldest first, for bounded eviction.
     order: Vec<String>,
-    /// PSBFile instance → its domain key.
-    owners: BTreeMap<usize, String>,
+    /// Keep each instance independent of later mounts with the same basename.
+    owners: BTreeMap<usize, Arc<Loaded>>,
     pending: Option<PendingImage>,
     decoding: Option<(ObjectHandle, ImageJob, Option<(Arc<Loaded>, usize)>)>,
     ready: Option<(ObjectHandle, Arc<dyn ImageResource>)>,
@@ -88,17 +102,16 @@ fn err(e: impl std::fmt::Display) -> TjsError {
     TjsError::runtime(format!("PSBFile: {e:#}"))
 }
 
-pub fn install(rt: &mut Rt) {
+pub fn install(rt: &mut Rt) -> Result<()> {
+    if rt.host().psbfile.registered {
+        return Ok(());
+    }
+    rt.register_storage_media("psb", request)?;
     rt.host_mut().psbfile.registered = true;
-    // `new PSBFile(storage)` loads at construction (StorageData.tjs) and,
-    // having no result to report, fails as an exception.
     let c = native_class(rt, "PSBFile", |rt, t, a| {
         let h = this_of(rt, t, "PSBFile")?;
-        if a.first().is_some_and(|v| !matches!(v, Variant::Void)) {
-            let name = string(&a, 0, "PSBFile")?;
-            if !load(rt, h, &name)? {
-                return Err(err(format!("{name}: storage not found")));
-            }
+        if !a.is_empty() {
+            load(rt, h, a)?;
         }
         Ok(Variant::Void)
     });
@@ -108,12 +121,11 @@ pub fn install(rt: &mut Rt) {
         &[
             ("load", |rt, t, a| {
                 let h = this_of(rt, t, "PSBFile.load")?;
-                let name = string(&a, 0, "PSBFile.load")?;
-                Ok(Variant::Integer(load(rt, h, &name)? as i64))
+                Ok(Variant::Integer(load(rt, h, a)? as i64))
             }),
             ("finalize", |rt, t, _| {
                 let h = this_of(rt, t, "PSBFile.finalize")?;
-                rt.host_mut().psbfile.owners.remove(&h.0);
+                rt.host_mut().psbfile.invalidate(h.0);
                 Ok(Variant::Void)
             }),
         ],
@@ -123,38 +135,157 @@ pub fn install(rt: &mut Rt) {
         "root",
         |rt, t| {
             let h = this_of(rt, t, "PSBFile.root")?;
-            Ok(rt.object_member(h, "__root"))
+            let Some(file) = rt.host().psbfile.owners.get(&h.0).cloned() else {
+                return Ok(Variant::Object(rt.alloc_dictionary_object()));
+            };
+            let mut budget = RETAINED_BYTES;
+            file.variant(rt, &file.psb.root, &mut budget)
         },
         read_only,
     );
+    Ok(())
 }
 
-fn load(rt: &mut Rt, h: ObjectHandle, name: &str) -> Result<bool> {
-    let key = name
-        .rsplit(['/', '>'])
-        .next()
-        .unwrap_or(name)
-        .to_lowercase();
-    let path = mounted_path(rt, name);
-    let prior = rt.host().psbfile.files.get(&key).cloned();
-    let loaded = if let Some(file) = prior.as_ref().filter(|f| path.is_some() && f.mounted_path == path) {
-        file.clone()
-    } else {
-        let Ok(bytes) = rt.read_storage_binary(name, "") else { return Ok(false) };
-        Loaded::parse(name, bytes, path)?
+impl Loaded {
+    // A single cache namespace for two different resource tables. In
+    // particular, v4 regular slot zero must never alias extra slot zero.
+    fn index(&self, value: &PsbValue) -> Option<usize> {
+        match value {
+            PsbValue::Resource(n) if (*n as usize) < self.psb.resources.len() => Some(*n as usize),
+            PsbValue::ExtraResource(n) if (*n as usize) < self.psb.extra_resources.len() => {
+                Some(self.psb.resources.len() + *n as usize)
+            }
+            _ => None,
+        }
+    }
+    fn bytes(&self, index: usize) -> Option<&[u8]> {
+        if let Some(extra) = index.checked_sub(self.psb.resources.len()) {
+            self.psb.extra_resource_bytes(&self.plain, extra)
+        } else {
+            self.psb.resource_bytes(&self.plain, index)
+        }
+    }
+    fn variant(&self, rt: &mut Rt, v: &PsbValue, left: &mut usize) -> Result<Variant> {
+        let size = std::mem::size_of::<Variant>()
+            + if let PsbValue::String(s) = v {
+                s.len()
+            } else {
+                0
+            };
+        *left = left
+            .checked_sub(size)
+            .ok_or_else(|| err("root data budget exceeded"))?;
+        Ok(match v {
+            PsbValue::Resource(_) | PsbValue::ExtraResource(_) => {
+                let bytes = self
+                    .index(v)
+                    .and_then(|idx| self.bytes(idx))
+                    .ok_or_else(|| err("invalid resource"))?;
+                *left = left
+                    .checked_sub(bytes.len())
+                    .ok_or_else(|| err("root octet budget exceeded"))?;
+                Variant::Octet(bytes.to_vec())
+            }
+            PsbValue::List(items) => {
+                let list = items
+                    .iter()
+                    .map(|child| self.variant(rt, child, left))
+                    .collect::<Result<Vec<_>>>()?;
+                Variant::Object(rt.alloc_array_object(list))
+            }
+            PsbValue::Object(fields) => {
+                let h = rt.alloc_dictionary_object();
+                for (key, child) in fields {
+                    let item = self.variant(rt, child, left)?;
+                    rt.set_object_member(h, key.clone(), item);
+                }
+                Variant::Object(h)
+            }
+            _ => crate::motion_plugin::value(rt, v),
+        })
+    }
+    fn member(&self, key: &str) -> Option<&PsbValue> {
+        let mut value = &self.psb.root;
+        if key.is_empty() {
+            return Some(value);
+        }
+        // Existing pimg archives can contain a literal slash in a field.
+        if let Some(item) = value.field(key) {
+            return Some(item);
+        }
+        for component in key.split('/') {
+            value = match value {
+                PsbValue::List(values) => values.get(component.parse::<usize>().ok()?)?,
+                _ => value.field(component)?,
+            };
+        }
+        Some(value)
+    }
+}
+
+fn domain_name(file: &str) -> String {
+    let leaf = file.rsplit('/').next().unwrap_or(file);
+    match leaf.split_once('.') {
+        Some((_, ext)) => format!("{}{}", &file[..file.len() - ext.len()], ext.to_lowercase()),
+        None => file.to_owned(),
+    }
+}
+
+fn load(rt: &mut Rt, h: ObjectHandle, mut args: Vec<Variant>) -> Result<bool> {
+    if args.len() != 1 {
+        return Err(err("expected a storage name or octet"));
+    }
+    let (name, bytes, path) = match args.pop().unwrap() {
+        Variant::Octet(bytes) => (None, bytes, None),
+        Variant::String(name) => {
+            let normalized = name.replace('\\', "/");
+            let relative = normalized.rsplit('>').next().unwrap_or(&normalized);
+            let key = if relative.contains(':') {
+                domain_name(relative.rsplit('/').next().unwrap_or(relative))
+            } else {
+                domain_name(relative.trim_start_matches('/'))
+            };
+            let path = mounted_path(rt, &name);
+            if let Some(file) = rt
+                .host()
+                .psbfile
+                .files
+                .get(&key)
+                .filter(|f| path.is_some() && f.mounted_path == path)
+                .cloned()
+            {
+                rt.host_mut().psbfile.owners.insert(h.0, file);
+                return Ok(true);
+            }
+            let Ok(bytes) = rt.read_storage_binary(&name, "") else {
+                return Ok(false);
+            };
+            (Some(key), bytes, path)
+        }
+        _ => return Err(err("expected a storage name or octet")),
     };
-    let root = crate::motion_plugin::value(rt, &loaded.psb.root);
-    rt.set_object_member(h, "__root", root);
+    let loaded = match Loaded::parse(name.as_deref().unwrap_or("<octet>"), bytes, path) {
+        Ok(file) => file,
+        Err(e) => {
+            rt.host_mut().log.push(e.to_string());
+            return Ok(false);
+        }
+    };
     let state = &mut rt.host_mut().psbfile;
-    state.owners.insert(h.0, key.clone());
-    remember(state, key, loaded);
+    state.owners.insert(h.0, loaded.clone());
+    if let Some(key) = name {
+        remember(state, key, loaded);
+    } else {
+        evict(state);
+    }
     Ok(true)
 }
 
 fn mounted_path(rt: &Rt, name: &str) -> Option<String> {
     let storage = rt.host().storage().ok()?;
     let path = storage.resolve(name)?;
-    let checked = crysirror_core::path::VfsPath::new(crysirror_core::path::Mount::Asset, &path).ok()?;
+    let checked =
+        crysirror_core::path::VfsPath::new(crysirror_core::path::Mount::Asset, &path).ok()?;
     storage.is_mounted_asset(&checked).then_some(path)
 }
 
@@ -177,7 +308,11 @@ fn evict(state: &mut State) {
     let mut i = 0;
     while total > RETAINED_BYTES && i < state.order.len() {
         let key = &state.order[i];
-        if state.owners.values().any(|k| k == key) {
+        if state
+            .files
+            .get(key)
+            .is_some_and(|file| state.owners.values().any(|o| Arc::ptr_eq(o, file)))
+        {
             i += 1;
             continue;
         }
@@ -190,7 +325,7 @@ fn evict(state: &mut State) {
 
 /// The media can open the named storage itself. A live script PSBFile with
 /// that name still takes precedence over a storage search.
-fn find_resource(rt: &mut Rt, uri: &str) -> Result<Option<(Arc<Loaded>, usize)>> {
+fn package<'a>(rt: &mut Rt, uri: &'a str) -> Result<Option<(Arc<Loaded>, &'a str)>> {
     if !rt.host().psbfile.registered {
         return Ok(None);
     }
@@ -198,31 +333,149 @@ fn find_resource(rt: &mut Rt, uri: &str) -> Result<Option<(Arc<Loaded>, usize)>>
         .split_once("://")
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("psb"))
         .ok_or_else(|| err("not a psb:// name"))?;
+    if uri.len() > 4096
+        || rest.starts_with('/')
+        || rest.contains(['\\', ':', '>', '\0'])
+        || rest.split('/').any(|v| matches!(v, "." | ".."))
+    {
+        return Err(err("invalid PSB member path"));
+    }
     let (file, key) = rest
         .split_once('/')
-        .ok_or_else(|| err(format!("{uri}: missing resource key")))?;
-    if file.is_empty() || matches!(file, "." | "..") || file.contains(['\\', ':', '>']) {
-        return Err(err(format!("{uri}: invalid PSB storage name")));
-    }
-    let domain = file.to_lowercase();
-    let loaded = match rt.host().psbfile.files.get(&domain) {
-        Some(loaded) => Arc::clone(loaded),
-        None => {
-            if rt.host().storage()?.resolve(file).is_none() {
-                return Ok(None);
-            }
-            let bytes = rt.read_storage_binary(file, "")?;
-            let loaded = Loaded::parse(file, bytes, mounted_path(rt, file))?;
-            remember(&mut rt.host_mut().psbfile, domain, Arc::clone(&loaded));
-            loaded
+        .ok_or_else(|| err("missing resource key"))?;
+    let state = &rt.host().psbfile;
+    // Keep full storage names separate even when one archive shadows
+    // another's basename. Prefer the longest explicitly mounted prefix.
+    for (end, _) in rest.rmatch_indices('/') {
+        if let Some(loaded) = state.files.get(&domain_name(&rest[..end])) {
+            return Ok(Some((loaded.clone(), &rest[end + 1..])));
         }
+    }
+    let domain = domain_name(file);
+    if let Some(path) = state
+        .order
+        .iter()
+        .rev()
+        .find(|p| p.rsplit('/').next() == Some(domain.as_str()))
+        && let Some(loaded) = state.files.get(path)
+    {
+        return Ok(Some((loaded.clone(), key)));
+    }
+    // Open unmounted packages from the client's own search roots. Skip
+    // directory components when probing a path such as sprites/a.pimg/eye.
+    for (end, _) in rest.match_indices('/') {
+        let path = &rest[..end];
+        if path != file && !path.rsplit('/').next().is_some_and(|v| v.contains('.')) {
+            continue;
+        }
+        if rt.host().storage()?.resolve(path).is_none() {
+            continue;
+        }
+        let Ok(bytes) = rt.read_storage_binary(path, "") else {
+            continue;
+        };
+        let loaded = Loaded::parse(path, bytes, mounted_path(rt, path))?;
+        remember(
+            &mut rt.host_mut().psbfile,
+            domain_name(path),
+            loaded.clone(),
+        );
+        return Ok(Some((loaded, &rest[end + 1..])));
+    }
+    Ok(None)
+}
+
+fn find_resource(rt: &mut Rt, uri: &str) -> Result<Option<(Arc<Loaded>, usize)>> {
+    let Some((loaded, key)) = package(rt, uri)? else {
+        return Ok(None);
     };
-    let Some(PsbValue::Resource(index)) = loaded.psb.root.field(key) else { return Ok(None) };
-    let index = *index as usize;
-    if loaded.psb.resource_bytes(&loaded.plain, index).is_none() {
-        return Err(err(format!("{uri}: resource {index} out of range")));
+    let Some(index) = loaded.member(key).and_then(|v| loaded.index(v)) else {
+        return Ok(None);
+    };
+    if loaded.bytes(index).is_none() {
+        return Err(err("invalid resource extent"));
     }
     Ok(Some((loaded, index)))
+}
+
+pub(crate) fn list(rt: &mut Rt, uri: &str) -> Result<Vec<String>> {
+    let Some((file, key)) = package(rt, uri)? else {
+        return Ok(vec![]);
+    };
+    let parent = key.trim_end_matches('/');
+    let mut names = std::collections::BTreeSet::new();
+    if let Some(item) = file.member(parent) {
+        match item {
+            PsbValue::Object(fields) => {
+                for (k, v) in fields {
+                    if file.index(v).is_some() && !k.contains('/') {
+                        names.insert(k.clone());
+                    }
+                }
+            }
+            PsbValue::List(values) => {
+                for (i, v) in values.iter().enumerate() {
+                    if file.index(v).is_some() {
+                        names.insert(i.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !parent.is_empty() {
+        let prefix = format!("{parent}/");
+        for (name, v) in file.psb.root.as_object().unwrap_or_default() {
+            if let Some(leaf) = name.strip_prefix(&prefix)
+                && !leaf.is_empty()
+                && !leaf.contains('/')
+                && file.index(v).is_some()
+            {
+                names.insert(leaf.to_owned());
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+fn request(rt: &mut Rt, req: StorageRequest) -> Result<Variant> {
+    if matches!(
+        req.action,
+        StorageAction::WriteBinary(_) | StorageAction::WriteText(_)
+    ) {
+        return Err(err("read-only PSB medium"));
+    }
+    let (_, offset) = crate::host::split_stream_offset(&req.mode)?;
+    let data;
+    let source;
+    let bytes = if let Some(path) = rt.host().storage()?.launcher_override(&req.name) {
+        data = rt
+            .host()
+            .storage()?
+            .read_limited(&path, 64 << 20)
+            .map_err(err)?;
+        data.as_slice()
+    } else {
+        let (file, index) =
+            find_resource(rt, &req.name)?.ok_or_else(|| err("PSB member not found"))?;
+        source = file;
+        source
+            .bytes(index)
+            .ok_or_else(|| err("invalid resource range"))?
+    };
+    let bytes = bytes
+        .get(offset..)
+        .ok_or_else(|| err("invalid stream offset"))?;
+    if bytes.len() > RETAINED_BYTES {
+        return Err(err("PSB member exceeds read limit"));
+    }
+    if matches!(req.action, StorageAction::ReadText) {
+        Ok(Variant::String(
+            crysirror_resource::text_stream::decode_auto(bytes, 64 << 20).map_err(err)?,
+        ))
+    } else {
+        Ok(Variant::Octet(bytes.to_vec()))
+    }
 }
 
 pub(crate) fn is_uri(name: &str) -> bool {
@@ -238,19 +491,24 @@ pub(crate) fn exists(rt: &mut Rt, uri: &str) -> Result<bool> {
 
 /// Layer.loadImages on a `psb://` name: suspend until the engine decodes the
 /// resource, then attach it as the layer's image.
-pub fn load_image(rt: &mut Rt, layer: ObjectHandle, uri: &str) -> Result<Variant> {
+pub fn load_image(rt: &mut Rt, layer: ObjectHandle, uri: &str, key: crate::image_api::LoadKey) -> Result<Variant> {
     if let Some(path) = rt.host().storage()?.launcher_override(uri) {
         let bytes = rt.host().storage()?.read_limited(&path, 64 * 1024 * 1024)
             .map_err(|e| err(format!("KiriKiri launcher override `{path}`: {e}")))?;
         let offset = png_offset(&bytes);
-        queue_encoded_image(rt, layer, &path, bytes, None)?;
+        crate::image_api::keyed_bytes(rt, layer, &path, bytes, key)?;
         return Ok(offset_metadata(rt, offset));
     }
-    let (loaded, index) = find_resource(rt, uri)?
-        .ok_or_else(|| err(format!("{uri}: resource not found")))?;
-    let bytes = loaded.psb.resource_bytes(&loaded.plain, index)
+    let (loaded, index) =
+        find_resource(rt, uri)?.ok_or_else(|| err(format!("{uri}: resource not found")))?;
+    let bytes = loaded
+        .bytes(index)
         .ok_or_else(|| err(format!("{uri}: invalid resource range")))?;
     let offset = png_offset(bytes);
+    if key.is_some() {
+        crate::image_api::keyed_bytes(rt, layer, uri, bytes.to_vec(), key)?;
+        return Ok(offset_metadata(rt, offset));
+    }
     let can_suspend = rt.host().can_suspend;
     let cached = rt.host_mut().psbfile.cached_member(&loaded, index, can_suspend);
     if let Some((Some(path), image)) = cached {
@@ -449,8 +707,10 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
                         assign_member(rt, layer, image, &path)?;
                         return Ok(true);
                     }
-                    if bytes <= MEMBER_CACHE_BYTES && file.psb.resource_bytes(&file.plain, index)
-                        .is_some_and(|encoded| encoded.starts_with(PNG_SIGNATURE))
+                    if bytes <= MEMBER_CACHE_BYTES
+                        && file
+                            .bytes(index)
+                            .is_some_and(|encoded| encoded.starts_with(PNG_SIGNATURE))
                     {
                         let state = rt.host_mut();
                         state.psbfile.retain_png(CachedMember {
@@ -470,8 +730,14 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
         crate::image_api::commit_result(rt, host, client, layer.0, image, [false; 2], true)?;
         return Ok(true);
     }
-    if !rt.host().psbfile.deferred.is_empty() {
+    while !rt.host().psbfile.deferred.is_empty() {
         let (layer, input) = rt.host_mut().psbfile.deferred.remove(0);
+        // Already-owned RGBA frames need no decode or effect task. Publish at
+        // this host boundary in submission order, just like a completed job.
+        if let ImageInput::Resource(image) = input {
+            crate::image_api::commit_result(rt, host, client, layer.0, image, [false; 2], true)?;
+            continue;
+        }
         let job = rt.host().images.as_ref().ok_or_else(|| anyhow::anyhow!("image service absent"))?
             .begin_process(input, std::sync::Arc::from(&b"[]"[..]))?;
         rt.host_mut().image_job = Some((layer.0, job, [false; 2], true));
@@ -523,7 +789,13 @@ pub fn poll(rt: &mut Rt, host: &mut dyn HostServices, client: ClientId) -> anyho
 
 impl State {
     fn package_bytes(&self) -> usize {
-        self.files.values().map(|file| file.plain.len()).sum()
+        let mut seen = std::collections::BTreeSet::new();
+        self.files
+            .values()
+            .chain(self.owners.values())
+            .filter(|f| seen.insert(Arc::as_ptr(f)))
+            .map(|file| file.plain.len())
+            .sum()
     }
 
     fn contains_package(&self, file: &Weak<Loaded>) -> bool {

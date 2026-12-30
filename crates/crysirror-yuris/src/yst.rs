@@ -51,6 +51,8 @@ mod product;
 mod movie;
 #[path = "yst_misc.rs"]
 mod misc;
+#[path = "yst_options.rs"]
+mod options;
 #[path = "yst_emote.rs"]
 mod emote_layers;
 
@@ -489,7 +491,8 @@ struct Layer {
     explicit_order: bool,
     opacity: u16,
     transition: LayerTransition,
-    blend: &'static str,
+    /// `MODE` 0..=18 (manual `cg/cg.html`).
+    mode: i64,
     shown: bool,
     rotate_deg: f64,
     clip_rotation: bool,
@@ -505,7 +508,7 @@ impl Layer {
             explicit_order: false,
             opacity: 256,
             transition: LayerTransition::default(),
-            blend: "normal",
+            mode: 0,
             shown: true,
             rotate_deg: 0.,
             clip_rotation: false,
@@ -531,12 +534,17 @@ impl Default for LayerTransition {
 }
 impl LayerTransition {
     fn render_opacity(self, layer_opacity: u16) -> u32 {
+        let phase = if self.rule.is_some() && self.precision > 0 { 256 } else { self.phase };
+        u32::from(layer_opacity) * u32::from(phase) * 255 / 65_536
+    }
+    /// The 0..=256 opacity after a fading (rule-less) transition.
+    fn render_weight(self, layer_opacity: u16) -> u32 {
         let phase = if self.rule.is_some() && self.precision > 0 {
             256
         } else {
             self.phase
         };
-        u32::from(layer_opacity) * u32::from(phase) * 255 / 65_536
+        u32::from(layer_opacity) * u32::from(phase) / 256
     }
 }
 
@@ -865,6 +873,10 @@ pub(crate) struct Runtime {
     product_flags: product::ProductFlags,
     movie: movie::Movie,
     desktop: Option<misc::PendingDesktop>,
+    /// 0.220 PRODUCT property dialog, COM=50 capture and pad selection.
+    options: Option<options::OptionDialog>,
+    com50: Option<options::PendingBitmap>,
+    pad_select: i64,
     tray: misc::Tray,
     emote_settings: BTreeMap<String, f64>,
     /// E-mote players of `.psb` layers, by layer path.
@@ -904,7 +916,7 @@ const FLASH_LAYER: u32 = 0xf1a5_0000;
 
 #[cfg(not(any(target_os = "vita", target_os = "horizon", target_arch = "wasm32")))]
 struct FlashMovie {
-    player: crysirror_bgi_integrated::flash::InlineSwf,
+    player: crysirror_flash::InlineSwf,
     rect: [i32; 4],
     last_tick: Option<u64>,
     shown: bool,
@@ -970,7 +982,7 @@ impl Runtime {
                     "missing YST SWF: {asset}"
                 );
                 let player =
-                    crysirror_bgi_integrated::flash::InlineSwf::start(storage, path, autoplay)?;
+                    crysirror_flash::InlineSwf::start(storage, path, autoplay)?;
                 self.flash = Some(FlashMovie {
                     player,
                     rect: [x, y, w, h],
@@ -1065,7 +1077,7 @@ impl Runtime {
                 if self.config.sound && !frame.pcm.is_empty() {
                     host.submit_pcm(
                         self.id,
-                        crysirror_bgi_integrated::flash::InlineSwf::SAMPLE_RATE,
+                        crysirror_flash::InlineSwf::SAMPLE_RATE,
                         &frame.pcm,
                     )?;
                 }
@@ -1144,6 +1156,9 @@ impl Runtime {
             product_flags: Default::default(),
             movie: Default::default(),
             desktop: None,
+            options: None,
+            com50: None,
+            pad_select: 0,
             tray: Default::default(),
             emote_settings: BTreeMap::new(),
             emotes: BTreeMap::new(),
@@ -2139,7 +2154,16 @@ impl Runtime {
                 continue;
             };
             let opacity = l.transition.render_opacity(l.opacity);
-            let mut layer = json!({"id":id,"rect":l.rect,"order":[l.order,0],"paint":paint,"blend":l.blend,"visible":l.shown,"opacity":opacity});
+            // Modes without a hardware blend state use the software
+            // compositor's byte tables at the 0..=256 layer opacity.
+            let (blend, opacity) = match cg::software_table(l.mode).filter(|_| !matches!(l.mode, 1 | 2 | 3 | 5)) {
+                Some(b) => {
+                    let weight = l.transition.render_weight(l.opacity).min(256);
+                    (json!({"stored_byte":{"mode":{"table":{"blend":b,"opacity":weight,"alpha_channel":true}}}}), if weight > 0 { 255 } else { 0 })
+                }
+                None => (json!(["normal", "add", "subtract", "multiply", "normal", "screen"][l.mode.clamp(0, 5) as usize]), opacity),
+            };
+            let mut layer = json!({"id":id,"rect":l.rect,"order":[l.order,0],"paint":paint,"blend":blend,"visible":l.shown,"opacity":opacity});
             if let Some(rule_id) = l.transition.rule.filter(|_| l.transition.precision != 0) {
                 let rule = self
                     .layers
@@ -2259,16 +2283,7 @@ impl Runtime {
                     ensure!(rule != id, "YST layer cannot use its own rule");
                     l.transition.rule = (rule != 0).then_some(rule);
                 }
-                "MODE" => {
-                    l.blend = match self.integer(&v, 0, 5)? {
-                        0 => "normal",
-                        1 => "add",
-                        2 => "subtract",
-                        3 => "multiply",
-                        5 => "screen",
-                        _ => bail!("unsupported YST CG blend mode {v}"),
-                    }
-                }
+                "MODE" => l.mode = i64::from(self.integer(&v, 0, 18)?),
                 "SX" => l.rect[2] = self.integer(&v, 1, 8192)?,
                 "SY" => l.rect[3] = self.integer(&v, 1, 8192)?,
                 "Z" => {
@@ -3040,6 +3055,7 @@ impl Runtime {
             input.buttons_pressed = 0;
             consumed = true;
         }
+        let pressed = input.buttons_pressed;
         let sources = match host.input_sources(self.id) {
             Ok(o) => Some(o.sources),
             Err(Error::Unsupported(_)) => None,
@@ -3103,7 +3119,7 @@ impl Runtime {
         if self.id_layers() {
             self.sound_pump(host)?;
             self.movie_poll(host)?;
-            if self.desktop_pump()? {
+            if self.desktop_pump()? || self.options_pump(pressed, host)? {
                 return Ok(VmYield::BudgetExhausted);
             }
             if self.civil_refresh.is_none() {

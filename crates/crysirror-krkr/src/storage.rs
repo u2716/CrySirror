@@ -75,10 +75,13 @@ struct AutoPath {
     probe_loose: bool,
 }
 
+mod file_info;
+
 pub struct Storage {
     files: Arc<dyn ClientStorage>,
     root: String,
     current_uri: String,
+    file_info: BTreeMap<String, file_info::Overrides>,
     pub(crate) media: Option<crysirror_core::service::MountedMediaCatalog>,
     /// Lowercased path relative to `root` → provider spelling relative to the
     /// asset mount.
@@ -184,11 +187,11 @@ impl Storage {
                 return Ok((Mount::Save, shadow.relative().to_owned()));
             }
         }
-        Ok((Mount::Asset, self.asset_location(name)?))
-    }
-    pub fn metadata(&self, name: &str) -> Result<Option<crysirror_core::service::StorageMetadata>> {
-        let (mount, relative) = self.scoped_location(name)?;
-        self.files.metadata(mount, &relative).map_err(err)
+        let direct = self.asset_location(name)?;
+        if !direct.is_empty() && !name.ends_with('/') && let Some(found) = self.resolve(name) {
+            return Ok((Mount::Asset, found));
+        }
+        Ok((Mount::Asset, direct))
     }
     pub fn directory_entries(&self, name: &str) -> Result<Vec<String>> {
         let (mount, relative) = self.scoped_location(name)?;
@@ -216,6 +219,7 @@ impl Storage {
 
     pub fn new(files: Arc<dyn ClientStorage>, root: &str) -> Result<Self> {
         let mut this = Self {
+            file_info: file_info::load(files.as_ref()),
             files,
             root: root.trim_matches('/').to_owned(),
             current_uri: "file://./".into(),
@@ -896,7 +900,7 @@ impl Storage {
         self.files.begin_write_atomic(&path, data).map_err(err)
     }
     /// Whether a write of this logical name would shadow an existing asset.
-    fn asset_collision(&self, name: &str) -> bool {
+    pub(crate) fn asset_collision(&self, name: &str) -> bool {
         // savedata/ is a virtual mount, even if the installation also has a
         // savedata folder. Check what the overlay can actually shadow: a file
         // at its relative path (e.g. savedata/startup.tjs -> startup.tjs).
@@ -952,6 +956,11 @@ impl Storage {
             return decoded;
         }
         bytes
+    }
+    /// The movie is already resolved in the same asset namespace used by Media.
+    pub(crate) fn movie_reader(&self, path: &str) -> Result<Arc<dyn crysirror_core::service::AssetReader>> {
+        let path = VfsPath::new(Mount::Asset, path).map_err(err)?;
+        self.files.open_asset(&path).map_err(err)
     }
     /// The first `len` bytes of an asset, streamed (container probing
     /// without reading a whole movie).
@@ -1051,6 +1060,28 @@ impl Storage {
         self.files.write_atomic(&dst, &data).map_err(err)?;
         Ok(true)
     }
+    /// Snapshot an asset mount for a worker that reads a model and its
+    /// relative dependencies. Resolution happens in the owning session.
+    pub(crate) fn model_source(&self, name: &str) -> Result<(Arc<dyn ClientStorage>, String)> {
+        let path = self.resolve(name).with_context(|| format!("model storage {name}"))?;
+        VfsPath::new(Mount::Asset, &path).map_err(err)?;
+        Ok((self.files.clone(), path))
+    }
+    /// Resolve save overlays before archive/auto paths, just like read_named.
+    /// Encoded wrappers and providers without streams use their normal decoder.
+    #[cfg(not(target_arch="wasm32"))]
+    pub(crate) fn database_reader(&self,name:&str)->Result<Option<Arc<dyn crysirror_core::service::AssetReader>>>{
+        if let Some(path)=overlay_path(name)?.filter(|p|self.files.exists(p)) {
+            return Ok(self.files.open_read(&path).ok());
+        }
+        let Some(path)=self.resolve(name) else {return Ok(None);};
+        if path.contains("://") || self.wrappers.lz4.lock().is_ok_and(|set|set.contains(&path)) {
+            return Ok(None);
+        }
+        let path=VfsPath::new(Mount::Asset,&path).map_err(err)?;
+        Ok(self.files.open_read(&path).or_else(|_|self.files.open_asset(&path)).ok())
+    }
+
     pub fn read_named(&self, name: &str) -> Result<Vec<u8>> {
         if let Some(path) = save_path(name)? {
             return self.files.read(&path).map_err(err);
@@ -1067,6 +1098,74 @@ impl Storage {
             eprintln!("[storage read] {name} -> {path}");
         }
         self.read(&path)
+    }
+}
+
+pub(crate) struct TemporaryEntry {
+    files: Arc<dyn ClientStorage>,
+    path: VfsPath,
+    pub(crate) folder: bool,
+    created: Option<i64>,
+}
+impl TemporaryEntry {
+    pub(crate) fn depth(&self) -> usize {
+        self.path.relative().matches('/').count()
+    }
+    pub(crate) fn release(self) {
+        // Avoid unlinking a replacement when the provider reports file identity changes.
+        if let Ok(Some(meta)) = self.files.metadata(Mount::Save, self.path.relative())
+            && meta.is_directory == self.folder
+            && meta.created_ms == self.created
+        {
+            let _ = if self.folder {
+                self.files.remove_directory(&self.path)
+            } else {
+                self.files.remove(&self.path)
+            };
+        }
+    }
+}
+impl Storage {
+    pub(crate) fn temporary_entry(
+        &self,
+        name: &str,
+        folder: bool,
+    ) -> Result<Option<TemporaryEntry>> {
+        let Some(path) = overlay_path(name)? else {
+            return Ok(None);
+        };
+        let Some(meta) = self
+            .files
+            .metadata(Mount::Save, path.relative())
+            .map_err(err)?
+        else {
+            return Ok(None);
+        };
+        if meta.is_directory != folder {
+            return Ok(None);
+        }
+        Ok(Some(TemporaryEntry {
+            files: self.files.clone(),
+            path,
+            folder,
+            created: meta.created_ms,
+        }))
+    }
+    pub(crate) fn save_directory(&self, name: &str, remove: bool) -> Result<bool> {
+        let Some(path) = overlay_path(name)? else {
+            return Ok(false);
+        };
+        if remove {
+            return Ok(self.files.remove_directory(&path).is_ok());
+        }
+        if let Some(meta) = self
+            .files
+            .metadata(Mount::Save, path.relative())
+            .map_err(err)?
+        {
+            return Ok(meta.is_directory);
+        }
+        Ok(self.files.create_directory(&path).is_ok())
     }
 }
 

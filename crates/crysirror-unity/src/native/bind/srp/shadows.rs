@@ -1,5 +1,120 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
+
+// 2019.4 Win64 Light accessors read the enabled flag at +0xdc and copy
+// all 16 matrix entries at +0xe0. The serialized ShadowSettings fields
+// e00,e01,... are rows, while managed Matrix4x4.m00,m10,... are columns.
+const PROJECTION: &str = "m_Shadows.m_CullingMatrixOverride";
+const ENABLE_OVERRIDE: &str = "m_Shadows.m_UseCullingMatrixOverride";
+
+pub(super) fn near(f: &crate::managed::Fields) -> f32 {
+    f.fields("m_Shadows")
+        .and_then(|s| s.float("m_NearPlane"))
+        .or_else(|| f.float("m_ShadowNearPlane"))
+        .unwrap_or(0.2) as f32
+}
+
+fn matrix_value(f: &crate::managed::Fields) -> R<Mat4> {
+    let Some(m) = props::field(f, PROJECTION) else {
+        return Ok(Mat4::IDENTITY);
+    };
+    let rows = props::floats(Some(m), 16)
+        .filter(|a| a.len() == 16)
+        .ok_or_else(|| host("invalid Light shadow projection"))?;
+    Ok(Mat4::from_cols_slice(&rows).transpose())
+}
+
+pub(super) fn projection(f: &crate::managed::Fields) -> R<Option<Mat4>> {
+    if props::num(props::field(f, ENABLE_OVERRIDE)).unwrap_or(0.) == 0. {
+        return Ok(None);
+    }
+    matrix_value(f).map(Some)
+}
+
+pub(super) fn install_light(vm: &mut Runtime, e: &Shared) {
+    const LIGHT: &str = "UnityEngine.Light";
+    props::table(
+        vm,
+        e,
+        LIGHT,
+        &[
+            (
+                "useShadowMatrixOverride",
+                ENABLE_OVERRIDE,
+                props::P::Bool(false),
+            ),
+            (
+                "shadowNearPlane",
+                "m_Shadows.m_NearPlane",
+                props::P::Float(0.2),
+            ),
+        ],
+    );
+    on(
+        vm,
+        e,
+        LIGHT,
+        &[
+            "get_shadowMatrixOverride_Injected",
+            "INTERNAL_get_shadowMatrixOverride",
+        ],
+        1,
+        false,
+        |e, vm, a| {
+            let id = e.world()?.id(&a[0])?;
+            let m = props::with_fields(e, id, |f, _| matrix_value(f))??;
+            e.layouts.put_mat4(vm, &a[1], m)?;
+            Ok(None)
+        },
+    );
+    on(
+        vm,
+        e,
+        LIGHT,
+        &[
+            "set_shadowMatrixOverride_Injected",
+            "INTERNAL_set_shadowMatrixOverride",
+        ],
+        1,
+        false,
+        |e, vm, a| {
+            let id = e.world()?.id(&a[0])?;
+            let m = e.layouts.mat4(vm, &a[1])?;
+            let rows = crate::managed::Value::Floats(m.transpose().to_cols_array().to_vec());
+            props::update_fields(e, id, |f| props::set_field(f, PROJECTION, rows))?;
+            Ok(None)
+        },
+    );
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Split {
+    pub(super) vp: Mat4,
+    sphere: Vec4,
+    override_planes: Option<[Vec4; 6]>,
+}
+
+impl Split {
+    fn new(view: Mat4, proj: Mat4, sphere: Vec4, custom: Option<Mat4>) -> Self {
+        Self {
+            vp: proj * view,
+            sphere,
+            // Override is only for caster culling. Do not replace the
+            // projection returned to the pipeline or used for depth draws.
+            override_planes: custom.map(|m| frustum_planes(m * view)),
+        }
+    }
+    pub(super) fn accepts(&self, item: &Item) -> bool {
+        match &self.override_planes {
+            Some(planes) => test(planes, item.center, item.extents),
+            None => {
+                item.center.distance(self.sphere.truncate())
+                    <= self.sphere.w + item.extents.length()
+            }
+        }
+    }
+}
+
 impl Light {
     pub(super) fn affects(&self, c: Vec3, ext: Vec3, layer: i32) -> bool {
         if self.mask & 1u32.wrapping_shl(layer as u32) == 0 {
@@ -92,7 +207,12 @@ fn cascade(c: &Cull, dir: Vec3, lo: f32, hi: f32, res: i32, pad: f32) -> R<(Mat4
 /// Shadow view, projection and culling sphere for light `a[1]` of cull
 /// `a[0]` (`None` when the light has another type, casts onto nothing, or
 /// the split is out of range). Selects the light for the next DrawShadows.
-pub(super) fn matrices(e: &Engine, vm: &mut Runtime, a: &[Value], kind: i32) -> R<Option<(Mat4, Mat4, Vec4)>> {
+pub(super) fn matrices(
+    e: &Engine,
+    vm: &mut Runtime,
+    a: &[Value],
+    kind: i32,
+) -> R<Option<(Mat4, Mat4, Vec4)>> {
     let id = a[0].as_native_int()?;
     let i = a[1].as_i32()? as usize;
     let g = e.gfx()?;
@@ -140,8 +260,9 @@ pub(super) fn matrices(e: &Engine, vm: &mut Runtime, a: &[Value], kind: i32) -> 
             origin.extend(l.range),
         )
     };
+    let split = Split::new(view, proj, sphere, l.shadow_projection);
     drop(g);
-    e.gfx()?.srp.shadow = Some((id, i, proj * view, sphere));
+    e.gfx()?.srp.shadow = Some((id, i, split));
     Ok(Some((view, proj, sphere)))
 }
 fn compute(e: &Engine, vm: &mut Runtime, a: &[Value], kind: i32) -> R<Option<Value>> {
@@ -187,6 +308,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             10,
             1,
         ),
+        (
+            "ComputeDirectionalShadowMatricesAndCullingPrimitives_Injected",
+            10,
+            1,
+        ),
     ] {
         on(vm, e, CULL, &[name], arity, true, move |e, vm, a| {
             compute(e, vm, a, kind)
@@ -200,6 +326,7 @@ fn visibility_remap_and_shadow_splits() -> anyhow::Result<()> {
         matrix: Mat4::IDENTITY,
         mask: 1,
         near: 0.1,
+        shadow_projection: None,
         range: 4.,
         angle: 45.,
     };
@@ -222,7 +349,8 @@ fn visibility_remap_and_shadow_splits() -> anyhow::Result<()> {
             casts: true,
             lights: vec![0, 1],
             probes: vec![],
-        }],
+        }]
+        .into(),
     };
     let planes = frustum_planes(c.vp);
     assert!(test(&planes, -Vec3::Z * 3., Vec3::ONE));
@@ -239,5 +367,88 @@ fn visibility_remap_and_shadow_splits() -> anyhow::Result<()> {
         let (f, u) = face(i)?;
         assert_eq!(f.dot(u), 0.)
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires original CoreModule with light matrix accessors"]
+fn installed_light_layer_mask_and_shadow_projection() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    let module = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine(&std::env::var("UNITY_FRAMEWORK_VERSION")?, [320, 180]);
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Light", "Light.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "Lamp", false)?;
+    let class = "UnityEngine.Light";
+    let ty = vm.find_type(module, class)?;
+    let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+    let obj = e.world()?.wrapper(id)?;
+    let call = |vm: &mut Runtime, name: &str, args: &[Value]| -> anyhow::Result<Option<Value>> {
+        let m = vm.find_method(module, class, name, args.len())?;
+        let mut a = vec![obj.clone()];
+        a.extend_from_slice(args);
+        Ok(vm.invoke(m, &a)?)
+    };
+    // A serialized LayerMask is a nested record. Keep the high bit.
+    props::update_fields(&e, id, |f| {
+        props::set_field(f, "m_Type", crate::managed::Value::Int(0));
+        props::set_field(
+            f,
+            "m_CullingMask.m_Bits",
+            crate::managed::Value::Int(1 << 31),
+        );
+    })?;
+    let lights = |vm: &mut Runtime, kind, layer| -> anyhow::Result<usize> {
+        let m = vm.find_method(module, class, "GetLights", 2)?;
+        let a = vm
+            .invoke(m, &[Value::I32(kind), Value::I32(layer)])?
+            .unwrap();
+        Ok(vm.array_values(&a)?.len())
+    };
+    assert_eq!(lights(&mut vm, 0, 31)?, 1);
+    assert_eq!(lights(&mut vm, 0, 1)?, 0);
+    assert_eq!(lights(&mut vm, 1, 31)?, 0);
+    call(&mut vm, "set_shadowNearPlane", &[Value::F32(0.8)])?;
+    assert_eq!(props::with_fields(&e, id, |f, _| near(f))?, 0.8);
+    let custom = Mat4::from_translation(Vec3::new(4., 0., 0.));
+    let m = e.layouts.new_mat4(&mut vm, custom)?;
+    call(&mut vm, "set_shadowMatrixOverride", &[m])?;
+    let value = call(&mut vm, "get_shadowMatrixOverride", &[])?.unwrap();
+    assert_eq!(e.layouts.mat4(&mut vm, &value)?, custom);
+    let (f, _) = props::component_fields(&e, id)?;
+    assert_eq!(
+        props::floats(props::field(&f, PROJECTION), 16).unwrap()[3],
+        4.
+    );
+    assert!(projection(&f)?.is_none());
+    call(&mut vm, "set_useShadowMatrixOverride", &[Value::I32(1)])?;
+    let (f, _) = props::component_fields(&e, id)?;
+    let mut items = vec![];
+    // Keep projection and depth drawing intact while the culling volume moves.
+    for x in [0., -4.] {
+        items.push(Item {
+            id,
+            layer: 31,
+            queue: 0,
+            render_mask: 1,
+            center: Vec3::X * x,
+            extents: Vec3::splat(0.2),
+            casts: true,
+            lights: vec![0],
+            probes: vec![],
+        });
+    }
+    let split = Split::new(Mat4::IDENTITY, Mat4::IDENTITY, Vec4::W, projection(&f)?);
+    assert_eq!(split.vp, Mat4::IDENTITY);
+    assert!(!split.accepts(&items[0]) && split.accepts(&items[1]));
+    call(&mut vm, "set_useShadowMatrixOverride", &[Value::I32(0)])?;
+    let (f, _) = props::component_fields(&e, id)?;
+    let split = Split::new(Mat4::IDENTITY, Mat4::IDENTITY, Vec4::W, projection(&f)?);
+    assert!(split.accepts(&items[0]) && !split.accepts(&items[1]));
+    bind::core::set_behaviour_enabled(&e, &mut vm, id, false, true)?;
+    assert_eq!(lights(&mut vm, 0, 31)?, 0);
     Ok(())
 }

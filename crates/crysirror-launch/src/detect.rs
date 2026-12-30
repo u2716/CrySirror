@@ -29,9 +29,14 @@ mod com3d2;
 mod cmvs;
 mod system_nnn;
 mod system4;
+mod ai5win;
+mod system3;
+mod system35;
 mod bgi;
 mod softpal;
 mod qlie;
+mod entisgls;
+mod nexas;
 mod sugarpot;
 mod nsystem;
 mod n2system;
@@ -43,14 +48,53 @@ mod srpgstudio;
 mod artemis;
 mod bishop;
 mod pasture;
+mod luca;
+mod mages;
 mod kid;
+mod leaf;
+mod illusion;
 mod livemaker;
+mod azsystem;
+mod comicmaker;
+mod rugp;
+mod lucifen;
+mod kaguya;
+mod propeller;
+mod shiinario;
+mod whale;
+mod tmrhiro;
+mod cyberworks;
+mod cyberworks_legacy;
+mod cyberworks_loose;
+mod yuka;
+mod director;
+mod yuuki;
 mod yuris;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use crate::source_path::SourcePath;
 use crysirror_translation::siglus as scene_patches;
+
+/// Installation identified from its on-disk structure without an executable
+/// runtime. Kept separate from Plan so no caller can start a placeholder VM.
+#[derive(Debug, serde::Serialize)]
+pub struct RecognitionOnly {
+    engine: &'static str,
+    profile: &'static str,
+    playable: bool,
+    executable: String,
+    evidence: Value,
+}
+
+impl std::fmt::Display for RecognitionOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "recognized {} ({}, {}), but this engine profile has no runtime yet",
+               self.engine, self.profile, self.executable)
+    }
+}
+
+impl std::error::Error for RecognitionOnly {}
 
 /// What `play` runs.
 #[derive(Debug, serde::Serialize)]
@@ -160,7 +204,7 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
             flash::plan(dir, movie, &name)?
         }
-        None => detect_layout(dir, explicit_exe, executable)?,
+        None => detect_layout(dir, explicit_exe, executable, entry)?,
     };
     // Original engines clear the game screen to black before their first
     // draw; the authored-project default is a demo colour.
@@ -196,7 +240,8 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
     if let Some(exe) = main_exe(&client_dir, &names) {
         inputs.insert(scoped(&exe));
     }
-    if plan.engine == "Siglus" {
+    if plan.engine == "Siglus" && config["scene"].as_str()
+        .and_then(|s| s.rsplit('/').next()).is_some_and(|f| f.eq_ignore_ascii_case(scene_patches::BASE)) {
         let folder = config["scene"].as_str().and_then(|p| p.rsplit_once('/')).map(|(d, _)| d);
         let nested;
         let files = if let Some(d) = folder {
@@ -247,7 +292,7 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
     Ok(plan)
 }
 
-fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable: Option<&str>) -> Result<Plan> {
+fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable: Option<&str>, entry: Option<&str>) -> Result<Plan> {
     let names = listing(dir)?;
     let name = dir
         .file_name()
@@ -290,6 +335,9 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = amanatsu::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = naughty_dog::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = system4::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = system35::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = system3::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = ai5win::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = majiro::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = silky::detect(dir, &names, &name, explicit_exe)? { return Ok(plan); }
     if let Some(plan) = cmvs::detect(dir, &names, &name)? { return Ok(plan); }
@@ -298,6 +346,20 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = softpal::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = qlie::detect(dir,&names,&name,explicit_exe)? {return Ok(plan);}
     if let Some(plan) = minori::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = entisgls::detect(dir,&names,&name)? {return Ok(plan);}
+    if let Some(plan) = kaguya::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = propeller::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = shiinario::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = whale::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = tmrhiro::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = cyberworks::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = cyberworks_loose::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = yuka::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = lucifen::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = azsystem::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = rugp::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = comicmaker::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = nexas::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = nsystem::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = malie::detect(dir,&names,&name)? {return Ok(plan);}
@@ -310,8 +372,13 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = bishop::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = pasture::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = livemaker::detect(dir,&names,&name)? {return Ok(plan);}
+    if let Some(plan) = director::detect(dir, &names, &name, entry)? { return Ok(plan); }
+    if let Some(plan) = yuuki::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = yuris::detect(dir, &name)? { return Ok(plan); }
+    if let Some(plan) = luca::detect(dir, &names, explicit_exe, &name)? { return Ok(plan); }
+    if let Some(plan) = mages::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = kid::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = leaf::detect(dir, &names, &name)? { return Ok(plan); }
     if find(&names, "data.xp3").is_some() || find(&names, "arc").is_some() {
         let archives = krkr_probe::with_archive_directory(dir, &names)?;
         if krkr_probe::startup_archive(&archives).is_some() {
@@ -343,6 +410,9 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
         .any(|s| find(&names, s).is_some())
     {
         return nscripter(dir, &names, &name);
+    }
+    if let Some((scene, gameexe)) = siglus_pair(&names, entry)? {
+        return siglus_plan(dir, &names, &name, scene.to_owned(), gameexe, true);
     }
     if find(&names, scene_patches::BASE).is_some() {
         return siglus(dir, &names, &name, "", &names);
@@ -468,8 +538,16 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = flash::detect(dir, &names, &name)? { return Ok(plan); }
     #[cfg(feature = "unity-player")]
     if let Some(plan) = unity::detect(dir, &names, &name, _unity_executable)? { return Ok(plan); }
+    if let Some(report) = illusion::recognize(dir, &names, entry)? {
+        if let Some(plan) = illusion::scene_plan(dir, &names, &name, &report)? {
+            return Ok(plan);
+        }
+        return Err(report.into());
+    }
     bail!("no supported game engine recognized in {}", dir.display())
 }
+
+pub(crate) const INSTALLED_GAME: &str = "local-installed";
 
 fn project(name: &str, canvas: [u32; 2], adapter: &str, config: Value) -> Value {
     json!({
@@ -479,7 +557,7 @@ fn project(name: &str, canvas: [u32; 2], adapter: &str, config: Value) -> Value 
         // Informational: `play` passes the game folder as the asset root.
         "assets": "game",
         "canvas": canvas,
-        "clients": [{"name": "game", "game": "local-installed", "adapter": adapter, "config": config}],
+        "clients": [{"name": "game", "game": INSTALLED_GAME, "adapter": adapter, "config": config}],
     })
 }
 
@@ -752,10 +830,12 @@ fn krkr(dir: &SourcePath, names: &[String], name: &str, explicit_exe: Option<&st
                         let mut plan = plan(&archives, name, &exe, protection, canvas)?;
                         if prmi {
                             let mut shells = vec!["prmi.tpm"];
-                            // The reviewed Prumai scripts only register krflash.
-                            // Its Flash objects and playback are not implemented.
                             if exe.eq_ignore_ascii_case("プラマイウォーズ.exe") {
-                                if prumai_krflash_revision(dir) {
+                                // This release only registers krflash. A shell is valid
+                                // solely on hosts without the built-in SWF player.
+                                if !crysirror_krkr::has_builtin_plugin("krflash.dll")
+                                    && prumai_krflash_revision(dir)
+                                {
                                     shells.push("krflash.dll");
                                 }
                                 if prumai_chinese_patch(dir, names) {
@@ -1405,18 +1485,21 @@ mod krkr_probe {
     }
 }
 
-/// Read bounded launch metadata, never an entire archive. A symlink companion
-/// still has to resolve inside the selected game's capability root.
-fn read_bounded(dir: &SourcePath, path: &str, limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
+/// Symlinks must resolve inside the selected game's capability root.
+fn metadata_file(dir: &SourcePath, path: &str) -> Result<crate::source_path::SourceFile> {
     let full = dir.join(path).canonicalize()?;
     let root = dir.canonicalize()?;
     ensure!(
         full.starts_with(root),
         "launch metadata escapes game folder: {path}"
     );
+    Ok(crate::source_path::SourceFile::open(full)?)
+}
+
+fn read_bounded(dir: &SourcePath, path: &str, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
     let mut bytes = Vec::new();
-    crate::source_path::SourceFile::open(full)?
+    metadata_file(dir, path)?
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
@@ -1611,14 +1694,36 @@ fn rfvp(dir: &SourcePath, names: &[String], name: &str) -> Result<Plan> {
     })
 }
 
+/// A localized release ships independent scene/configuration pairs. An explicit
+/// member selects its language. Ordinary Scene.pck installations keep priority.
+fn siglus_pair<'a>(names: &'a [String], entry: Option<&str>) -> Result<Option<(&'a str, &'a str)>> {
+    use scene_patches::LOCALIZED_PAIRS as PAIRS;
+    let selected = PAIRS.iter().find(|(scene, game)| {
+        entry.is_some_and(|f| f.eq_ignore_ascii_case(scene) || f.eq_ignore_ascii_case(game))
+    });
+    if selected.is_none() && find(names, scene_patches::BASE).is_some() {
+        return Ok(None);
+    }
+    let mut incomplete = false;
+    for (scene, game) in PAIRS {
+        if selected.is_some_and(|pair| *pair != (scene, game)) {
+            continue;
+        }
+        let pack = scene_patches::lookup(names, scene)?;
+        let config = scene_patches::lookup(names, game)?;
+        if let (Some(pack), Some(config)) = (pack, config) {
+            return Ok(Some((pack, config)));
+        }
+        ensure!(selected.is_none(), "Siglus needs both {scene} and {game}");
+        incomplete |= pack.is_some();
+    }
+    ensure!(!incomplete, "Siglus localized Scene pack needs a matching Gameexe of the same language");
+    Ok(None)
+}
+
 fn siglus(
     dir: &SourcePath, names: &[String], name: &str, folder: &str, files: &[String],
 ) -> Result<Plan> {
-    use crysirror_siglus_integrated::{
-        gameexe::{decode_gameexe_dat_bytes, GameexeConfig},
-        decode_material,
-        key_toml,
-    };
     let selected = if find(files, scene_patches::BASE).is_some() {
         scene_patches::BASE
     } else {
@@ -1641,6 +1746,16 @@ fn siglus(
     let gameexe = find(names, "Gameexe.dat")
         .or_else(|| find(names, "Gameexe.ini"))
         .context("Siglus Gameexe.dat/ini missing")?;
+    siglus_plan(dir, names, name, scene, gameexe, false)
+}
+
+fn siglus_plan(
+    dir: &SourcePath, names: &[String], name: &str, scene: String, gameexe: &str, localized: bool,
+) -> Result<Plan> {
+    use crysirror_siglus_integrated::{
+        gameexe::{decode_gameexe_dat_bytes, GameexeConfig},
+        decode_material, key_toml,
+    };
     let key = find(names, "key.toml").or_else(|| find(names, ".crysirror-validation-key.toml"));
     let materials = if let Some(path) = key {
         let bytes = read_bounded(dir, path, 64 * 1024)?;
@@ -1649,12 +1764,18 @@ fn siglus(
         key_toml::KeyTomlConfig::default()
     };
     let bytes = read_bounded(dir, gameexe, 16 * 1024 * 1024)?;
-    let scene_bytes = read_bounded(dir, &scene, scene_patches::MAX_BYTES)?;
-    let materials = decode_material::resolve(&bytes, &scene_bytes, materials)
-        .context("Siglus automatic Gameexe/Scene decode material")?;
+    let materials = if localized {
+        scene_patches::validate_localized(metadata_file(dir, &scene)?, &bytes, materials.exe_key16.is_some())
+            .map_err(|err| anyhow::anyhow!("{gameexe} / {scene}: {err:#}"))?;
+        materials
+    } else {
+        let scene_bytes = read_bounded(dir, &scene, scene_patches::MAX_BYTES)?;
+        decode_material::resolve(&bytes, &scene_bytes, materials)
+            .context("Siglus automatic Gameexe/Scene decode material")?
+    };
     let options = decode_material::game_options(&materials);
     let (text, _) = decode_gameexe_dat_bytes(&bytes, &options)
-        .context("Siglus Gameexe decode after material resolution")?;
+        .with_context(|| format!("Siglus cannot read {gameexe} for {scene} with the supplied configuration"))?;
     let ini = GameexeConfig::from_text(&text);
     let size = ini
         .get_entry("SCREEN_SIZE")
@@ -1699,7 +1820,17 @@ pub fn system_font_for_locale(locale: Option<&str>) -> Option<PathBuf> {
     let simplified_chinese = locale.is_some_and(|value| {
         value.eq_ignore_ascii_case("zh-CN") || value.eq_ignore_ascii_case("zh-Hans")
     });
-    let preferred: &[&str] = if simplified_chinese && cfg!(target_os = "windows") {
+    let traditional_chinese = locale.is_some_and(|value| {
+        value.eq_ignore_ascii_case("zh-TW") || value.eq_ignore_ascii_case("zh-Hant")
+    });
+    let preferred: &[&str] = if traditional_chinese && cfg!(target_os = "windows") {
+        &[
+            r"C:\Windows\Fonts\msjh.ttc",
+            r"C:\Windows\Fonts\mingliu.ttc",
+        ]
+    } else if traditional_chinese && cfg!(target_os = "macos") {
+        &["/System/Library/Fonts/Hiragino Sans GB.ttc"]
+    } else if simplified_chinese && cfg!(target_os = "windows") {
         &[
             "C:\\Windows\\Fonts\\NotoSansSC-VF.ttf",
             "C:\\Windows\\Fonts\\msyh.ttc",
@@ -2235,12 +2366,16 @@ mod siglus_override_tests {
     const GAMEEXE: &[u8] = b"#START_SCENE=\"entry\"\n#SCREEN_SIZE=640,360\n#MENU_SCENE=\"_menu\"\n";
 
     fn scene_pack(tag: &[u8]) -> Vec<u8> {
+        named_scene_pack("entry", tag)
+    }
+
+    fn named_scene_pack(name: &str, tag: &[u8]) -> Vec<u8> {
         let chunk = if tag.is_empty() {
             vec![0u8; 8]
         } else {
             tag.to_vec()
         };
-        let name: Vec<u16> = "entry".encode_utf16().collect();
+        let name: Vec<u16> = name.encode_utf16().collect();
         let name_index_ofs = 92usize;
         let name_list_ofs = name_index_ofs + 8;
         let data_index_ofs = name_list_ofs + name.len() * 2;
@@ -2280,6 +2415,190 @@ mod siglus_override_tests {
             std::fs::write(dir.path().join("Scene-loc.pck"), bytes).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn localized_pairs_keep_language_case_canvas_and_evidence_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("SceneEN.pck"), scene_pack(b"en")).unwrap();
+        std::fs::write(root.join("GAMEEXEZH.dat"), GAMEEXE).unwrap();
+        assert!(detect(root).unwrap_err().to_string().contains("same language"));
+        std::fs::write(root.join("GameexeEN.dat"), b"#START_SCENE=\"entry\"\n#SCREEN_SIZE=1280,720\n#MENU_SCENE=\"_menu\"\n").unwrap();
+        assert_eq!(detect(root).unwrap().project["canvas"], json!([1280,720]));
+        std::fs::write(root.join("sceneZH.PCK"), scene_pack(b"zh")).unwrap();
+        std::fs::write(root.join("Scene-loc.pck"), b"unrelated").unwrap();
+        let zh = detect(root).unwrap();
+        assert_eq!(zh.project["clients"][0]["config"]["scene"], "sceneZH.PCK");
+        assert_eq!(zh.project["clients"][0]["config"]["gameexe"], "GAMEEXEZH.dat");
+        assert_eq!(zh.project["canvas"], json!([640,360]));
+        assert!(!zh.evidence.iter().any(|e| e.path == "Scene-loc.pck"));
+        let mut project: crysirror_runtime::Project = serde_json::from_value(zh.project).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        crate::integrated_roots::bind(&mut project, root, state.path(), None).unwrap();
+        if let Some(font) = system_font_for_locale(Some("zh-CN")) {
+            assert_eq!(project.clients[0].config["font_file"], json!(font.canonicalize().unwrap()));
+        }
+        for entry in ["SceneEN.pck", "GameexeEN.dat"] {
+            let en = detect_source_with_entry(&SourcePath::local(root), Some(entry)).unwrap();
+            assert_eq!(en.project["clients"][0]["config"]["scene"], "SceneEN.pck");
+            assert_eq!(en.project["clients"][0]["config"]["gameexe"], "GameexeEN.dat");
+            assert_eq!(en.project["canvas"], json!([1280,720]));
+        }
+        std::fs::write(root.join("SceneEN.pck"), b"broken").unwrap();
+        assert!(detect_source_with_entry(&SourcePath::local(root), Some("SceneEN.pck"))
+            .unwrap_err().to_string().contains("invalid Siglus scene index"));
+    }
+
+    #[test]
+    fn localized_protected_pair_fails_before_script_loading() {
+        let mut scene = scene_pack(b"entry");
+        scene[21 * 4] = 1;
+        let dir = patch_share(&[
+            ("SceneZH.pck", &scene),
+            ("GameexeZH.dat", GAMEEXE),
+            ("SceneEN.pck", &scene_pack(b"entry")),
+            ("GameexeEN.dat", &[0, 0, 0, 0, 1, 0, 0, 0]),
+        ]);
+        for entry in ["SceneZH.pck", "SceneEN.pck"] {
+            let err = detect_source_with_entry(&dir, Some(entry)).unwrap_err().to_string();
+            assert!(err.contains(entry) && err.contains("key.toml"), "{err}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an offscreen Siglus GPU device"]
+    fn localized_pair_reaches_integrated_session() -> Result<()> {
+        use crysirror_core::service::{InputFrame, buttons};
+        use std::time::{Duration, Instant};
+
+        fn command(code: &mut Vec<u8>, elements: &[u32], args: &[u32], result: u32) {
+            code.push(0x08); // ELM_POINT
+            for &value in elements.iter().chain(args) {
+                code.push(0x02); // PUSH int
+                code.extend(10u32.to_le_bytes());
+                code.extend(value.to_le_bytes());
+            }
+            code.push(0x30); // COMMAND
+            code.extend(0u32.to_le_bytes());
+            code.extend((args.len() as u32).to_le_bytes());
+            for _ in args {
+                code.extend(10u32.to_le_bytes());
+            }
+            code.extend(0u32.to_le_bytes()); // no named arguments
+            code.extend(result.to_le_bytes());
+        }
+
+        let game = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let mut code = Vec::new();
+        command(&mut code, &[36], &[], 10); // SAVEPOINT
+        code.push(0x03); // discard normal or restored return value
+        code.extend(10u32.to_le_bytes());
+        code.push(0x01); // NL marks the continuation
+        code.extend(88u32.to_le_bytes());
+        command(&mut code, &[55], &[60_000], 10); // TIMEWAIT_KEY
+        code.push(0x03);
+        code.extend(10u32.to_le_bytes());
+        command(&mut code, &[63, 242], &[], 0); // SYSCOM.END_GAME
+        code.push(0x16);
+        let load_pc = code.len() as u32;
+        command(&mut code, &[63, 269], &[], 0); // SYSCOM.END_LOAD
+        code.push(0x16);
+
+        let mut header = [0u32; 33];
+        header[0] = 132;
+        for i in (1..33).step_by(2) {
+            header[i] = 132;
+        }
+        header[2] = code.len() as u32;
+        header[9] = 132 + header[2];
+        header[10] = 2;
+        let mut scene: Vec<u8> = header.into_iter().flat_map(u32::to_le_bytes).collect();
+        scene.extend(code);
+        scene.extend(0u32.to_le_bytes());
+        scene.extend(load_pc.to_le_bytes());
+        // The unselected language must not supply the canvas or script.
+        std::fs::write(game.path().join("GameexeEN.dat"),
+            b"#START_SCENE=entry,9\n#SCREEN_SIZE=800,600\n#MENU_SCENE=_menu\n")?;
+        std::fs::write(game.path().join("SceneEN.pck"), b"unused")?;
+        let saves = state.path().join("siglus/local-installed/save");
+
+        // Try the same save against an incompatible edition, then make
+        // sure the original game can still resume it.
+        for (name, entry, corrupt_read) in [
+            ("entry", 0, false), ("other", 1, false),
+            ("entry", 1, false), ("entry", 0, true),
+        ] {
+            std::fs::write(game.path().join("SceneZH.pck"), named_scene_pack(name, &scene))?;
+            if corrupt_read {
+                std::fs::write(saves.join("read.sav"), b"truncated")?;
+            }
+            std::fs::write(game.path().join("GameexeZH.dat"),
+                format!("#START_SCENE=\"{name}\",{entry}\n#SCREEN_SIZE=640,360\n#MENU_SCENE=_menu\n"))?;
+            let plan = detect(game.path())?;
+            let mut project: crysirror_runtime::Project = serde_json::from_value(plan.project)?;
+            crate::integrated_roots::bind(&mut project, game.path(), state.path(), None)?;
+            let mut registry = crysirror_runtime::AdapterRegistry::default();
+            crysirror_siglus_integrated::register(&mut registry)?;
+            let mut runtime = crysirror_runtime::Runtime::with_asset_root(
+                project, game.path(), state.path(), registry,
+            )?;
+            if name == "other" {
+                let slot = saves.join("0013.sav");
+                let original = std::fs::read(&slot)?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let result = (|| -> Result<()> {
+                    crate::core::settle_vm_preparations(&mut runtime)?;
+                    while !runtime.vm_sessions_halted() {
+                        ensure!(Instant::now() < deadline, "mismatched save timed out");
+                        runtime.tick_control(16, InputFrame::default())?;
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Ok(())
+                })();
+                let error = result.unwrap_err();
+                ensure!(format!("{error:#}").contains("scene not found: entry"), "{error:#}");
+                drop(runtime);
+                assert_eq!(std::fs::read(slot)?, original);
+                continue;
+            }
+            if corrupt_read {
+                let error = crate::core::settle_vm_preparations(&mut runtime).unwrap_err();
+                ensure!(format!("{error:#}").contains("read.sav"), "{error:#}");
+                drop(runtime);
+                assert_eq!(std::fs::read(saves.join("read.sav"))?, b"truncated");
+                continue;
+            }
+            crate::core::settle_vm_preparations(&mut runtime)?;
+            assert_eq!(runtime.project.canvas, [640, 360]);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut reached = false;
+            let mut released = false;
+            while !runtime.vm_sessions_halted() {
+                let status = runtime.inspect()["sessions"][0]["native"]["native"].clone();
+                ensure!(Instant::now() < deadline, "Siglus entry {entry} did not halt: {status}");
+                let mut input = InputFrame::default();
+                if !reached && status.as_str().is_some_and(|s| s.contains("line=88 ")) {
+                    reached = true;
+                    input.buttons_down = buttons::ENTER;
+                    input.buttons_pressed = buttons::ENTER;
+                } else if reached {
+                    released = true;
+                }
+                runtime.tick_control(16, input)?;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            ensure!(reached && released, "entry {entry} bypassed TIMEWAIT_KEY");
+            // Default native slot counts are ten regular and three quick slots.
+            for name in ["config.sav", "global.sav", "read.sav", "0013.sav"] {
+                let bytes = std::fs::read(saves.join(name)).with_context(|| format!("missing {name}"))?;
+                crysirror_siglus_integrated::validate_native_save(name, &bytes)?;
+            }
+            assert!(!game.path().join("savedata").exists());
+            assert!(!game.path().join("savedata_zh").exists());
+        }
+        Ok(())
     }
 
     #[test]

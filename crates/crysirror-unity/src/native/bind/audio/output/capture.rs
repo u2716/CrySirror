@@ -28,9 +28,11 @@ struct Track {
     shot: bool,
     level: f32,
     start: f64,
+    begun: bool,
     mixer: Mixer,
     handle: VoiceHandle,
     looping: bool,
+    echo: Option<super::echo::Echo>,
 }
 impl Track {
     fn new(
@@ -44,19 +46,17 @@ impl Track {
         begin: f64,
     ) -> anyhow::Result<Self> {
         let setups = e.audio()?.vorbis_setups.clone();
-        let mut src = match convert(source(e, clip)?, &*e.storage, &setups, &Default::default())? {
+        let src = match convert(source(e, clip)?, &*e.storage, &setups, &Default::default())? {
             Prepared::Encoded(s) => decoder::open_memory(s.bytes, None)?,
             Prepared::Pcm(s) => decoder::open_pcm(s),
         };
         let c = Controls::read(e, id, level, shot, v)?;
-        let mut cursor = if shot { 0. } else { v.cursor };
-        cursor += (begin - start).max(0.) * f64::from(c.rate);
-        let mut pos = (cursor * f64::from(src.sample_rate())) as u64;
+        let rate = f64::from(src.sample_rate());
+        let offset = if shot { 0. } else { (v.cursor * rate).round() };
+        let elapsed = (begin.min(v.paused_at.unwrap_or(v.clock(begin))) - start).max(0.);
+        let mut pos = (offset + elapsed * f64::from(c.rate) * rate) as u64;
         if let Some(n) = src.frame_count().filter(|n| *n > 0) {
             pos = if c.looping { pos % n } else { pos.min(n) };
-        }
-        if pos > 0 {
-            src.seek(pos)?;
         }
         let mut mixer = Mixer::new(MixerConfig {
             max_voices: 1,
@@ -70,15 +70,23 @@ impl Track {
                 ..Default::default()
             },
         )?;
+        // Mixer::play creates a voice at frame zero. Seeking only the input
+        // decoder leaves the mixer requesting frame zero on the first read.
+        // Publish the offset to both through the voice's transport.
+        if pos > 0 {
+            mixer.seek(CLIENT, handle, pos)?;
+        }
         Ok(Self {
             owner: id,
             revision: if shot { v.stop_shots } else { v.revision },
             shot,
             level,
             start,
+            begun: false,
             mixer,
             handle,
             looping: c.looping,
+            echo: None,
         })
     }
     fn active(&self, v: &Voice) -> bool {
@@ -103,7 +111,14 @@ impl Track {
             return Ok(());
         }
         let frame = |t: f64| (((t - begin).max(0.) * RATE as f64).round() as usize).min(out.len());
-        let first = frame(self.start);
+        // A prebuilt track can be rescheduled before it has rendered a
+        // single frame. Once audible, pause/pitch anchor changes must not
+        // cause a second start. One-shots retain their independent times.
+        let first = if self.begun {
+            0
+        } else {
+            frame(if self.shot { self.start } else { v.started })
+        };
         let last = if self.shot {
             out.len()
         } else {
@@ -117,9 +132,14 @@ impl Track {
                 .set_looped(CLIENT, self.handle, c.looping, None)?;
             self.looping = c.looping;
         }
+        if self.echo != c.echo {
+            self.mixer.set_echo(CLIENT, self.handle, c.echo.map(|s| s.spec))?;
+            self.echo = c.echo;
+        }
         self.mixer.set_playback_rate(CLIENT, self.handle, c.rate)?;
         self.mixer.set_pan(CLIENT, self.handle, c.pan, 0.)?;
         self.mixer.render(&mut out[first..last])?;
+        self.begun = true;
         for s in out[first..last].iter_mut().flatten() {
             *s *= c.gain;
         }
@@ -130,11 +150,18 @@ impl Track {
 pub(in crate::native::bind::audio) struct Capture {
     epoch: f64,
     frames: u64,
+    listener: super::history::History,
     tracks: Vec<Track>,
     sinks: Vec<Sink>,
     shots: Vec<(i32, u64, i32, f64, f32)>,
 }
 impl Capture {
+    pub(in crate::native::bind::audio) fn tap_listener(
+        &mut self, fft: bool, channel: usize, out: &mut [f32],
+    ) -> bool {
+        self.listener.request_output(fft, channel, out)
+    }
+
     pub(in crate::native::bind::audio) fn shot(
         &mut self,
         id: i32,
@@ -152,7 +179,7 @@ impl Capture {
     fn due(&self, now: f64) -> u64 {
         (((now - self.epoch) * RATE as f64).round() as u64).saturating_sub(self.frames)
     }
-    fn mix(&mut self, e: &Engine, n: usize) -> anyhow::Result<Vec<Vec<[f32; 2]>>> {
+    pub(in crate::native::bind::audio) fn mix(&mut self, e: &Engine, n: usize) -> anyhow::Result<Vec<Vec<[f32; 2]>>> {
         let voices: BTreeMap<i32, Voice> = e
             .audio()?
             .voices
@@ -228,14 +255,18 @@ impl Capture {
         let outputs = self
             .mix(e, n as usize)
             .map_err(|err| host(format!("audio capture: {err:#}")))?;
-        for (addr, out) in addresses.into_iter().zip(outputs) {
+        for (addr, out) in addresses.into_iter().zip(&outputs) {
             let bytes = out
-                .into_iter()
+                .iter()
                 .flatten()
+                .copied()
                 .flat_map(f32::to_ne_bytes)
                 .collect::<Vec<_>>();
             vm.write_native(addr, &bytes)?;
         }
+        // Store only a successfully delivered block of the listener bus,
+        // never an excluded group sink or a failed render request.
+        self.listener.completed_output(&outputs[0]);
         self.frames += n;
         self.sinks.clear();
         Ok(true)

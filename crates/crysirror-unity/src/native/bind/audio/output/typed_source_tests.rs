@@ -8,6 +8,84 @@ use crysirror_dotnet::clr::{Runtime, Value};
 use std::{fs, path::PathBuf};
 
 #[test]
+#[ignore = "requires original Linux 2023 or Unity 6 Mono player"]
+fn original_audio_transport_distance_curves_follow_listener() -> anyhow::Result<()> {
+    use bind::values::{Curve, Key, NativeValue};
+    const AS: &str = "UnityEngine.AudioSource";
+    let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    for name in [
+        "Unity.Scripting", "UnityEngine.SharedInternalsModule", "UnityEngine.ManagedKernelModule",
+        "UnityEngine.ScriptingModule", "UnityEngine.CoreModule",
+    ] {
+        let path = dir.join(format!("{name}.dll"));
+        if path.is_file() {
+            vm.load_assembly(&fs::read(path)?)?;
+        }
+    }
+    let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.AudioModule.dll"))?)?;
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Audio", "Audio.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "source", false)?;
+    let ty = vm.find_type(asm, AS)?;
+    let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+    let source = e.world()?.wrapper(id)?;
+    let ear = bind::core::create_game_object(&e, &mut vm, None, "listener", false)?;
+    let ty = vm.find_type(asm, "UnityEngine.AudioListener")?;
+    bind::core::add_component(&e, &mut vm, ear, &ty)?;
+    let listener = e.world()?.transform_of(ear)?;
+    macro_rules! call {
+        ($name:literal $(, $arg:expr)*) => {{
+            let args = [source.clone() $(, $arg)*];
+            let m = vm.find_method(asm, AS, $name, args.len() - 1)?;
+            assert!(vm.assembly(asm)?.method(m.token)?.body.is_some());
+            vm.invoke(m, &args)?
+        }};
+    }
+    let controls = || Controls::read(&e, id, 1., false, &Voice::default());
+    call!("set_maxDistance", Value::F32(8.));
+    call!("set_minDistance", Value::F32(1.));
+    call!("set_spatialBlend", Value::F32(0.25));
+    assert_eq!(call!("get_spatialBlend"), Some(Value::F32(0.25)));
+    e.world()?.set_world_position(listener, glam::Vec3::NEG_X * 4.)?;
+    let c = controls()?;
+    assert_eq!((c.gain, c.pan), (0.8125, 0.625));
+    let keys = [0., 1.].map(|value| Key {
+        time: 4. * value,
+        value,
+        in_tangent: 0.25,
+        out_tangent: 0.25,
+        ..Default::default()
+    });
+    let curve = Curve { keys: keys.into(), ..Default::default() };
+    let fields = bind::particles::curve_fields(&curve);
+    let raw = bind::values::native_object(&e, &mut vm, "UnityEngine.AnimationCurve", &fields)?;
+    let _root = vm.root(raw.as_object()?)?;
+    call!("SetCustomCurve", Value::I32(1), raw.clone());
+    let saved = call!("GetCustomCurve", Value::I32(1)).unwrap();
+    for (object, time, slope) in [(raw, 4., 0.25), (saved, 1., 1.)] {
+        let Value::NativeInt(p) = vm.get_field(object.as_object()?, "m_Ptr")? else { panic!() };
+        let NativeValue::Curve(copy) = e.native_get(p)? else { panic!() };
+        assert_eq!((copy.keys[1].time, copy.keys[1].in_tangent), (time, slope));
+    }
+    for (distance, expected_gain, expected_pan) in [
+        (0., 1., 0.5), (2., 0.875, 0.625), (4., 0.625, 0.75), (8., 0.125, 1.),
+    ] {
+        e.world()?.set_world_position(listener, glam::Vec3::NEG_X * distance)?;
+        let c = controls()?;
+        assert_eq!((c.gain, c.pan), (expected_gain, expected_pan));
+    }
+    call!("set_spread", Value::F32(180.));
+    assert_eq!(controls()?.pan, 0.5);
+    call!("set_spatialBlend", Value::F32(0.));
+    assert_eq!(controls()?.gain, 1.);
+    Ok(())
+}
+
+#[test]
 #[ignore = "Set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to an original Linux 2023 or Unity 6 Mono player"]
 fn unity6_audio_source_controls() -> anyhow::Result<()> {
     const SOURCE: &str = "UnityEngine.AudioSource";
@@ -51,7 +129,7 @@ fn unity6_audio_source_controls() -> anyhow::Result<()> {
     for (x, gain) in [(1., 1.), (4., 0.5), (12., 0.25)] {
         e.world()?
             .set_world_position(transform, glam::Vec3::X * x)?;
-        assert_eq!(spatial(&e, id, &fields)?, Some((gain, 1.)));
+        assert_eq!(spatial(&e, id, &fields)?, Some((gain, 1., (x / 8.).min(1.))));
     }
 
     // A real source activation must consume playOnAwake, not just round-trip it.

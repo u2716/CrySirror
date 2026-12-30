@@ -391,17 +391,26 @@ impl DiskVfs {
     /// operation; an already opened reader retains its original data source.
     pub fn storage(&self, client: ClientId) -> Result<Arc<dyn ClientStorage>> {
         let m = self.mounts.get(&client).ok_or(Error::NotFound)?;
+        self.storage_with_providers(m, self.providers.get(&client).cloned().ok_or(Error::NotFound)?)
+    }
+    // Inspect the installation without resolving or listing archive overlays.
+    // Keep the original network root when the local disk root is empty.
+    pub(crate) fn installation(&self, client: ClientId) -> Result<Arc<dyn ClientStorage>> {
+        let m = self.mounts.get(&client).ok_or(Error::NotFound)?;
+        let mounts = provider_snapshot(self.providers.get(&client).ok_or(Error::NotFound)?);
+        let roots = mounts.iter().filter(|(point, p)| {
+            point.is_empty() && matches!(p.kind(), "network-directory" | "smb" | "nfs" | "client-assets")
+        }).cloned().collect();
+        self.storage_with_providers(m, Arc::new(RwLock::new(Arc::new(roots))))
+    }
+    fn storage_with_providers(&self, m: &Mounts, providers: ProviderMounts) -> Result<Arc<dyn ClientStorage>> {
         Ok(Arc::new(CapStorage {
             writes: self.writes.clone(),
             asset: m.asset.try_clone().map_err(io)?,
             save: m.save.try_clone().map_err(io)?,
             cache: m.cache.try_clone().map_err(io)?,
             folds: FoldCache::default(),
-            providers: self
-                .providers
-                .get(&client)
-                .cloned()
-                .ok_or(Error::NotFound)?,
+            providers,
         }))
     }
     pub fn provider_mounts(&self, client: ClientId) -> Vec<(String, &'static str)> {

@@ -29,6 +29,120 @@ enum Kind {
     Set,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum StackOp {
+    Count,
+    Peek,
+    Push,
+    Pop,
+}
+
+/// A closed, direct call. No array, element or count survives across calls.
+pub(crate) struct StackCall {
+    ty: TypeHandle,
+    op: StackOp,
+}
+
+impl StackCall {
+    /// Link only after builtin_site has checked the calling convention,
+    /// method arity and host bindings. Do not infer the type from a receiver.
+    pub(super) fn link(vm: &mut Runtime, e: &ExternalMethod) -> Option<Self> {
+        let ty = &e.owner;
+        if !ty.is_builtin() || ty.generic_args.len() != 1
+            || vm.builtins.get("System.Collections.Generic.Stack`1") != Some(&ty.token)
+        {
+            return None;
+        }
+        let sig = &e.signature;
+        let op = match (e.name.as_str(), sig.params.as_slice(), &sig.return_type) {
+            ("get_Count", [], TypeSig::I4) => StackOp::Count,
+            ("Peek", [], TypeSig::Var(0)) => StackOp::Peek,
+            ("Pop", [], TypeSig::Var(0)) => StackOp::Pop,
+            ("Push", [TypeSig::Var(0)], TypeSig::Void) => StackOp::Push,
+            _ => return None,
+        };
+        // collections_empty_array has already validated and materialized the
+        // default. Pop must clear the vacated slot to that exact default.
+        let element = &ty.generic_args[0];
+        if matches!(op, StackOp::Pop | StackOp::Push)
+            && (!matches!(vm.default_values.get(element), Some(Value::Null))
+                || vm.compound_elements.contains_key(element) || vm.is_value_type(element).ok()?)
+        {
+            return None;
+        }
+        Some(Self { ty: ty.clone(), op })
+    }
+
+    pub(super) fn invoke(&self, heap: &mut crate::heap::Heap, stack: &mut Vec<Value>) -> bool {
+        let push = self.op == StackOp::Push;
+        let Some(first) = stack.len().checked_sub(if push { 2 } else { 1 }) else { return false };
+        let Value::Object(object) = stack[first] else { return false };
+        let Ok(ObjectData::Instance { ty, fields }) = heap.get(object) else { return false };
+        if ty != &self.ty {
+            return false;
+        }
+        let Some(&Value::I32(size)) = fields.synthetic(ty, COUNT) else { return false };
+        if size < 0 {
+            return false;
+        }
+        if self.op == StackOp::Count {
+            stack[first] = Value::I32(size);
+            return true;
+        }
+        let (Some(&Value::Object(data)), Some(&Value::I32(capacity)), Some(Value::I32(0))) =
+            (fields.synthetic(ty, DATA), fields.synthetic(ty, CAPACITY), fields.synthetic(ty, HEAD))
+        else { return false };
+        // Empty reads and capacity growth retain all of collections_linear_call,
+        // including managed errors, allocation and replacement-array publication.
+        if size > capacity || (push && size == capacity) || (!push && size == 0) {
+            return false;
+        }
+        let Ok(ObjectData::Array { elements, element_type, .. }) = heap.get(data) else { return false };
+        if elements.len() != capacity as usize || element_type != &ty.generic_args[0] {
+            return false;
+        }
+        let index = (if push { size } else { size - 1 }) as usize;
+        if self.op == StackOp::Peek {
+            let Some(value) = elements.get(index) else { return false };
+            stack[first] = value;
+            return true;
+        }
+
+        let Some(&Value::I32(version)) = fields.synthetic(ty, VERSION) else { return false };
+        let Some(values) = elements.values() else { return false };
+        if heap.payload_limited() {
+            return false;
+        }
+        let source = if push { &stack[first + 1] } else { &values[index] };
+        let item = match source {
+            Value::Null => Value::Null,
+            Value::Object(o) if matches!(heap.get(*o), Ok(ObjectData::Instance { ty, .. }) if ty == element_type) => {
+                Value::Object(*o)
+            }
+            _ => return false,
+        };
+        // No managed allocation or safepoint between checks and commit.
+        // Both old objects go through the ordinary generational write barrier.
+        let Ok(ObjectData::Array { elements: crate::value::Elements::Values(values), .. }) = heap.get_mut(data)
+            else { return false };
+        let length = if push {
+            values[index] = item;
+            stack.truncate(first);
+            size + 1
+        } else {
+            values[index] = Value::Null;
+            stack[first] = item;
+            size - 1
+        };
+        let Ok(ObjectData::Instance { fields, .. }) = heap.get_mut(object) else {
+            unreachable!("checked stack cannot change during mutation")
+        };
+        fields.set_synthetic(&self.ty, COUNT, Value::I32(length));
+        fields.set_synthetic(&self.ty, VERSION, Value::I32(version.wrapping_add(1)));
+        true
+    }
+}
+
 fn kind(name: &str) -> Option<Kind> {
     match name {
         "System.Collections.Generic.Queue`1" => Some(Kind::Queue),

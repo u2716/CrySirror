@@ -136,3 +136,22 @@ fn discard_drops_old_clicks_without_synthesizing_a_press_for_an_already_held_key
     assert_eq!(b.samples[0].frame.buttons_pressed, 0);
     assert_eq!(b.samples[0].released, 1);
 }
+
+#[test]
+fn peeking_checks_the_owner_without_pinning_pointer_motion() {
+    let mut q = InputBuffer::new(7, 1, 2).unwrap();
+    assert!(q.peek(7).unwrap().is_none());
+    assert!(q.peek(8).is_err());
+    q.push(7, 1, f(0, 0, 11)).unwrap();
+    assert_eq!(q.peek(7).unwrap().unwrap().frame.pointer_x, 11);
+    assert!(q.peek(8).is_err());
+    q.push(7, 2, f(0, 0, 12)).unwrap();
+    assert_eq!(q.len(), 1);
+    let first = q.read(7, 1).unwrap();
+    assert_eq!(first.samples[0].frame.pointer_x, 12);
+    q.push(7, 3, f(0, 0, 13)).unwrap();
+    assert_eq!(q.len(), 2);
+    assert_eq!(q.peek(7).unwrap(), first.samples.first());
+    q.acknowledge(7, first.receipt.unwrap()).unwrap();
+    assert_eq!(q.peek(7).unwrap().unwrap().frame.pointer_x, 13);
+}

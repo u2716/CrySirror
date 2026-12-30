@@ -72,30 +72,7 @@ fn animated_array_drives_vertex_displacement() -> Result<()> {
         .into_iter()
         .enumerate()
     {
-        let frame = Frame {
-            wind: vec![],
-            points: vec![],
-            anisotropic: 1,
-            soft_particles: false,
-            scene: 0,
-            view: Mat4::IDENTITY,
-            projection: Mat4::IDENTITY,
-            camera_projection: Mat4::IDENTITY,
-            camera: Vec3::ZERO,
-            near: 0.1,
-            far: 100.,
-            screen: [128., 64.],
-            time,
-            delta: 0.016,
-            directionals: Default::default(),
-            shadows: None,
-            ambient: [Vec4::ZERO; 3],
-            radiance: None,
-            fog_color: Vec4::ZERO,
-            fog_params: Vec4::ZERO,
-            linear: true,
-            keywords: 0,
-        };
+        let frame = test_frame(time);
         let mut words = vec![0; 12];
         let p = Param {
             name: "_Time".into(),
@@ -107,7 +84,7 @@ fn animated_array_drives_vertex_displacement() -> Result<()> {
         write(
             &mut words,
             &p,
-            &builtin(&p.name, &frame, None, Mat4::IDENTITY, &[Vec4::ZERO; 7]).unwrap(),
+            &builtin(&p.name, &frame, None, Mat4::IDENTITY, &[Vec4::ZERO; 7], Vec4::ONE).unwrap(),
         );
         write_array(
             &mut words,
@@ -128,7 +105,7 @@ fn animated_array_drives_vertex_displacement() -> Result<()> {
             }],
             textures: vec![],
             samplers: vec![],
-            skin: None,
+            shared: Vec::new(), skin: None,
             queue: 2000,
             state: sp::ProgramState {
                 blend: None,
@@ -183,4 +160,82 @@ fn animated_array_drives_vertex_displacement() -> Result<()> {
     }
     assert_eq!(masks[0], masks[3]);
     Ok(())
+}
+
+fn test_frame(time: f32) -> Frame {
+    Frame {
+        object_lights: Default::default(),
+        wind: vec![],
+        points: vec![],
+        shadowmask_mode: None,
+        shadow_distance: None,
+        anisotropic: 1,
+        soft_particles: false,
+        scene: 0,
+        view: Mat4::IDENTITY,
+        projection: Mat4::IDENTITY,
+        camera_projection: Mat4::IDENTITY,
+        camera: Vec3::ZERO,
+        near: 0.1,
+        far: 100.,
+        screen: [128., 64.],
+        time,
+        delta: 0.016,
+        directionals: Default::default(),
+        shadows: None,
+        ambient: [Vec4::ZERO; 3],
+        radiance: None,
+        fog_color: Vec4::ZERO,
+        fog_params: Vec4::ZERO,
+        fog_keyword: None,
+        linear: true,
+        keywords: 0,
+    }
+}
+
+#[test]
+fn probe_mask_follows_each_draw_and_selected_light_channel() {
+    let frame = test_frame(0.);
+    let sh = [0.125; 27];
+    let mut words = [0u32; 8];
+    for (sample, channel, expected) in [
+        (Some((sh, [0.8, 0.5, 0.25, 0.])), 2, 0.25),
+        (Some((sh, [0.4, 0.7, 1., 0.])), 0, 0.4),
+        (None, 3, 1.),
+    ] {
+        let (coefficients, occlusion) = split_probe(sample);
+        assert_eq!(coefficients, sample.map(|v| v.0));
+        let light = super::super::DirectionalLight {
+            id: 1, forward: Vec3::Y, color: Vec3::ONE, intensity: 1.,
+            shadow: Some(1.), direct_min_roughness: 0., filter: None,
+            shadowmask_channel: Some(channel), shadowmask_non_lightmapped_only: false,
+        };
+        for (offset, name) in [(0, "unity_ProbesOcclusion"), (16, "unity_OcclusionMaskSelector")] {
+            let p = Param {
+                name: name.into(), offset, array: 0, kind: ParamKind::Vector { dim: 4 }, ty: 0,
+            };
+            let value = builtin(name, &frame, Some(light), Mat4::IDENTITY, &[Vec4::ZERO; 7], occlusion).unwrap();
+            write(&mut words, &p, &value);
+        }
+        let v = words.map(f32::from_bits);
+        assert_eq!(Vec4::from_slice(&v).dot(Vec4::from_slice(&v[4..])), expected);
+    }
+    assert_eq!(mask_selector(None), Vec4::ZERO);
+    assert_eq!(mask_selector(Some(4)), Vec4::ZERO);
+    let mut keywords = BTreeSet::new();
+    ProbeMask::quality(Some(0)).unwrap().apply(&mut keywords);
+    assert!(keywords.contains("LIGHTMAP_SHADOW_MIXING"));
+    ProbeMask::quality(Some(1)).unwrap().apply(&mut keywords);
+    assert!(!keywords.contains("LIGHTMAP_SHADOW_MIXING"));
+    assert!(!keywords.contains("SHADOWS_SHADOWMASK"));
+    assert!(dynamic_variant(&keywords));
+    for key in ["LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON", "SHADOWS_SHADOWMASK", "INSTANCING_ON"] {
+        assert!(!dynamic_variant(&BTreeSet::from([key.into()])));
+    }
+    let mask = [0.25, 0.4, 0.7, 1.];
+    assert_eq!(ProbeMask::Shadowmask.visibility(mask, 1, true, 1., Some(5.)), 0.4);
+    assert_eq!(ProbeMask::Distance.visibility(mask, 1, true, 1., Some(5.)), 1.);
+    assert_eq!(ProbeMask::Distance.visibility(mask, 1, true, 6., Some(5.)), 0.4);
+    assert_eq!(ProbeMask::Distance.visibility(mask, 1, false, 1., Some(5.)), 0.4);
+    assert_eq!(ProbeMask::quality(None), None);
 }

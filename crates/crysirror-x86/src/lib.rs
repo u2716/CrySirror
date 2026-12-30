@@ -12,10 +12,17 @@ mod mmx;
 mod sse;
 mod ssefp;
 
+pub use ssefp::reciprocal;
+
 /// Guest memory as seen by the CPU. Errors are access faults.
 pub trait Bus {
     fn read(&mut self, address: u32, out: &mut [u8]) -> Result<(), ()>;
     fn write(&mut self, address: u32, data: &[u8]) -> Result<(), ()>;
+    /// Sixteen bytes of code at once, for memory where reading ahead of an
+    /// instruction has no effect. False makes the CPU read byte by byte.
+    fn code(&mut self, _address: u32, _out: &mut [u8; 16]) -> bool {
+        false
+    }
 }
 
 pub const EAX: usize = 0;

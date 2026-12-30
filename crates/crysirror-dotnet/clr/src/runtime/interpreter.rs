@@ -18,6 +18,14 @@ pub(super) enum Step {
     },
 }
 
+fn pointer_local(body: &MethodBody, index: usize) -> bool {
+    let Some(mut ty) = body.locals.get(index) else { return false };
+    while let TypeSig::Pinned(inner) | TypeSig::Modified { ty: inner, .. } = ty {
+        ty = inner;
+    }
+    matches!(ty, TypeSig::Ptr(_))
+}
+
 /// Decode instruction boundaries before execution, including branch operands.
 /// A decoded instruction may still be unsupported; execution reports it explicitly.
 pub(super) fn validate_code(body: &MethodBody) -> Result<HashSet<usize>> {
@@ -203,6 +211,32 @@ impl Runtime {
     fn u32(&mut self, id: u64) -> Result<u32> {
         Ok(u32::from_le_bytes(self.read(id)?))
     }
+    // Old mcs emits stloc T* straight from a pinned byte&. Roslyn emits
+    // conv.u first. In either case ldobj/stobj must address the whole T
+    // through the frame-owned pin, not the first byte of the fixed buffer.
+    fn store_local(&mut self, id: u64, index: usize) -> Result<()> {
+        let mut value = self.pop(id)?;
+        if let Value::ByRef(address) = &value
+            && pointer_local(&self.frame(id)?.body, index)
+        {
+            value = Value::NativeInt(self.byref_to_native(address)? as isize);
+        }
+        *self.frame_mut(id)?.locals.get_mut(index)
+            .ok_or_else(|| invalid("invalid local store"))? = value;
+        Ok(())
+    }
+    // A managed address can cross a void* parameter without conv.u. In
+    // that case the operand of ldobj/stobj determines the access width,
+    // including when the pointer starts at a field of a larger record.
+    // Retain the enclosing allocation and its bounds in the byte view.
+    fn object_address(&mut self, address: ManagedByRef, ty: &TypeHandle) -> Result<ManagedByRef> {
+        let source = self.address_element_type(&address)?;
+        if source == *ty || !self.is_value_type(ty)? || !self.is_value_type(&source)? {
+            return Ok(address);
+        }
+        self.address_view(address, &source, ty, 0, false)
+    }
+
     fn pop(&mut self, id: u64) -> Result<Value> {
         self.frame_mut(id)?
             .stack
@@ -862,15 +896,7 @@ impl Runtime {
                     .ok_or_else(|| invalid("invalid local index"))?;
                 self.push(id, v)?;
             }
-            0x0a..=0x0d => {
-                let v = self.pop(id)?;
-                let slot = self
-                    .frame_mut(id)?
-                    .locals
-                    .get_mut((op - 0xa) as usize)
-                    .ok_or_else(|| invalid("invalid local index"))?;
-                *slot = v;
-            }
+            0x0a..=0x0d => self.store_local(id, (op - 0x0a) as usize)?,
             0x0e..=0x13 | 0xfe09..=0xfe0e => {
                 let index = if op >= 0xfe00 {
                     usize::from(operand!(u16, u16))
@@ -920,14 +946,7 @@ impl Runtime {
                         }
                         self.push(id, Value::ByRef(ManagedByRef::Local { frame: id, index }))?;
                     }
-                    5 => {
-                        let v = self.pop(id)?;
-                        *self
-                            .frame_mut(id)?
-                            .locals
-                            .get_mut(index)
-                            .ok_or_else(|| invalid("invalid local store"))? = v;
-                    }
+                    5 => self.store_local(id, index)?,
                     _ => unreachable!(),
                 }
             }
@@ -1043,7 +1062,7 @@ impl Runtime {
                             // p[0].ToString()). It is not the receiver value.
                             self.memory_view_layout(&owner)?;
                             args[0] = Value::ByRef(ManagedByRef::Native {
-                                address:pointer as usize,element:owner.clone(),read_only:false,
+                                address:pointer as usize,element:owner.clone().into(),read_only:false,
                             });
                         }
                         if let Value::Object(o) = args[0] {
@@ -1121,6 +1140,7 @@ impl Runtime {
                     _ => {
                         let b = self.pop(id)?;
                         let x = self.pop(id)?;
+                        let (x, b) = self.comparable(x, b, kind == 3 || kind == 8)?;
                         match kind {
                             3 => numeric::compare(0xfe01, &x, &b)?,
                             4 => {
@@ -1242,6 +1262,14 @@ impl Runtime {
                     | (0x58, Value::I32(n), Value::ByRef(address)) => {
                         self.offset_managed_pointer(address, n as isize, op == 0x59)?
                     }
+                    // The right operand is a pointer when it lies in (or just
+                    // past) guest memory; offsets never reach that range.
+                    (0x59, Value::ByRef(address), Value::NativeInt(n))
+                        if self.native_memory_validate(n as usize, 1).is_ok()
+                            || self.native_memory_validate((n as usize).wrapping_sub(1), 1).is_ok() =>
+                    {
+                        Value::NativeInt((self.byref_to_native(&address)? as isize).wrapping_sub(n))
+                    }
                     (0x58 | 0x59, Value::ByRef(address), Value::NativeInt(n))
                     | (0x58, Value::NativeInt(n), Value::ByRef(address)) => {
                         self.offset_managed_pointer(address, n, op == 0x59)?
@@ -1251,6 +1279,9 @@ impl Runtime {
                         let (b_base, b_offset) = self.address_identity(&b)?;
                         if a_base != b_base { return Err(invalid("managed pointer subtraction across owners").into()); }
                         Value::NativeInt(a_offset.wrapping_sub(b_offset))
+                    }
+                    (0x59, Value::NativeInt(a), Value::ByRef(b)) => {
+                        Value::NativeInt(a.wrapping_sub(self.byref_to_native(&b)? as isize))
                     }
                     (op, a, b) => numeric::binary(op, a, b)?,
                 };
@@ -1297,7 +1328,10 @@ impl Runtime {
                 let address = self.pop(id)?;
                 let v = match address {
                     Value::NativeInt(address) => self.native_typed_read(address as usize, &ty)?,
-                    _ => self.read_byref(&as_byref(address)?)?,
+                    _ => {
+                        let address = self.object_address(as_byref(address)?, &ty)?;
+                        self.read_byref(&address)?
+                    }
                 };
                 self.push(id, v)?;
             }
@@ -1336,7 +1370,7 @@ impl Runtime {
                     let definition = self.assembly(constructor.assembly)?.method(constructor.token)?.clone();
                     let mark = self.transient_roots.len();
                     self.transient_roots.extend(args.iter().cloned());
-                    self.transient_roots.push(Value::MethodPtr(constructor.clone()));
+                    self.transient_roots.push(Value::MethodPtr(constructor.clone().into()));
                     let initialized = self.ensure_method_initialized(&owner, &definition);
                     self.transient_roots.truncate(mark);
                     initialized?;
@@ -1495,7 +1529,10 @@ impl Runtime {
                 let address = self.pop(id)?;
                 match address {
                     Value::NativeInt(address) => self.native_typed_write(address as usize, &ty, &value)?,
-                    _ => self.write_byref(&as_byref(address)?, value)?,
+                    _ => {
+                        let address = self.object_address(as_byref(address)?, &ty)?;
+                        self.write_byref(&address, value)?;
+                    }
                 }
             }
             0x8c => {
@@ -1665,20 +1702,20 @@ impl Runtime {
                         token,
                         &method.type_args,
                         &method.method_args,
-                    )?),
+                    )?.into()),
                     4 => RuntimeToken::Field(self.resolve_field(
                         a,
                         token,
                         &method.type_args,
                         &method.method_args,
-                    )?),
+                    )?.into()),
                     6 | 43 => match self.resolve_method(
                         a,
                         token,
                         &method.type_args,
                         &method.method_args,
                     )? {
-                        CallTarget::Managed(m) => RuntimeToken::Method(m),
+                        CallTarget::Managed(m) => RuntimeToken::Method(m.into()),
                         _ => return Err(Error::Unsupported("external method token".into()).into()),
                     },
                     10 => match self.assembly(a)?.member_ref(token)?.signature {
@@ -1687,14 +1724,14 @@ impl Runtime {
                             token,
                             &method.type_args,
                             &method.method_args,
-                        )?),
+                        )?.into()),
                         _ => match self.resolve_method(
                             a,
                             token,
                             &method.type_args,
                             &method.method_args,
                         )? {
-                            CallTarget::Managed(m) => RuntimeToken::Method(m),
+                            CallTarget::Managed(m) => RuntimeToken::Method(m.into()),
                             _ => {
                                 return Err(
                                     Error::Unsupported("external method handle".into()).into()
@@ -1724,6 +1761,7 @@ impl Runtime {
             0xfe01..=0xfe05 => {
                 let b = self.pop(id)?;
                 let x = self.pop(id)?;
+                let (x, b) = self.comparable(x, b, op == 0xfe01)?;
                 self.push(id, Value::I32(i32::from(numeric::compare(op, &x, &b)?)))?;
             }
             0xfe06 | 0xfe07 => {
@@ -1748,7 +1786,7 @@ impl Runtime {
                         method_args: method.method_args.clone(),
                     },
                 };
-                self.push(id, Value::MethodPtr(m))?;
+                self.push(id, Value::MethodPtr(m.into()))?;
             }
             0xfe0f => {
                 let length = match self.pop(id)? {
@@ -1823,7 +1861,7 @@ impl Runtime {
             0xfe1d => {
                 let value=self.pop(id)?;
                 let (_,ty)=self.typed_reference_parts(&value)?;
-                self.push(id,Value::Token(RuntimeToken::Type(ty)))?;
+                self.push(id,Value::Token(RuntimeToken::Type(ty.into())))?;
             }
             _ => {
                 return Err(Error::Unsupported(format!("IL opcode {op:04x} at IL_{pc:04x}")).into())
@@ -1861,7 +1899,35 @@ impl Runtime {
         };
         self.write_byref(address, value)
     }
+    fn mono_string_field(&self, receiver: &Value, field: &FieldHandle) -> Result<Option<(ObjectRef, bool)>> {
+        if field.owner != TypeHandle::builtin(14) || self.corlib_il != Some(field.assembly) {
+            return Ok(None);
+        }
+        let def = self.assembly(field.assembly)?.field(field.token)?;
+        let first = match (def.name.as_str(), &def.ty) {
+            ("m_firstChar", TypeSig::Char) => true,
+            ("m_stringLength", TypeSig::I4) => false,
+            _ => return Ok(None),
+        };
+        let string = self.deref(receiver)?.as_object()?;
+        self.text_units(string)?;
+        Ok(Some((string, first)))
+    }
     pub(crate) fn read_instance_field_value(&mut self, receiver: &Value, field: &FieldHandle) -> Result<Value> {
+        if let Some((string, first)) = self.mono_string_field(receiver, field)? {
+            let units = self.text_units(string)?;
+            return Ok(Value::I32(if first {
+                i32::from(units.first().copied().unwrap_or(0))
+            } else {
+                units.len() as i32
+            }));
+        }
+        if let Value::ByRef(address) = receiver
+            && let Some(Value::Struct(s)) = self.byref_slot(address)?
+            && let Some(value) = s.fields.get(field)
+        {
+            return Ok(value.clone());
+        }
         if let Value::NativeInt(address) = receiver {
             if *address == 0 {
                 return Err(managed("System.NullReferenceException", "null native field receiver"));
@@ -1875,36 +1941,95 @@ impl Runtime {
             let value = self.native_typed_read(*address as usize, &field.owner)?;
             return self.read_instance_field(&value, field);
         }
+        if let Some(slot) = self.overlaid_list_field(receiver, field)? {
+            return self.read_instance_field(receiver, &slot);
+        }
+        if let Some(view) = self.retyped_receiver(receiver, field)? {
+            return self.read_instance_field(&view, field);
+        }
         self.read_instance_field(receiver, field)
     }
+    /// A pointer cast to another reference-free struct type, seen when the
+    /// accessed field does not belong to the struct stored at the address.
+    /// `Command*` views of a record that starts with a `Command` are typical.
+    fn retyped_receiver(&mut self, receiver: &Value, field: &FieldHandle) -> Result<Option<Value>> {
+        let Value::ByRef(address) = receiver else { return Ok(None) };
+        let differs = match address.view_element() {
+            Some(element) => *element != field.owner,
+            None => match self.byref_slot(address)? {
+                Some(Value::Struct(s)) => !s.fields.contains_key(field),
+                Some(Value::I32(_) | Value::I64(_) | Value::F32(_) | Value::F64(_) | Value::NativeInt(_)) => true,
+                Some(_) => false,
+                None => matches!(address, ManagedByRef::ArrayElement { .. } | ManagedByRef::StructField { .. }),
+            },
+        };
+        if !differs || !self.is_value_type(&field.owner)? {
+            return Ok(None);
+        }
+        let element = self.address_element_type(address)?;
+        if element == field.owner {
+            return Ok(None);
+        }
+        let view = self.address_view(address.clone(), &element, &field.owner, 0, false)?;
+        Ok(Some(Value::ByRef(view)))
+    }
+    /// Byte offset, owner size and type of a field in native storage.
+    fn native_field_slot(&mut self, field: &FieldHandle) -> Result<(usize, usize, TypeHandle)> {
+        // The same validated CLI value layout governs native ldfld.
+        // In particular, packed/explicit layouts may be unaligned, but
+        // no reference field or unmanaged host address may escape here.
+        let layout = self.reference_free_value_layout(&field.owner)?;
+        let crate::heap::NativeValueKind::Fields(fields) = layout.kind else {
+            return Err(invalid("native field receiver must have value-type fields"));
+        };
+        let (_, offset, shape) = fields.iter().find(|(candidate, ..)| candidate == field)
+            .ok_or_else(|| invalid("field does not belong to the native value layout"))?;
+        if offset.checked_add(shape.size).is_none_or(|end| end > layout.size) {
+            return Err(invalid("native field outside owning value"));
+        }
+        let element = self.field_type(field)?;
+        // An ldflda result may be read before any write prepares its
+        // typed view, so cache the same validated layout at creation.
+        if self.memory_view_size(&element)? != shape.size {
+            return Err(invalid("native field type does not match its declared storage"));
+        }
+        Ok((*offset, layout.size, element))
+    }
     pub(crate) fn field_address_value(&mut self, receiver: &Value, field: FieldHandle) -> Result<ManagedByRef> {
+        if let Some((string, first)) = self.mono_string_field(receiver, &field)? {
+            if !first {
+                return Err(invalid("string length has no writable address"));
+            }
+            return Ok(ManagedByRef::StringElement { string, index: 0 });
+        }
         if let Value::NativeInt(base) = *receiver {
             if base == 0 {
                 return Err(managed("System.NullReferenceException", "null native field receiver"));
             }
-            // The same validated CLI value layout governs native ldfld.
-            // In particular, packed/explicit layouts may be unaligned, but
-            // no reference field or unmanaged host address may escape here.
-            let layout = self.reference_free_value_layout(&field.owner)?;
-            let crate::heap::NativeValueKind::Fields(fields) = layout.kind else {
-                return Err(invalid("native field receiver must have value-type fields"));
+            let (offset, size, element) = match self.native_fields.get(&field) {
+                Some(found) => found.clone(),
+                None => {
+                    let found = self.native_field_slot(&field)?;
+                    self.native_fields.insert(field, found.clone());
+                    found
+                }
             };
-            let (_, offset, shape) = fields.iter().find(|(candidate, ..)| candidate == &field)
-                .ok_or_else(|| invalid("field does not belong to the native value layout"))?;
-            if offset.checked_add(shape.size).is_none_or(|end| end > layout.size) {
-                return Err(invalid("native field outside owning value"));
-            }
             let base = base as usize;
-            self.validate_guest_field_range(base, layout.size)?;
-            let address = base.checked_add(*offset)
+            self.validate_guest_field_range(base, size)?;
+            let address = base.checked_add(offset)
                 .ok_or_else(|| invalid("native field address overflow"))?;
-            let element = self.field_type(&field)?;
-            // An ldflda result may be read before any write prepares its
-            // typed view, so cache the same validated layout at creation.
-            if self.memory_view_size(&element)? != shape.size {
-                return Err(invalid("native field type does not match its declared storage"));
-            }
-            return Ok(ManagedByRef::Native { address, element, read_only: false });
+            return Ok(ManagedByRef::Native { address, element: element.into(), read_only: false });
+        }
+        if let Some(slot) = self.overlaid_list_field(receiver, &field)? {
+            return self.field_address(receiver, slot);
+        }
+        if let Value::ByRef(address) = receiver
+            && matches!(self.byref_slot(address)?, Some(Value::Struct(s)) if s.fields.contains_key(&field))
+        {
+            return Ok(ManagedByRef::StructField { parent: Box::new(address.clone()), field: field.into() });
+        }
+        if let Some(view) = self.retyped_receiver(receiver, &field)? {
+            return self.field_address(&view, field);
         }
         self.field_address(receiver, field)
     }
@@ -1944,16 +2069,16 @@ impl Runtime {
         match receiver {
             Value::Object(o) => {
                 self.heap.get(*o)?;
-                Ok(ManagedByRef::Field { object: *o, field })
+                Ok(ManagedByRef::Field { object: *o, field: field.into() })
             }
             Value::ByRef(r) if matches!(self.byref_slot(r)?, Some(Value::Struct(_))) => {
-                Ok(ManagedByRef::StructField { parent: Box::new(r.clone()), field })
+                Ok(ManagedByRef::StructField { parent: Box::new(r.clone()), field: field.into() })
             }
             Value::ByRef(r) => match self.read_byref(r)? {
-                Value::Object(o) => Ok(ManagedByRef::Field { object: o, field }),
+                Value::Object(o) => Ok(ManagedByRef::Field { object: o, field: field.into() }),
                 Value::Struct(_) => Ok(ManagedByRef::StructField {
                     parent: Box::new(r.clone()),
-                    field,
+                    field: field.into(),
                 }),
                 Value::Null => Err(managed(
                     "System.NullReferenceException",

@@ -205,9 +205,7 @@ impl BatchBounds {
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for sub in mesh.submeshes.get(start..start.checked_add(count)?)? {
-            if sub.topology != 0 || !sub.indices.len().is_multiple_of(3) {
-                return None;
-            }
+            let _ = sub.triangles()?;
             for &index in &sub.indices {
                 let v = *mesh.positions.get(index.checked_add(sub.base_vertex)? as usize)?;
                 if !v.is_finite() {

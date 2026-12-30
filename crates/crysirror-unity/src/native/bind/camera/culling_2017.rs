@@ -359,27 +359,22 @@ fn managed_error(ty: &str, message: &str) -> Error {
     }
 }
 
-pub(super) fn layer_values(e: &Engine, id: i32) -> R<[f32; 32]> {
-    props::with_fields(e, id, |f, _| {
-        props::floats(props::field(f, "crysirror.layerCullDistances"), 32)
-            .or_else(|| props::floats(props::field(f, "m_LayerCullDistances"), 32))
-            .and_then(|v| v.try_into().ok())
-            .unwrap_or([0.; 32])
-    })
-}
-
-pub(super) fn set_layer_values(e: &Engine, vm: &Runtime, id: i32, source: &Value) -> R<()> {
+pub(super) fn set_layer_values(e: &Engine, vm: &mut Runtime, id: i32, source: &Value) -> R<()> {
     if source.is_null() {
         return Err(managed_error("System.NullReferenceException", "(null)"));
     }
-    let v = vm.array_values(source)?;
-    if v.len() != 32 {
+    let float = vm.builtin("System.Single");
+    let shape = matches!(vm.heap.get(source.as_object()?)?,
+        crysirror_dotnet::clr::value::ObjectData::Array {
+            element_type, lengths, lower_bounds, ..
+        } if element_type == &float && lengths.as_slice() == [32] && lower_bounds.as_slice() == [0]);
+    if !shape {
         return Err(managed_error(
             "UnityEngine.UnityException",
             " Array needs to contain exactly 32 floats for layerCullDistances.",
         ));
     }
-    let values = v.iter().map(math::f32_arg).collect::<R<Vec<_>>>()?;
+    let values = vm.array_values(source)?.iter().map(math::f32_arg).collect::<R<Vec<_>>>()?;
     props::update_fields(e, id, |f| {
         props::set_field(
             f,
@@ -437,11 +432,8 @@ fn input(e: &Engine, vm: &mut Runtime, id: i32) -> R<Input> {
                 .or_else(|| q.float("m_ShadowDistance"))
                 .unwrap_or(50.) as f32
         },
-        layer_distances: layer_values(e, id)?,
-        spherical: num(
-            "crysirror.layerCullSpherical",
-            num("m_LayerCullSpherical", 0.),
-        ) != 0.,
+        layer_distances: super::layers::distances(&f)?,
+        spherical: super::layers::spherical(&f),
         mask: mask as i32,
         occlusion: num("m_OcclusionCulling", 1.) != 0.,
         instance: id,
@@ -490,18 +482,33 @@ pub(crate) fn can_render(e: &Engine, vm: &mut Runtime, id: i32) -> R<bool> {
     Ok(can_cull(&input(e, vm, id)?))
 }
 
+// Win64 5.6.7f1 4396d0: shadowDistance / flags / camera ID / probe sort
+// at 198 / 19c / 1a0 / 1a4. The earlier record has no 64-bit scene
+// mask or duplicated camera-properties tail. Reconstruct that private
+// geometry from the owning camera, retaining edits to the public fields.
+pub(crate) const SIZE56: usize = 424;
+pub(crate) fn expand56(e:&Engine, vm:&mut Runtime, bytes:&[u8]) -> R<Vec<u8>> {
+    if bytes.len()!=SIZE56 {return Err(host("incorrect 5.6 culling layout"));}
+    let id = i32::from_le_bytes(bytes[416..420].try_into().unwrap());
+    let mut full=make(&input(e,vm,id)?).ok_or_else(||host("invalid culling camera"))?.0;
+    full[..200].copy_from_slice(&bytes[..200]);
+    full[208..424].copy_from_slice(&bytes[200..416]);
+    Ok(full.to_vec())
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     if !super::sorting_2017::active(e) {
         return;
     }
+    let five=e.unity_version.starts_with("5.");
     on(
         vm,
         e,
         PARAMS_OWNER,
         &["GetCullingParameters_Internal"],
-        4,
+        if five {3} else {4},
         true,
-        |e, vm, a| {
+        move |e, vm, a| {
             let id = {
                 let w = e.world()?;
                 let err = || managed_error("System.NullReferenceException", "");
@@ -514,7 +521,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             let Some(payload) = make(&input(e, vm, id)?) else {
                 return Ok(Some(Value::I32(0)));
             };
-            let Value::ByRef(reference) = &a[2] else {
+            let out=if five {1} else {2};
+            let Value::ByRef(reference) = &a[out] else {
                 return Err(host(
                     "culling output must be an out ScriptableCullingParameters",
                 ));
@@ -523,15 +531,23 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 return Err(host("missing culling value type"));
             };
             let ty = s.ty;
-            if vm.unmanaged_size(&ty)? != Some(SIZE) || a[3].as_i32()? as usize != SIZE {
-                return Err(host("unexpected Unity 2017 culling parameter layout"));
+            let size=if five {SIZE56} else {SIZE};
+            if vm.unmanaged_size(&ty)? != Some(size) || a[out+1].as_i32()? as usize != size {
+                return Err(host("unexpected legacy culling parameter layout"));
             }
-            let mem = vm.allocate_domain_storage(SIZE, 16)?;
+            let mut compact=[0;SIZE56];
+            let bytes = if five {
+                compact[..200].copy_from_slice(&payload.0[..200]);
+                compact[200..416].copy_from_slice(&payload.0[208..424]);
+                compact[416..420].copy_from_slice(&id.to_le_bytes());
+                &compact[..]
+            } else { &payload.0[..] };
+            let mem = vm.allocate_domain_storage(size, 16)?;
             let result = vm
-                .write_native(mem, &payload.0)
+                .write_native(mem, bytes)
                 .and_then(|_| vm.native_typed_read(mem, &ty));
             vm.release_domain_storage(mem)?;
-            math::put(vm, &a[2], result?)?;
+            math::put(vm, &a[out], result?)?;
             Ok(Some(Value::I32(1)))
         },
     );

@@ -1,17 +1,19 @@
 # Pasture / Prison
 
-[Engine Wiki](../README.md) · Adapter ID: `pasture`
+## Engine detection
 
-## Game status
+CrySirror looks for loose TAD images, a pair of HLSL shaders and `system/system.dat`. It checks the executable to identify the release.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| Prison (cabi) | Harness | Tests exercised the recreated menu and data screens. A full retail playthrough is unverified. |
+## Game compatibility
 
-## Implementation and references
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-- [Adapter guide](../../../crates/crysirror-pasture/README.md)
-- [Technical reference](../../native-api/pasture.md)
-- [Implementation](../../../crates/crysirror-pasture/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/pasture.rs)
+| Game and edition | Status |
+| --- | --- |
+| Prison (cabi) | ⚪ Unknown |
 
+## References
+
+[Adapter guide](../../../crates/crysirror-pasture/README.md)
+
+[Game catalog sources](../README.md#vndb-catalog)

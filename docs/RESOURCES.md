@@ -1,21 +1,16 @@
 # Resource formats and archive mounts
 
 `crysirror-resource` owns shared CPU contracts. `crysirror-formats-arc` supplies
-optional Rust archive parsers migrated from the pinned arc_unpacker source.
+optional Rust archive parsers.
 The format plugins have no CLI, renderer, window, audio device or native VM.
 Archive entries become normal client asset VFS paths. This work does not replace
 or re-register the existing BGI VM adapter (ADR 0039).
 
-For adding a format, use the
-[archive-onboarding skill](../.agents/skills/crysirror-archive-onboarding/SKILL.md).
-For existing specifications or parser implementations, start with
-[reverse-engineering skill](../.agents/skills/crysirror-reverse-engineering/SKILL.md). Matching
-official material is preferred; without it, original-program reverse evidence
-governs rather than an unverified third-party unpacker's behavior.
+Prefer matching official specifications. For undocumented behavior, check
+the original program against the [native references](native-api/README.md).
 
-For remote archives, use the [network storage contract](NETWORK_STORAGE.md)
-and its skill. Parsers consume the same scoped `AssetReader` across local,
-NFS and SMB providers; a local filesystem path or extracted copy is not required.
+Local, [NFS and SMB](NETWORK_STORAGE.md) providers expose the same scoped
+`AssetReader`. Parsers can read archives without extracting them.
 
 The optional plugin implements all **289 named upstream decoder IDs**: 152
 archives, 96 images, 16 audio decoders and 25 encoded-file converters. The
@@ -89,7 +84,7 @@ Malie LIB/LIBP/LIBU archives use the same Resources mount path. LIBU preserves
 nested Unicode directories and 64-bit offsets; LIBP supports configurable data
 alignment. Host-keyed Camellia/CFI profiles provide bounded random reads, with
 TXTz/PSBz decompression and MGF/PNG/WebP companions for DZI composition. Classic
-LIB is an additional format beyond the pinned arc_unpacker inventory above.
+LIB uses the same archive mount interface.
 See the [format and key contract](../crates/crysirror-formats-arc/src/legacy/e/malie.md).
 This is resource support; a Malie script VM is not registered.
 
@@ -102,7 +97,7 @@ PNG/JPEG/BMP/DDS/TGA/WebP codecs reuse shared implementations where appropriate.
 ExHibit stored GYU images use the built-in image registry. See the
 GYU profile and pixel tests.
 CMVS MSK0 (`purple-software/msk0`) and PB2A (`purple-software/pb2`) use
-native layout evidence outside the pinned arc_unpacker inventory. MSK0 reads
+the original image layouts. MSK0 reads
 its grayscale plane from the offset in the header. The PB2A registry entry
 decodes the native unnamed memory-image profile, including frame zero of type
 5. The named and animated entry points are listed under the known archive

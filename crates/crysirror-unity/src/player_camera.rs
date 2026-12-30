@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Built-in Windows Camera serialization in the 2017.4, 2018.2 and 2019.4
-//! release profiles. SolidColor clears of the primary backbuffer are retained
+//! Startup camera clears from the scene, bundle or stripped release layout.
+//! SolidColor clears of the primary backbuffer are retained
 //! rectangles in CrySirror's existing layer compositor.
-use crate::{Reader, SerializedFile, TreeRegistry, class_id, player_scene::StartupScene};
+use crate::{
+    ObjectInfo, SerializedFile, TreeRegistry, class_id, managed::Fields, player_scene::StartupScene,
+};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 
@@ -15,37 +17,54 @@ struct Camera {
     depth: f32,
     primary: bool,
 }
+/// Prefer the player's own schema. A missing tree can also occur when
+/// no bundle contains this class. Never guess a byte offset by object size.
+fn fields(file: &SerializedFile, entry: &ObjectInfo, registry: &TreeRegistry) -> Result<Fields> {
+    if file.tree(entry).is_some() || registry.lookup(entry.class_id, None).is_some() {
+        return file.decode_using(entry, registry);
+    }
+    let tree = crate::layouts::layout(&file.unity_version, entry.class_id).with_context(|| {
+        format!(
+            "unsupported Unity class {} layout {} (format {})",
+            entry.class_id, file.unity_version, file.format
+        )
+    })?;
+    tree.decode(&file.bytes(entry)?)
+}
+
 impl Camera {
-    fn read(bytes: &[u8], physical_fields: usize) -> Result<Self> {
-        let mut r = Reader::new(bytes);
-        let owner = r.pptr64()?;
+    fn read(f: &Fields) -> Result<Self> {
+        let owner = f.pptr("m_GameObject").context("Camera owner")?;
         ensure!(
             owner.file_id == 0 && !owner.is_null(),
             "invalid scene Camera owner"
         );
-        let enabled = r.bool()?;
-        r.align()?;
-        let clear_flags = r.u32()?;
+        let clear_flags = u32::try_from(f.int("m_ClearFlags").context("Camera clear flags")?)?;
         ensure!(
             (1..=4).contains(&clear_flags),
             "unsupported Camera clear flags {clear_flags}"
         );
-        let color = r.f32s::<4>()?;
-        // Projection mode, optional gate fit, sensor size, lens shift and focal length.
-        r.take(physical_fields)?;
-        let viewport = r.f32s::<4>()?;
-        r.take(3 * 4)?; // near, far, field of view
-        r.bool()?; // orthographic
-        r.align()?;
-        r.f32()?; // orthographic size
-        let depth = r.f32()?;
-        r.take(8)?; // culling mask and rendering path
-        let texture = r.pptr64()?;
-        let display = r.i32()?;
+        let vector = |name: &str| -> Result<[f32; 4]> {
+            f.components(name)
+                .and_then(|a| a.try_into().ok())
+                .with_context(|| format!("invalid Camera {name}"))
+        };
+        let color = vector("m_BackGroundColor")?;
+        let viewport = vector("m_NormalizedViewPortRect")?;
+        let depth = f.float("m_Depth").context("Camera depth")? as f32;
         ensure!(
             color.iter().chain(&viewport).all(|v| v.is_finite()) && depth.is_finite(),
             "non-finite Camera clear geometry"
         );
+        let enabled = match f.int("m_Enabled") {
+            Some(n) => {
+                ensure!(matches!(n, 0 | 1), "invalid Camera enabled flag");
+                n != 0
+            }
+            None => f.bool("m_Enabled").context("Camera enabled flag")?,
+        };
+        let texture = f.pptr("m_TargetTexture").context("Camera target texture")?;
+        let display = f.int("m_TargetDisplay").context("Camera target display")?;
         Ok(Self {
             owner: owner.path_id,
             enabled,
@@ -83,24 +102,16 @@ impl DisplayClears {
         let mut cameras = Vec::new();
         let owners: HashMap<_, _> = scene.game_objects.iter().map(|o| (o.id, o)).collect();
         for entry in infos {
-            let fields = match (level.format, level.unity_version.as_str()) {
-                (17, "2017.4.24f1") => 0,
-                (17, "2018.2.21f1") => 24,
-                (21, "2019.4.9f1") => 28,
-                _ if level.tree(entry).is_some()
-                    || registry.lookup(class_id::CAMERA, None).is_some() =>
-                {
-                    // The mounted scene owns cameras with a verified type tree.
-                    continue;
-                }
-                _ => anyhow::bail!(
-                    "unsupported serialized Camera layout {} (format {})",
-                    level.unity_version,
-                    level.format
-                ),
-            };
+            // Other generations keep their existing mounted-camera path.
+            if !(15..=22).contains(&level.format)
+                && (level.tree(entry).is_some()
+                    || registry.lookup(class_id::CAMERA, None).is_some())
+            {
+                continue;
+            }
             ensure!(entry.size <= 512, "oversized Camera {}", entry.path_id);
-            let camera = Camera::read(&level.bytes(entry)?, fields)
+            let camera = fields(level, entry, registry)
+                .and_then(|f| Camera::read(&f))
                 .with_context(|| format!("Camera {}", entry.path_id))?;
             let owner = owners
                 .get(&camera.owner)
@@ -129,22 +140,18 @@ impl DisplayClears {
                             global.is_none() && entry.size <= 4096,
                             "invalid scene RenderSettings"
                         );
-                        let bytes = level.bytes(entry)?;
-                        let mut r = Reader::new(&bytes);
-                        // The three release profiles share this prefix: fog
-                        // settings, ambient colors/mode/intensity, subtractive shadow.
-                        r.take(108)?;
-                        global = Some(r.pptr64()?);
+                        global = Some(
+                            fields(level, entry, registry)?
+                                .pptr("m_SkyboxMaterial")
+                                .context("RenderSettings skybox")?,
+                        );
                     }
                     45 => {
-                        // Skybox : Behaviour
                         ensure!(entry.size == 28, "invalid scene Skybox component");
-                        let bytes = level.bytes(entry)?;
-                        let mut r = Reader::new(&bytes);
-                        let owner = r.pptr64()?;
-                        let enabled = r.bool()?;
-                        r.align()?;
-                        let material = r.pptr64()?;
+                        let sky = fields(level, entry, registry)?;
+                        let owner = sky.pptr("m_GameObject").context("Skybox owner")?;
+                        let enabled = sky.bool("m_Enabled").context("Skybox enabled flag")?;
+                        let material = sky.pptr("m_CustomSkybox").context("Skybox material")?;
                         let go = owners.get(&owner.path_id).context("Skybox owner missing")?;
                         ensure!(
                             owner.file_id == 0 && go.components.contains(&entry.path_id),
@@ -212,6 +219,238 @@ mod tests {
     use crysirror_scene::{EngineSystems, ServiceBatch, layer::Paint};
     use std::{fs, path::PathBuf, sync::Arc};
 
+    // Standalone class-20 records written independently of the release catalog.
+    // Pixel viewport, target and depth must all survive physical-camera additions.
+    fn record(lens_bytes: usize, size: usize) -> Vec<u8> {
+        let mut raw = vec![0; size];
+        raw[4] = 1; // owner
+        raw[12] = 1;
+        raw[16] = 2;
+        for (offset, value) in [
+            (20, 0.125f32),
+            (24, 0.5),
+            (28, 1.0),
+            (36 + lens_bytes, 0.25),
+            (40 + lens_bytes, 0.5),
+            (44 + lens_bytes, 0.5),
+            (48 + lens_bytes, 0.5),
+            (72 + lens_bytes, -7.0),
+        ] {
+            raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn release_cameras_keep_lens_offsets_and_render_targets() -> Result<()> {
+        for (version, lens, size) in [
+            ("5.6.7f1", 0, 117),
+            ("2017.1.5f1", 0, 117),
+            ("2017.2.5p1", 0, 116),
+            ("2017.3.1f1", 0, 120),
+            ("2017.4.40f1", 0, 120),
+            ("2018.1.9f2", 0, 120),
+            ("2018.2.21f1", 24, 144),
+            ("2018.3.14f1", 28, 148),
+            ("2019.4.41f2", 28, 148),
+            ("2020.3.49f1", 28, 148),
+            ("2021.3.45f2", 28, 148),
+            ("2022.1.25f1", 28, 148),
+            ("2022.2.23f1", 64, 184),
+            ("2023.2.22f1", 64, 184),
+        ] {
+            let tree = crate::layouts::layout(version, 20).context("Camera schema")?;
+            let mut data = record(lens, size);
+            let read = |bytes: &[u8]| Camera::read(&tree.decode(bytes).context(version)?);
+            let camera = read(&data)?;
+            assert!(camera.primary && camera.enabled, "{version}");
+            assert_eq!(camera.depth, -7.);
+            assert_eq!(camera.viewport, [0.25, 0.5, 0.5, 0.5]);
+            assert_eq!(camera.color, [0.125, 0.5, 1., 0.]);
+            data[96 + lens] = 1;
+            assert!(!read(&data)?.primary);
+            data[96 + lens] = 0;
+            data[88 + lens] = 4;
+            assert!(!read(&data)?.primary);
+            assert!(read(&data[..size - 1]).is_err());
+            data.push(0);
+            assert!(read(&data).is_err());
+        }
+        Ok(())
+    }
+
+    fn stripped_scene(version: &str, camera: &[u8]) -> Result<SerializedFile> {
+        // Format 17, no serialized type trees. GameObject #1 owns Transform
+        // #2 and Camera #3. Exercise the same metadata and startup readers as play.
+        let mut go = vec![0; 39];
+        go[0] = 2;
+        go[8] = 2;
+        go[20] = 3;
+        go[38] = 1;
+        let mut transform = vec![0; 68];
+        transform[4] = 1;
+        let mut meta = version.as_bytes().to_vec();
+        meta.push(0);
+        meta.extend(19i32.to_le_bytes());
+        meta.push(0);
+        meta.extend(3i32.to_le_bytes());
+        for id in [1i32, 4, 20] {
+            meta.extend(id.to_le_bytes());
+            meta.extend([0, 255, 255]);
+            meta.extend([0; 16]);
+        }
+        meta.extend(3i32.to_le_bytes());
+        let mut data = vec![];
+        for (i, bytes) in [go.as_slice(), transform.as_slice(), camera]
+            .iter()
+            .enumerate()
+        {
+            meta.resize(meta.len().next_multiple_of(4), 0);
+            data.resize(data.len().next_multiple_of(8), 0);
+            meta.extend((i as i64 + 1).to_le_bytes());
+            meta.extend((data.len() as u32).to_le_bytes());
+            meta.extend((bytes.len() as u32).to_le_bytes());
+            meta.extend((i as i32).to_le_bytes());
+            data.extend_from_slice(bytes);
+        }
+        meta.extend([0; 9]);
+        let start = (20 + meta.len()).next_multiple_of(16);
+        let mut file = vec![];
+        for n in [meta.len(), start + data.len(), 17, start] {
+            file.extend((n as u32).to_be_bytes());
+        }
+        file.extend([0; 4]);
+        file.extend(meta);
+        file.resize(start, 0);
+        file.extend(data);
+        SerializedFile::open(Arc::new(MemoryAssetReader(file.into())))
+    }
+
+    #[test]
+    fn stripped_format_17_cameras_keep_release_specific_tails() -> Result<()> {
+        for (version, size) in [
+            ("2017.1.5f1", 117),
+            ("2017.2.5f1", 116),
+            ("2017.3.1f1", 120),
+        ] {
+            let mut raw = record(0, size);
+            // The byte at 106 changed meaning when dynamic resolution was added.
+            raw[106] = 1;
+            if size == 117 {
+                raw[116] = 1;
+            }
+            let file = stripped_scene(version, &raw)?;
+            let entry = file.object(3).context("Camera")?;
+            let f = fields(&file, entry, &TreeRegistry::default())?;
+            assert_eq!(f.bool("m_StereoMirrorMode"), (size == 117).then_some(true));
+            assert_eq!(
+                f.bool("m_AllowDynamicResolution"),
+                (size == 120).then_some(true)
+            );
+            assert_eq!(f.bool("m_ForceIntoRT"), Some(size != 120));
+            let cam = Camera::read(&f)?;
+            assert_eq!((cam.owner, cam.depth, cam.clear_flags), (1, -7., 2));
+            assert!(cam.primary && cam.enabled);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn neighboring_scene_components_use_their_release_layouts() -> Result<()> {
+        for version in ["2017.1.5f1", "2017.2.5f1", "2017.3.1f1"] {
+            let layouts = crate::layouts::for_version(version);
+            let light_size = if version == "2017.3.1f1" { 160 } else { 152 };
+            for (class, size) in [
+                (23, 120),
+                (33, 24),
+                (45, 28),
+                (81, 16),
+                (95, 56),
+                (108, light_size),
+                (137, 176),
+            ] {
+                let mut trees = layouts.iter().filter(|(id, _)| *id == class);
+                let tree = &trees.next().context("missing scene layout")?.1;
+                assert!(trees.next().is_none());
+                // Empty material, bone and weight arrays isolate the fixed fields.
+                let mut bytes = vec![0; size];
+                bytes[4..12].copy_from_slice(&7i64.to_le_bytes());
+                match class {
+                    23 | 137 => {
+                        bytes[if version == "2017.1.5f1" { 15 } else { 16 }] = 2;
+                        bytes[106..108].copy_from_slice(&(-9i16).to_le_bytes());
+                    }
+                    33 | 45 => bytes[size - 8..].copy_from_slice(&42i64.to_le_bytes()),
+                    81 => bytes[12] = 1,
+                    95 => bytes[53] = 1,
+                    108 => bytes[size - 8..size - 4].copy_from_slice(&5200f32.to_le_bytes()),
+                    _ => unreachable!(),
+                }
+                let fields = tree
+                    .decode(&bytes)
+                    .with_context(|| format!("{version} class {class}"))?;
+                assert_eq!(fields.pptr("m_GameObject").unwrap().path_id, 7);
+                match class {
+                    23 | 137 => {
+                        assert_eq!(fields.int("m_MotionVectors"), Some(2));
+                        assert_eq!(fields.int("m_SortingOrder"), Some(-9));
+                    }
+                    33 => assert_eq!(fields.pptr("m_Mesh").unwrap().path_id, 42),
+                    45 => assert_eq!(fields.pptr("m_CustomSkybox").unwrap().path_id, 42),
+                    81 => assert_eq!(fields.bool("m_Enabled"), Some(true)),
+                    95 => assert_eq!(
+                        fields.bool("m_AllowConstantClipSamplingOptimization"),
+                        Some(true)
+                    ),
+                    108 => assert_eq!(fields.float("m_ColorTemperature"), Some(5200.0)),
+                    _ => unreachable!(),
+                }
+                // Some components end in up to three optional alignment bytes.
+                // Remove a whole word to truncate an actual field.
+                assert!(
+                    tree.decode(&bytes[..size - 4]).is_err(),
+                    "{version} class {class} accepted a truncated record"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_45_stripped_2017_3_draws_primary_viewport() -> Result<()> {
+        let clear = |version, raw: &[u8]| -> Result<DisplayClears> {
+            let file = stripped_scene(version, raw)?;
+            let scene = StartupScene::read(&file, |_| anyhow::bail!("unexpected external"))?;
+            DisplayClears::read(&file, &scene, &TreeRegistry::default(), [640, 480])
+        };
+        let mut data = record(0, 120);
+        let clears = clear("2017.3.1f1", &data)?;
+        let mut systems = EngineSystems::default();
+        let client = ClientId(1);
+        let batch: ServiceBatch = serde_json::from_slice(&clears.batch.context("missing clear")?)?;
+        systems.submit(client, &batch)?;
+        let layer = systems
+            .layers
+            .get(client, 1)
+            .context("missing background")?;
+        assert_eq!(layer.rect, [160., 0., 320., 240.]);
+        assert!(matches!(
+            layer.paint,
+            Paint::Solid {
+                color: [32, 128, 255, 255]
+            }
+        ));
+        assert!(clear("2017.3.1f1", &data[..119]).is_err());
+        assert!(clear("2018.2.21f1", &data).is_err());
+        assert!(clear("2099.3.1f1", &data).is_err());
+        data[12] = 0;
+        assert_eq!(clear("2017.3.1f1", &data)?.count, 0);
+        data[12] = 1;
+        data[4] = 42;
+        assert!(clear("2017.3.1f1", &data).is_err());
+        Ok(())
+    }
+
     #[test]
     fn ordered_display_clears_flip_and_clip_unity_viewports() -> Result<()> {
         let camera = |clear_flags, depth, color, viewport| Camera {
@@ -269,7 +508,6 @@ mod tests {
             (
                 "game-illusion-Emotion-Creators/EmotionCreators_Data/level10",
                 362,
-                0,
                 24,
                 false,
                 0.,
@@ -278,7 +516,6 @@ mod tests {
             (
                 "game-illusion-AI-Syoujyo/AI-Syoujyo_Data/level7",
                 11,
-                24,
                 8,
                 true,
                 0.,
@@ -287,20 +524,19 @@ mod tests {
             (
                 "game-illusion-Koikatsu-Sunshine/KoikatsuSunshine_Data/level3",
                 16145,
-                28,
                 481,
                 true,
                 -30.,
                 [0.32413816, 1., 0., 0.],
             ),
         ];
-        for (name, id, physical, owner, primary, depth, color) in cases {
+        for (name, id, owner, primary, depth, color) in cases {
             let file = SerializedFile::open(Arc::new(MemoryAssetReader(
                 fs::read(root.join(name))?.into(),
             )))?;
             let entry = file.object(id).context("missing original Camera")?;
             assert_eq!(entry.class_id, class_id::CAMERA);
-            let cam = Camera::read(&file.bytes(entry)?, physical)?;
+            let cam = Camera::read(&fields(&file, entry, &TreeRegistry::default())?)?;
             assert!(cam.enabled);
             assert_eq!(cam.owner, owner);
             assert_eq!(cam.primary, primary);

@@ -8,7 +8,7 @@ use crysirror_dotnet::clr::{
     ObjectRef, Runtime, TypeHandle, Value,
     value::{FieldHandle, ManagedByRef, ObjectData, StructValue},
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 const MAX_DEPTH: usize = 12;
 
@@ -19,6 +19,21 @@ pub(crate) enum Context {
     File(usize),
     /// Instantiation: references are already instance ids (`path_id`).
     Instances,
+}
+
+type FieldMap = Arc<HashMap<String, FieldHandle>>;
+pub(super) type FieldMaps = HashMap<TypeHandle, FieldMap>;
+
+// Metadata is immutable within a player session. Only cache field identities,
+// never instance data, reference tables, or object handles. Release the lock
+// before resolving bases, invoking constructors or recursing into child fields.
+pub(crate) fn serialized_fields(engine: &Engine, vm: &mut Runtime, ty: &TypeHandle) -> R<FieldMap> {
+    if let Some(map) = super::lock(&engine.serialized_fields, "serialized fields")?.get(ty) {
+        return Ok(map.clone());
+    }
+    let map = Arc::new(field_map(vm, ty)?);
+    super::lock(&engine.serialized_fields, "serialized fields")?.insert(ty.clone(), map.clone());
+    Ok(map)
 }
 
 pub(crate) fn field_map(vm: &mut Runtime, ty: &TypeHandle) -> R<HashMap<String, FieldHandle>> {
@@ -54,6 +69,62 @@ pub(super) fn owned_inline(
     Ok(Some(*child))
 }
 
+thread_local! {
+    /// The `[SerializeReference]` instances of the objects being restored,
+    /// innermost last.
+    static REFERENCES: std::cell::RefCell<Vec<HashMap<i64, ObjectRef>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps one object's reference table current until it is restored.
+struct References;
+
+impl Drop for References {
+    fn drop(&mut self) {
+        REFERENCES.with_borrow_mut(|stack| stack.pop());
+    }
+}
+
+impl References {
+    /// Create every instance of the object's `references` registry, then
+    /// fill them: references may be shared and form cycles.
+    fn restore(engine: &Engine, vm: &mut Runtime, owner: ObjectRef, fields: &managed::Fields, cx: Context, depth: usize) -> R<Option<Self>> {
+        let Some(entries) = fields.fields("references").and_then(|r| r.array("RefIds")) else { return Ok(None) };
+        let mut table = HashMap::new();
+        let mut filled = Vec::new();
+        for entry in entries {
+            let managed::Value::Struct(entry) = entry else { continue };
+            let (Some(rid), Some(class), Some(assembly)) = (entry.int("rid"), entry.string("class"), entry.string("assembly")) else { continue };
+            if class.is_empty() {
+                continue; // the null reference
+            }
+            let class = class.replace('/', "+");
+            let module = vm.assemblies().find(|(_, a)| a.name == assembly).map(|(id, _)| id)
+                .ok_or_else(|| host(format!("SerializeReference assembly {assembly}")))?;
+            let ty = vm.find_type(module, &class)?;
+            let object = construct(engine, vm, &ty)?;
+            table.insert(rid, object);
+            if let Some(data) = entry.fields("data") {
+                filled.push((object, ty, data));
+            }
+        }
+        // Publish the same identities used by the inline field converter
+        // before callbacks can query their serialization host.
+        if super::bind::managed_references::enabled(vm) {
+            let mut w = engine.world()?;
+            if let Some(&id) = w.by_wrapper.get(&owner) {
+                w.managed_references.insert(id, table.iter().filter(|(rid, _)| **rid >= 0).map(|(&rid, &o)| (rid, o)).collect());
+            }
+        }
+        REFERENCES.with_borrow_mut(|stack| stack.push(table));
+        let guard = Self;
+        for (object, ty, data) in filled {
+            restore(engine, vm, object, &ty, data, cx, depth + 1)?;
+            after_deserialize(engine, vm, object, &ty)?;
+        }
+        Ok(Some(guard))
+    }
+}
+
 /// Restore `fields` onto instance `obj` of `ty`. Names with no managed
 /// field (engine header fields, removed members) are ignored, as Unity does.
 pub(crate) fn restore(
@@ -68,7 +139,12 @@ pub(crate) fn restore(
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let map = field_map(vm, ty)?;
+    let _references = References::restore(engine, vm, obj, fields, cx, depth)?;
+    // A missing conversion must not erase a value supplied by the guest
+    // constructor. Record only writes that actually took place.
+    #[cfg(feature = "il2cpp-guest")]
+    let mut published = crate::player_il2cpp::restore_targets(engine);
+    let map = serialized_fields(engine, vm, ty)?;
     for (name, value) in &fields.0 {
         let Some(field) = map.get(name) else { continue };
         let target = vm.field_type(field)?;
@@ -77,13 +153,21 @@ pub(crate) fn restore(
         {
             restore(engine, vm, child, &target, data, cx, depth + 1)?;
             after_deserialize(engine, vm, child, &target)?;
+            #[cfg(feature = "il2cpp-guest")]
+            if let Some(handles) = &mut published { handles.push(field.clone()); }
             continue;
         }
         let v = convert(engine, vm, &target, value, cx, depth + 1)
             .map_err(|e| host(format!("field {}.{name}: {e}", vm.type_name(ty).unwrap_or_default())))?;
         if let Some(v) = v {
-            vm.write_byref(&ManagedByRef::Field { object: obj, field: field.clone() }, v)?;
+            vm.write_byref(&ManagedByRef::Field { object: obj, field: field.clone().into() }, v)?;
+            #[cfg(feature = "il2cpp-guest")]
+            if let Some(handles) = &mut published { handles.push(field.clone()); }
         }
+    }
+    #[cfg(feature = "il2cpp-guest")]
+    if let Some(handles) = published {
+        crate::player_il2cpp::publish_restore(engine, vm, obj, &handles)?;
     }
     Ok(())
 }
@@ -101,7 +185,7 @@ fn restore_struct(
         Value::Struct(s) => s,
         _ => Box::new(StructValue::new(ty.clone())),
     };
-    let map = field_map(vm, ty)?;
+    let map = serialized_fields(engine, vm, ty)?;
     for (name, v) in &fields.0 {
         let Some(field) = map.get(name) else { continue };
         let target = vm.field_type(field)?;
@@ -210,6 +294,16 @@ fn convert_inner(
     cx: Context,
     depth: usize,
 ) -> R<Option<Value>> {
+    if let managed::Value::Struct(s) = v
+        && let [(marker, managed::Value::Int(rid))] = &s.0[..]
+        && marker == crate::typetree::MANAGED_REFERENCE
+    {
+        let object = REFERENCES.with_borrow(|stack| stack.last().and_then(|t| t.get(rid).copied()));
+        let object = object.map_or(Value::Null, Value::Object);
+        // A field whose declared type changed no longer accepts the data.
+        let fits = object.is_null() || vm.is_assignable(&object, ty)?;
+        return Ok(Some(if fits { object } else { Value::Null }));
+    }
     let name = vm.type_name(ty)?;
     if ty.is_builtin() {
         let base = name.split('`').next().unwrap_or(&name).to_owned();
@@ -283,12 +377,29 @@ fn convert_inner(
                 };
                 engine.layouts.make(vm, &name, &c)?
             }
-            "UnityEngine.LayerMask" => {
-                let bits = match v {
-                    managed::Value::Struct(s) => s.int("m_Bits").unwrap_or(0),
-                    other => int(other)?,
-                };
-                engine.layouts.make(vm, &name, &[bits as f32])?
+            "UnityEngine.LayerMask" => engine.layouts.layer_mask(vm, v)?,
+            // The serialized names (`x`, `bytes[0]`) are not the private
+            // managed ones; components map by position.
+            "UnityEngine.Vector2Int" | "UnityEngine.Vector3Int" | "UnityEngine.Hash128" => {
+                let managed::Value::Struct(s) = v else { return Err(host(name)) };
+                let mut parts = s.0.iter().map(|(_, v)| int(v)).collect::<R<Vec<_>>>()?;
+                let layout = engine.layouts.get(vm, &name)?;
+                if name == "UnityEngine.Hash128" {
+                    let width = 16 / layout.fields.len().max(1);
+                    parts = parts
+                        .chunks(width)
+                        .map(|c| c.iter().rev().fold(0i64, |n, b| n << 8 | (b & 0xff)))
+                        .collect();
+                }
+                if parts.len() != layout.fields.len() {
+                    return Err(host(format!("{name} components")));
+                }
+                let long = name == "UnityEngine.Hash128" && parts.len() == 2;
+                let mut out = StructValue::new(layout.ty.clone());
+                for (f, part) in layout.fields.iter().zip(parts) {
+                    out.fields.insert(f.clone(), if long { Value::I64(part) } else { Value::I32(part as i32) });
+                }
+                Value::Struct(Box::new(out))
             }
             "UnityEngine.Bounds" => {
                 let managed::Value::Struct(s) = v else { return Err(host("Bounds")) };
@@ -327,8 +438,13 @@ fn convert_inner(
     match name.as_str() {
         // GUIStyle's native fields become its style bags; the font and the
         // state backgrounds are object references resolved here.
-        "UnityEngine.GUIStyle" if super::bind::imgui::legacy::has_field(vm, ty.assembly, ty.token, "m_Normal") => {
-            // 2.x and 3.x serialize the managed fields and copy them over.
+        // 2.x and 3.x serialize the managed fields and copy them over with
+        // `Apply()`. Later releases also cache a managed `m_Normal`, so the
+        // field alone does not identify the old layout.
+        "UnityEngine.GUIStyle"
+            if super::bind::imgui::legacy::has_field(vm, ty.assembly, ty.token, "m_Normal")
+                && vm.find_method(ty.assembly, &name, "Apply", 0).is_ok() =>
+        {
             let managed::Value::Struct(s) = v else { return Ok(None) };
             let obj = construct(engine, vm, ty)?;
             restore(engine, vm, obj, ty, s, cx, depth)?;

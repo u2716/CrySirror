@@ -30,10 +30,26 @@ impl Write for HashWriter {
     }
 }
 
+// A page without font references has no suffix to hash at draw time.
+// Retain just the finished digest, including when it is placed in a parent.
+enum PageHash {
+    Fixed(blake3::Hash),
+    Fonts(Box<blake3::Hasher>),
+}
+
+impl PageHash {
+    fn finalize(&self) -> blake3::Hash {
+        match self {
+            Self::Fixed(hash) => *hash,
+            Self::Fonts(state) => state.finalize(),
+        }
+    }
+}
+
 enum Definition {
     Transparent,
     Draw {
-        hash: Box<blake3::Hasher>,
+        hash: PageHash,
         fonts: Vec<String>,
         child_depth: usize,
     },
@@ -137,7 +153,11 @@ impl Definition {
         chunks.flush()?;
         drop(chunks);
         Ok(Self::Draw {
-            hash: Box::new(writer.hash),
+            hash: if fonts.is_empty() {
+                PageHash::Fixed(writer.hash.finalize())
+            } else {
+                PageHash::Fonts(Box::new(writer.hash))
+            },
             fonts: fonts.into_iter().collect(),
             child_depth,
         })
@@ -152,7 +172,14 @@ impl Definition {
                 size[1]
             ));
         };
-        let mut hash = (**hash).clone();
+        let PageHash::Fonts(state) = hash else {
+            return Ok(format!(
+                "snapshot:{}:{owner}:{}",
+                assets.store_id(),
+                hash.finalize()
+            ));
+        };
+        let mut hash = (**state).clone();
         for font in fonts {
             hash.update(font.as_bytes());
             hash.update(
@@ -171,16 +198,71 @@ impl Definition {
     }
 }
 
+type PageKey = (usize, [u32; 2]);
 type Entry = (Weak<Vec<LayerSpec>>, Arc<Definition>);
+
+// A tiled snapshot can reference hundreds of small pages. Rebuilding every
+// page whenever their count crosses a fixed entry limit defeats memoization.
+// Charge compact entries and retained hashers against the former hasher budget.
+// The flat per-entry estimate includes map nodes, the FIFO and Arc metadata.
+const CACHE_BYTES: usize = 128 * std::mem::size_of::<blake3::Hasher>();
+const SLOT_BYTES: usize = 256;
+
+#[derive(Default)]
+struct Definitions {
+    entries: BTreeMap<PageKey, Entry>,
+    order: std::collections::VecDeque<(PageKey, usize)>,
+    bytes: usize,
+}
+
+impl Definitions {
+    fn lookup(&self, key: PageKey) -> Option<Arc<Definition>> {
+        self.entries
+            .get(&key)
+            .filter(|(weak, _)| weak.strong_count() != 0)
+            .map(|(_, value)| value.clone())
+    }
+
+    fn insert(&mut self, key: PageKey, layers: &Arc<Vec<LayerSpec>>, value: &Arc<Definition>) {
+        let mut bytes = SLOT_BYTES;
+        if let Definition::Draw {
+            hash: PageHash::Fonts(_),
+            fonts,
+            ..
+        } = value.as_ref()
+        {
+            let names = fonts.iter().map(String::len).sum::<usize>();
+            if names > 8192 {
+                return;
+            }
+            bytes += std::mem::size_of::<blake3::Hasher>()
+                + fonts.capacity() * std::mem::size_of::<String>()
+                + fonts.iter().map(String::capacity).sum::<usize>();
+        }
+        if bytes > CACHE_BYTES || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.bytes + bytes > CACHE_BYTES {
+            let (old, charge) = self.order.pop_front().expect("charged snapshot definition");
+            self.entries.remove(&old);
+            self.bytes -= charge;
+        }
+        self.order.push_back((key, bytes));
+        self.entries
+            .insert(key, (Arc::downgrade(layers), value.clone()));
+        self.bytes += bytes;
+    }
+}
+
 thread_local! {
-    // Weak keys do not retain retired drawing surfaces. A different Arc or a
-    // copy-on-write edit cannot reuse a cached declaration.
-    static DEFINITIONS: RefCell<BTreeMap<(usize, [u32; 2]), Entry>> = RefCell::new(BTreeMap::new());
+    // Weak keys keep retired addresses from being reused, without retaining
+    // drawing surfaces. Copy-on-write edits get different keys.
+    static DEFINITIONS: RefCell<Definitions> = RefCell::new(Definitions::default());
 }
 
 #[derive(Default)]
 struct PageGraph {
-    seen: BTreeMap<(usize, [u32; 2]), Arc<Definition>>,
+    seen: BTreeMap<PageKey, Arc<Definition>>,
 }
 
 impl PageGraph {
@@ -203,29 +285,12 @@ impl PageGraph {
             self.seen.len() < crysirror_scene::layer::MAX_LAYERS,
             "distinct snapshot page budget"
         );
-        let cached = DEFINITIONS.with(|e| {
-            e.borrow()
-                .get(&key)
-                .filter(|(weak, _)| weak.strong_count() != 0)
-                .map(|(_, v)| v.clone())
-        });
+        let cached = DEFINITIONS.with(|cache| cache.borrow().lookup(key));
         let value = if let Some(value) = cached {
             value
         } else {
             let value = Arc::new(Definition::build(size, layers, self, depth)?);
-            if !matches!(value.as_ref(), Definition::Draw{fonts,..} if fonts.iter().map(String::len).sum::<usize>()>8192)
-            {
-                DEFINITIONS.with(|e| {
-                    let mut entries = e.borrow_mut();
-                    if entries.len() >= 128 {
-                        entries.retain(|_, (weak, _)| weak.strong_count() != 0);
-                    }
-                    if entries.len() >= 128 {
-                        entries.pop_first();
-                    }
-                    entries.insert(key, (Arc::downgrade(layers), value.clone()));
-                });
-            }
+            DEFINITIONS.with(|e| e.borrow_mut().insert(key, layers, &value));
             value
         };
         ensure!(
@@ -242,6 +307,11 @@ impl PageGraph {
 }
 
 fn definition_for(size: [u32; 2], layers: &Arc<Vec<LayerSpec>>) -> Result<Arc<Definition>> {
+    // A root hit has no parent depth or traversal state to account for.
+    let key = (Arc::as_ptr(layers) as usize, size);
+    if let Some(value) = DEFINITIONS.with(|cache| cache.borrow().lookup(key)) {
+        return Ok(value);
+    }
     PageGraph::default().page(size, layers, 0)
 }
 
@@ -266,6 +336,84 @@ pub(super) fn uncached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_frame_reuses_declarations_and_does_not_pin_surface_data() {
+        DEFINITIONS.with(|c| *c.borrow_mut() = Definitions::default());
+        let base: LayerSpec = serde_json::from_value(serde_json::json!({
+            "id":1,"rect":[0,0,3,2],"paint":{"kind":"solid","color":[111,22,33,255]}
+        }))
+        .unwrap();
+        let mut grid = Vec::new();
+        // More than the old 128 full hash states, but comfortably within
+        // the byte allowance for compact digests.
+        for i in 0..384 {
+            let mut tile = base.clone();
+            tile.id = i + 1;
+            let layers = Arc::new(vec![tile]);
+            let d = definition_for([3, 2], &layers).unwrap();
+            let Definition::Draw {
+                hash: PageHash::Fixed(actual),
+                ..
+            } = d.as_ref()
+            else {
+                panic!("static tile")
+            };
+            let Definition::Draw { hash: expected, .. } =
+                Definition::build([3, 2], &layers, &mut PageGraph::default(), 0).unwrap()
+            else {
+                panic!("tile declaration")
+            };
+            assert_eq!(*actual, expected.finalize());
+            grid.push((layers, d));
+        }
+        for (layers, d) in &grid {
+            assert!(Arc::ptr_eq(d, &definition_for([3, 2], layers).unwrap()));
+            assert_eq!(Arc::strong_count(layers), 1);
+        }
+        let dead = Arc::downgrade(&grid[0].0);
+        drop(grid);
+        assert!(dead.upgrade().is_none());
+        for _ in 0..(CACHE_BYTES / SLOT_BYTES) * 2 {
+            let tile = Arc::new(vec![base.clone()]);
+            definition_for([3, 2], &tile).unwrap();
+        }
+        DEFINITIONS.with(|c| {
+            let c = c.borrow();
+            assert!(c.bytes <= CACHE_BYTES);
+            assert_eq!(c.order.len(), c.entries.len());
+            assert_eq!(c.entries.len(), CACHE_BYTES / SLOT_BYTES);
+            assert_eq!(c.bytes, c.order.iter().map(|v| v.1).sum::<usize>());
+        });
+    }
+
+    #[test]
+    fn font_references_keep_the_appendable_hash_and_are_charged() {
+        let layers = Arc::new(Vec::new());
+        let make = |font: String| {
+            Arc::new(Definition::Draw {
+                hash: PageHash::Fonts(Box::new(blake3::Hasher::new())),
+                fonts: vec![font],
+                child_depth: 0,
+            })
+        };
+        let mut cache = Definitions::default();
+        let addr = Arc::as_ptr(&layers) as usize;
+        cache.insert((addr, [3, 4]), &layers, &make("f".repeat(8193)));
+        assert_eq!(cache.bytes, 0);
+        let value = make("font".into());
+        cache.insert((addr, [3, 4]), &layers, &value);
+        let charge = cache.bytes;
+        assert!(charge >= SLOT_BYTES + std::mem::size_of::<blake3::Hasher>() + 4);
+        cache.insert((addr, [3, 4]), &layers, &value);
+        assert_eq!(cache.bytes, charge);
+        for size in 1..=128 {
+            cache.insert((addr, [2, size]), &layers, &value);
+        }
+        assert!(!cache.entries.contains_key(&(addr, [3, 4])));
+        assert_eq!(cache.entries.len() * charge, cache.bytes);
+        assert!(cache.bytes <= CACHE_BYTES);
+    }
 
     #[test]
     fn immutable_pages_hash_without_an_expanded_json_allocation() {

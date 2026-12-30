@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
 use crate::native::{
-    bind,
+    bind::{self, props},
     gfx::{MeshData, SubMesh},
     lifecycle,
     render::static_world::renderer_override_outside,
@@ -80,10 +80,19 @@ fn original_renderer_bounds_drive_actual_draw_culling_and_retire() -> anyhow::Re
         &get_local,
         &set_world,
         &set_local,
-        &reset_world,
-        &reset_local,
     ] {
         assert!(vm.assembly(core)?.method(method.token)?.body.is_some());
+    }
+    // The older public reset methods are instance internal calls. Newer
+    // players instead marshal a native receiver through a static call.
+    let injected = vm.find_method(core, RENDERER, "ResetBounds_Injected", 1).ok();
+    for reset in [&reset_world, &reset_local] {
+        let def = vm.assembly(core)?.method(reset.token)?;
+        assert_eq!(def.body.is_some(), injected.is_some());
+        if injected.is_none() {
+            assert!(def.impl_flags & 0x1000 != 0 && def.flags & 0x10 == 0);
+            assert!(vm.has_any_binding(RENDERER, &def.name, 0, false));
+        }
     }
     let has_world = vm
         .find_method(core, RENDERER, "Internal_HasCustomBounds", 0)
@@ -111,8 +120,8 @@ fn original_renderer_bounds_drive_actual_draw_culling_and_retire() -> anyhow::Re
         }
         Ok(())
     };
-    let admit = |want| -> anyhow::Result<()> {
-        assert_eq!(renderer_override_outside(&e, r, Mat4::IDENTITY)?, want);
+    let admit = |vm: &mut Runtime, want| -> anyhow::Result<()> {
+        assert_eq!(renderer_override_outside(&e, vm, r, Mat4::IDENTITY)?, want);
         Ok(())
     };
     let compare = |(c, n): BoundsPair, (wc, wn): BoundsPair| {
@@ -126,7 +135,7 @@ fn original_renderer_bounds_drive_actual_draw_culling_and_retire() -> anyhow::Re
     flags(&mut vm, false, false)?;
     compare(get(&mut vm, &get_local)?, mesh_bounds);
     compare(get(&mut vm, &get_world)?, mesh_bounds);
-    admit(None)?;
+    admit(&mut vm, None)?;
     vm.invoke(set_local.clone(), &[rv.clone(), local_v])?;
     compare(get(&mut vm, &get_local)?, state_local);
     flags(&mut vm, false, true)?;
@@ -136,42 +145,43 @@ fn original_renderer_bounds_drive_actual_draw_culling_and_retire() -> anyhow::Re
         .set_local_rotation(tr, Quat::from_rotation_z(std::f32::consts::FRAC_PI_2))?;
     let rotated = (Vec3::new(0.5, 0.25, 0.0), Vec3::new(0.125, 0.0625, 0.25));
     compare(get(&mut vm, &get_world)?, rotated);
-    admit(Some(false))?;
+    admit(&mut vm, Some(false))?;
     vm.invoke(set_world.clone(), &[rv.clone(), world_v.clone()])?;
     compare(get(&mut vm, &get_world)?, state_world);
     compare(get(&mut vm, &get_local)?, state_local);
     flags(&mut vm, true, true)?;
-    admit(Some(true))?;
+    admit(&mut vm, Some(true))?;
 
     // Real shared CPU draw-culling selection must ignore object movement
     // until the world override is reset.
     e.world()?
         .set_local_position(tr, Vec3::new(-0.5, 0.0, 0.0))?;
     compare(get(&mut vm, &get_world)?, state_world);
-    admit(Some(true))?;
+    admit(&mut vm, Some(true))?;
     vm.invoke(reset_world.clone(), std::slice::from_ref(&rv))?;
     compare(
         get(&mut vm, &get_world)?,
         (Vec3::new(-0.5, 0.25, 0.0), rotated.1),
     );
     flags(&mut vm, false, true)?;
-    admit(Some(false))?;
+    admit(&mut vm, Some(false))?;
     vm.invoke(set_world.clone(), &[rv.clone(), world_v.clone()])?;
     vm.invoke(reset_local, std::slice::from_ref(&rv))?;
     flags(&mut vm, true, false)?;
     compare(get(&mut vm, &get_world)?, state_world);
     compare(get(&mut vm, &get_local)?, mesh_bounds);
-    admit(Some(true))?;
+    admit(&mut vm, Some(true))?;
     vm.invoke(reset_world, std::slice::from_ref(&rv))?;
     compare(
         get(&mut vm, &get_world)?,
         (Vec3::new(-0.5, 0.125, 0.0), Vec3::new(0.25, 0.125, 0.125)),
     );
-    admit(None)?;
+    admit(&mut vm, None)?;
 
-    let native_reset = vm.find_method(core, RENDERER, "ResetBounds_Injected", 1)?;
-    let foreign = vm.get_field(mv.as_object()?, "m_CachedPtr")?;
-    assert!(vm.invoke(native_reset, &[foreign]).is_err());
+    if let Some(native_reset) = injected {
+        let foreign = vm.get_field(mv.as_object()?, "m_CachedPtr")?;
+        assert!(vm.invoke(native_reset, &[foreign]).is_err());
+    }
     vm.invoke(set_world, &[rv, world_v])?;
     assert!(e.gfx()?.renderer_bounds.contains_key(&r));
     lifecycle::destroy_now(&e, &mut vm, r)?;

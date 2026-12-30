@@ -99,6 +99,8 @@ Current interfaces are indexed in [the documentation guide](../README.md).
 | [0103](0103-game-space-ui.md) | Game-space UI, controls and presentation boundaries |
 | [0104](0104-n2system-slot-checkpoint.md) | N2System non-zero slots use a CrySirror checkpoint version |
 | [0106](0106-shared-translation-artifacts.md) | Shared translation artifacts and client-scoped text overrides |
+| [0107](0107-console-engine-modules.md) | On-demand engine images and package selection on PS Vita and Switch |
+| [0108](0108-native-ui-presentation.md) | Native UI requests use desktop OS windows and built-in UI on mobile and consoles |
 
 ## Requirement backlog
 

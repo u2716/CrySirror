@@ -1,0 +1,10 @@
+{
+  "profile": "azsystem-win32-asb",
+  "references": [
+    {"scope":"Records, screens, film steps, tables, script keys and file layouts were read from the program below."}
+  ],
+  "script_profiles": [
+    {"game":"Clover Heart's (2003)","version":"1.00"},
+    {"game":"Geki Tama! (2010)","generation":2}
+  ]
+}

@@ -10,11 +10,11 @@ No original executable is executed.
 
 The crate is GPL-3.0-or-later because its binary layouts are translated from
 pylivemaker (GPL-3.0-or-later). Provenance is in [SOURCE.json](SOURCE.json);
-known gaps are on the [wiki page](../../docs/wiki/engines/livemaker.md#known-gaps).
+known gaps are on the [adapter notes](../../docs/native-api/guides/livemaker.md#known-gaps).
 
 ## Evidence base
 
-The binary layouts follow pylivemaker. The current semantic evidence includes the LiveNovel manual, static analysis of the 102 Processing v1.02 executable, and compiled charts from that project and 死月妖花. Code comments identify native addresses and inferences. The command and function inventory links to the dated verification record.
+The binary layouts follow pylivemaker. The current semantic evidence includes the LiveNovel manual, static analysis of the 102 Processing v1.02 executable, and compiled charts from that project and [Shigatsu Youka](https://vndb.org/v27916). Code comments identify native addresses and inferences. The command and function inventory links to the dated verification record.
 
 ## Profiles
 

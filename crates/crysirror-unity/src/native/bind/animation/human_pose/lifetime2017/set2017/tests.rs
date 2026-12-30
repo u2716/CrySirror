@@ -140,6 +140,7 @@ impl Authored {
                         };
                         stored([
                             ("m_Type".into(), F::Int(a[0] as i64)),
+                            ("m_Length".into(), F::Float(f64::from(a[21]))),
                             ("m_PreQ".into(), floats(&a[1..5])),
                             ("m_PostQ".into(), floats(&a[5..9])),
                             ("m_Sgn".into(), floats(&a[9..13])),
@@ -313,6 +314,11 @@ fn installed_ec_2017_set_pose_matches_stock_and_rejects_unsupported_before_write
                 "stock-derived profile",
                 source.clone(),
             )?;
+            // Feed the same independent player reference through the clip
+            // path, before the lifetime test renames an already bound joint.
+            if create_links {
+                check_sampled_pose(&e, &mut vm, &ids, avatar, asm, c)?;
+            }
             let handler = Value::Object(vm.new_object(&handler_ty)?);
             let root = e.world()?.wrapper(ids[0])?;
             vm.invoke(
@@ -352,7 +358,7 @@ fn installed_ec_2017_set_pose_matches_stock_and_rejects_unsupported_before_write
             let _root = vm.root(obj)?;
             let target = |name: &str| ManagedByRef::StructField {
                 parent: Box::new(ManagedByRef::Boxed(obj)),
-                field: fields[name].clone(),
+                field: (fields[name].clone()).into(),
             };
             e.layouts.put_vec3(
                 &mut vm,
@@ -520,5 +526,212 @@ fn installed_ec_2017_set_pose_matches_stock_and_rejects_unsupported_before_write
     );
     assert_eq!(rows, [288, 156, 321]);
     assert!(worst[0] < 5e-7 && worst[1] < 5e-6 && worst[2] < 1e-5);
+    Ok(())
+}
+
+fn check_sampled_pose(
+    e: &Shared,
+    vm: &mut Runtime,
+    ids: &[i32],
+    avatar: crysirror_dotnet::clr::ObjectRef,
+    asm: usize,
+    sample: &PoseCase,
+) -> Result<()> {
+    use crate::animator::{Binding, crc32};
+    let owner = e.world()?.owner(ids[0])?;
+    let ty = vm.find_type(asm, "UnityEngine.Animator")?;
+    let animator = bind::core::add_component(e, vm, owner, &ty)?;
+    props::set_object(e, animator, "m_Avatar", &Value::Object(avatar))?;
+    let before = {
+        let world = e.world()?;
+        ids.iter()
+            .map(|&id| packed(&world, id))
+            .collect::<R<Vec<_>>>()?
+    };
+    for named in [false, true] {
+        let mut values = Vec::new();
+        for (n, &value) in sample.body.iter().chain(&sample.muscle).enumerate() {
+            let attribute = if named {
+                if n < 7 {
+                    crc32(
+                        [
+                            "RootT.x", "RootT.y", "RootT.z", "RootQ.x", "RootQ.y", "RootQ.z",
+                            "RootQ.w",
+                        ][n],
+                    )
+                } else {
+                    crc32(&crate::humanoid::muscle_name(n - 7).unwrap())
+                }
+            } else if n < 7 {
+                n as u32 + 7
+            } else {
+                n as u32 - 7 + 42
+            };
+            let b = Binding {
+                path: 0,
+                attribute,
+                class_id: 95,
+                script: Default::default(),
+                pptr: false,
+                custom: if named { 0 } else { 8 },
+                curves: 1,
+            };
+            values.push((b, 0, value));
+        }
+        let mut malformed = values.clone();
+        malformed[1].2 = f32::NAN;
+        clip::retarget(e, animator, owner, &mut malformed)?;
+        assert!(malformed.iter().all(|(b, _, _)| b.class_id == 95));
+        clip::retarget(e, animator, owner, &mut values)?;
+        assert_eq!(values.len(), (ids.len() - 1) * 7);
+        assert!(values.iter().all(|(b, _, _)| b.class_id == 4));
+        crate::native::bind::animation::pose::apply(e, vm, owner, &[], &values)?;
+        let mut world = e.world()?;
+        for (i, &id) in ids.iter().enumerate() {
+            let actual = packed(&world, id)?;
+            if let Some(expected) = sample.live[i] {
+                for (k, (a, b)) in actual.into_iter().zip(expected).enumerate() {
+                    assert!(
+                        (a - b).abs() < 2.5e-5,
+                        "clip named={named}, joint {i}/{k}: {a} vs {b}"
+                    );
+                }
+            }
+            assert_eq!(&actual[7..], &before[i][7..]);
+            if i == 0 {
+                assert_eq!(actual, before[i]);
+            }
+            let old = local(&before[i]);
+            let tr = world.tr_mut(id)?;
+            tr.position = old.translation;
+            tr.rotation = old.rotation;
+            world.mark_changed(id);
+        }
+    }
+    Ok(())
+}
+
+// Exercise the public managed wrappers, not only the internal stream state.
+// The hierarchy is a generated rig using the authored 2017 reference rows;
+// it is not evidence of matching every 2019 retargeting profile.
+#[test]
+#[ignore = "set UNITY_MODULES_2019 to original managed modules"]
+fn installed_animation_human_stream_writes_pose() -> Result<()> {
+    check_human_job("UNITY_MODULES_2019", "2019.4.9f1", 0, true)
+}
+
+#[test]
+#[ignore = "set UNITY_MODULES_2017 and UNITY_MODULES_2019 to original managed modules"]
+fn installed_avatar_bone_index_conversion() -> Result<()> {
+    check_human_job("UNITY_MODULES_2017", "2017.4.24f1", 2, false)?;
+    check_human_job("UNITY_MODULES_2019", "2019.4.9f1", 2, false)
+}
+
+fn check_human_job(env: &str, version: &str, index: usize, job: bool) -> Result<()> {
+    use crate::native::bind::animation::stream;
+    let dir = std::path::PathBuf::from(std::env::var(env)?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    for dll in [
+        "mscorlib",
+        "UnityEngine.CoreModule",
+        "UnityEngine.SharedInternalsModule",
+    ] {
+        vm.load_assembly(&std::fs::read(dir.join(format!("{dll}.dll")))?)?;
+    }
+    let asm = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.AnimationModule.dll"))?)?;
+    let e = session::empty_engine(version, [64, 64]);
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Rig", "Rig.unity", 0);
+    e.world()?.active_scene = scene;
+    let mut rigs: Vec<Authored> = serde_json::from_str(include_str!(
+        "../../../../../../../tests/fixtures/LegacyHumanPoseSet2017.json"
+    ))?;
+    let rig = &mut rigs[index];
+    for (side, length) in [(5, 0.087), (6, 0.126)] {
+        rig.axes[rig.roles[side] as usize].as_mut().unwrap()[21] = length;
+    }
+    let mut ids = Vec::new();
+    let mut paths = Vec::<String>::new();
+    for (i, row) in rig.bind.iter().enumerate() {
+        let name = format!("joint-{i}");
+        let go = bind::core::create_game_object(&e, &mut vm, None, &name, false)?;
+        let mut world = e.world()?;
+        let tr = world.transform_of(go)?;
+        if i != 0 {
+            let parent = rig.parents[i] as usize;
+            world.set_parent(tr, Some(ids[parent]), false)?;
+            paths.push(if parent == 0 {
+                name
+            } else {
+                format!("{}/{name}", paths[parent])
+            });
+        } else {
+            paths.push(String::new());
+        }
+        let t = world.tr_mut(tr)?;
+        let x = local(row);
+        t.position = if i == 0 {
+            Vec3::new(4., 3., -5.)
+        } else {
+            x.translation
+        };
+        t.rotation = if i == 0 {
+            euler(11., 45., 0.)
+        } else {
+            x.rotation
+        };
+        t.scale = if i == 0 { Vec3::splat(1.5) } else { x.scale };
+        ids.push(tr);
+    }
+    let mut store = (0..rig.full)
+        .map(|i| format!("unused-{i}"))
+        .collect::<Vec<_>>();
+    for (i, &slot) in rig.mapping.iter().enumerate() {
+        store[slot] = paths[i].clone();
+    }
+    let source = rig.source(&store);
+    let avatar_ty = vm.find_type(asm, "UnityEngine.Avatar")?;
+    let avatar = vm.new_object(&avatar_ty)?;
+    material::new_asset(&e, &mut vm, avatar, 90, "Rig", source)?;
+    let root = e.world()?.owner(ids[0])?;
+    let ty = vm.find_type(asm, "UnityEngine.Animator")?;
+    let animator = bind::core::add_component(&e, &mut vm, root, &ty)?;
+    props::set_object(&e, animator, "m_Avatar", &Value::Object(avatar))?;
+    let obj = e.world()?.wrapper(animator)?;
+    let get = vm.find_method(asm, "UnityEngine.Animator", "GetBoneTransform", 1)?;
+    let mut bones = rig.roles.to_vec();
+    if let Some(hands) = rig.hands {
+        bones.extend(hands.into_iter().flatten());
+    }
+    for (i, &n) in bones.iter().enumerate() {
+        let b = crate::humanoid::to_mono(i).unwrap();
+        let found = vm.invoke(get.clone(), &[obj.clone(), Value::I32(b)])?.unwrap();
+        let expected = usize::try_from(n).ok().map(|j| ids[j]);
+        assert_eq!(
+            e.world()?.try_id(&found),
+            expected,
+            "{version} enum {b} native {i}"
+        );
+    }
+    if !job {
+        return Ok(());
+    }
+    for (name, expected) in [
+        ("get_leftFeetBottomHeight", 0.087f32),
+        ("get_rightFeetBottomHeight", 0.126),
+        ("get_humanScale", rig.scale),
+    ] {
+        let m = vm.find_method(asm, "UnityEngine.Animator", name, 0)?;
+        let v = vm.invoke(m, std::slice::from_ref(&obj))?.unwrap();
+        assert_eq!(crate::native::math::f32_arg(&v)?, expected, "{name}");
+    }
+    let case = &rig.cases[0];
+    let pose = clip::HumanoidPose {
+        position: Vec3::from_slice(&case.body),
+        rotation: Quat::from_slice(&case.body[3..]),
+        muscles: case.muscle.as_slice().try_into()?,
+        scale: rig.scale,
+    };
+    stream::verify_human_job(&e, &mut vm, asm, animator, &pose, &ids, rig.roles)?;
     Ok(())
 }

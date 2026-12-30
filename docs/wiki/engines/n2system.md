@@ -1,42 +1,35 @@
 # N2System
 
-[Engine Wiki](../README.md) · Adapter ID: `n2system`
+## Engine detection
 
-## Game status
+CrySirror checks the game’s NPA archives for script and system resources, including `nss.npa` and `system.npa`.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| [YOU and ME and HER: A Love Story](https://vndb.org/v7738) | [Data only](../../../crates/crysirror-n2system/README.md) | The 1.0.0.0 trial supplied the native reference. This alone does not establish startup. |
+## Game compatibility
 
-<!-- vndb:begin -->
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## Unverified games (16)
+| Game and edition | Status |
+| --- | --- |
+| [YOU and ME and HER: A Love Story](https://vndb.org/v7738) | 🟢 Playable |
+| [Axanael](https://vndb.org/v3971) | ⚪ Unknown |
+| [Chaos;Head](https://vndb.org/v382) | ⚪ Unknown |
+| [CHAOS;HEAD NOAH](https://vndb.org/v22505) | ⚪ Unknown |
+| [Deus Machina Demonbane](https://vndb.org/v231) | ⚪ Unknown |
+| [Dra†Koi](https://vndb.org/v436) | ⚪ Unknown |
+| [DRAMAtical Murder](https://vndb.org/v5916) | ⚪ Unknown |
+| [DRAMAtical Murder re:connect](https://vndb.org/v10895) | ⚪ Unknown |
+| [Full Metal Daemon Muramasa](https://vndb.org/v2016) | ⚪ Unknown |
+| [Hanachirasu](https://vndb.org/v430) | ⚪ Unknown |
+| [Kikokugai - The Cyber Slayer](https://vndb.org/v183) | ⚪ Unknown |
+| [Osu-Boys!! &#126;Ikemen Ryoujoku ☆ Paradise&#126;](https://vndb.org/v14953) | ⚪ Unknown |
+| [Saya no Uta &#126; The Song of Saya](https://vndb.org/v97) | ⚪ Unknown |
+| [Soukou Akki Muramasa: Janen Hen](https://vndb.org/v4707) | ⚪ Unknown |
+| [Steins;Gate](https://vndb.org/v2002) | ⚪ Unknown |
+| [Sumaga](https://vndb.org/v648) | ⚪ Unknown |
+| [sweet pool](https://vndb.org/v1399) | ⚪ Unknown |
 
-[VNDB catalog](../README.md#vndb-catalog) · 2026-12-15 · N2System
+## References
 
-At least one release uses the listed engine. **Unverified** means this page has no CrySirror run result for that game.
+[Adapter guide](../../../crates/crysirror-n2system/README.md)
 
-- [Axanael](https://vndb.org/v3971)
-- [Chaos;Head](https://vndb.org/v382)
-- [CHAOS;HEAD NOAH](https://vndb.org/v22505)
-- [Deus Machina Demonbane](https://vndb.org/v231)
-- [Dra†Koi](https://vndb.org/v436)
-- [DRAMAtical Murder](https://vndb.org/v5916)
-- [DRAMAtical Murder re:connect](https://vndb.org/v10895)
-- [Full Metal Daemon Muramasa](https://vndb.org/v2016)
-- [Hanachirasu](https://vndb.org/v430)
-- [Kikokugai - The Cyber Slayer](https://vndb.org/v183)
-- [Osu-Boys!! &#126;Ikemen Ryoujoku ☆ Paradise&#126;](https://vndb.org/v14953)
-- [Saya no Uta &#126; The Song of Saya](https://vndb.org/v97)
-- [Soukou Akki Muramasa: Janen Hen](https://vndb.org/v4707)
-- [Steins;Gate](https://vndb.org/v2002)
-- [Sumaga](https://vndb.org/v648)
-- [sweet pool](https://vndb.org/v1399)
-
-<!-- vndb:end -->
-
-## Implementation and references
-
-- [Adapter guide](../../../crates/crysirror-n2system/README.md)
-- [Implementation](../../../crates/crysirror-n2system/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/n2system.rs)
+[Game catalog sources](../README.md#vndb-catalog)

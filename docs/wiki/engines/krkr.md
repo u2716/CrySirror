@@ -1,52 +1,32 @@
 # KiriKiri / TJS / KAG
 
-[Engine Wiki](../README.md) · Adapter ID: `krkr`
+## Engine detection
 
-## Game status
+CrySirror looks for a startup script in the game’s XP3 archives, including archives in the `arc` folder.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| [AMBITIOUS MISSION](https://vndb.org/v33036) | Story | The Windows PC release passed the first story click and rendered a scene. |
-| [AMBITIOUS MISSION After Episode 1 Kaguya & Atena](https://vndb.org/v42712) | Story | The first story click rendered a scene on Windows with Vulkan. |
-| [AMBITIOUS MISSION After Episode 2 Yae & Nijimu & Charl](https://vndb.org/v46789) | Story | The second episode also passed the first story click on Windows. |
+## Game compatibility
 
-Known gaps: `KAGParserExb` attribute-name macros and alias saves; native ExtKAGParser
-restore of a scenario replaced after a call and the `returnErrorStorage` path; WebP save
-modes of `krglhwebp.dll`; Flash objects of `krflash.dll`; scroll and zoom-fade subtree
-transitions on the Vita and Switch shader packages; `motionplayer.dll` `PlayFlagJoin`,
-the `outline` edge, nested or mixed inside/outside mask chains, stencil wipes,
-`initPhysics` rules, `serialize`/`unserialize` and per-layer action tags; layerExDraw bold/italic/decorated
-font styles, compound and outset pens, hatch styles after `DiagonalCross`, anisotropic path-gradient focus,
-multi-image draws, `Image.RotateFlip`, metafile recording, `saveImage` and `getColorRegionRects`;
-layerExVector letter spacing and text wrapping.
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-<!-- vndb:begin -->
+| Game and edition | Status |
+| --- | --- |
+| [AMBITIOUS MISSION](https://vndb.org/v33036) | 🟢 Playable |
+| [AMBITIOUS MISSION After Episode 1 Kaguya &amp; Atena](https://vndb.org/v42712) | 🟢 Playable |
+| [AMBITIOUS MISSION After Episode 2 Yae &amp; Nijimu &amp; Charl](https://vndb.org/v46789) | 🟢 Playable |
+| [Café Stella and the Reapers' Butterflies](https://vndb.org/v26414) | 🟢 Playable |
+| [Clover Day's](https://vndb.org/v13325) | 🟢 Playable |
+| [ExE](https://vndb.org/v83) | 🟢 Playable |
+| [Natsuzora Kanata](https://vndb.org/v701) | 🟢 Playable |
+| [Riddle Joker](https://vndb.org/v22230) | 🟢 Playable |
+| [Sabbat of the Witch](https://vndb.org/v16044) | 🟢 Playable |
+| [Sharin no Kuni: The Girl Among the Sunflowers](https://vndb.org/v57) | 🟢 Playable |
+| Fate/Knight Rhapsody ACT 2 | ⚪ Unknown |
+| Seirei Tenshou | ⚪ Unknown |
 
-## Unverified games (4,707)
+## References
 
-[VNDB catalog](../README.md#vndb-catalog) · 2026-12-15 · KiriKiri / KRKR2/KAG3
+[Browse 4,753 more games · 12 pages](../games/krkr/01.md)
 
-At least one release uses the listed engine. **Unverified** means this page has no CrySirror run result for that game.
+[Adapter guide](../../../crates/crysirror-krkr/README.md)
 
-| Browse by title | Games |
-| --- | ---: |
-| [&#42;&#42;&#42;&#42;&#42; – Boku Dake no Live &#126;Risei](../games/krkr/01.md) | 400 |
-| [Boku Dake no Nikuyoku Fi – Echi x Fechi! &#126;Jiraikei](../games/krkr/02.md) | 400 |
-| [echo. – Haramimura: When a Wife](../games/krkr/03.md) | 400 |
-| [Hara☆Min!! &#126;Saimin Nakad – Iroha](../games/krkr/04.md) | 400 |
-| [Isamashii Chibi no Iinaz – Koibito Swapping &#126;Shin'y](../games/krkr/05.md) | 400 |
-| [&#126;Koidamazume&#126; – Mamiya-kunchi no Itsutsu](../games/krkr/06.md) | 400 |
-| [Mamono Hunter Youko - Do – Neko no Namae wa Saemon](../games/krkr/07.md) | 400 |
-| [NEKOPARA After – Ou no Mimi ni wa Todokan](../games/krkr/08.md) | 400 |
-| [Our Little Secret! Heart – Seitenkan (The Sex Chang](../games/krkr/09.md) | 400 |
-| [Seitenshi ☆ Level Drain – SWAN SONG](../games/krkr/10.md) | 400 |
-| [Swapping Onsen Ryokou&#126; O – VenusBlood GAIA](../games/krkr/11.md) | 400 |
-| [VenusBlood HOLLOW – Zwei Trigger](../games/krkr/12.md) | 307 |
-
-<!-- vndb:end -->
-
-## Implementation and references
-
-- [Technical reference](../../native-api/krkr.md)
-- [Implementation](../../../crates/crysirror-krkr/src)
-
+[Game catalog sources](../README.md#vndb-catalog)

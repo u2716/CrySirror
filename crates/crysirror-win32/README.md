@@ -316,9 +316,9 @@ notifications. midiStream devices schedule MIDIEVENT buffers in PPQN or SMPTE
 time division with tempo events, MEVT_F_CALLBACK and position queries
 (TIME_MS, TIME_TICKS, TIME_MIDI); WINMM advances them every frame and inside
 Sleep and waits. There are no MIDI input devices (`midiInGetNumDevs` = 0).
-Without a configured SoundFont the device opens, but its audio channel's
-preparation fails visibly (the channel reports Failed) and nothing plays. Joysticks
-read host controller samples.
+The shared synthesizer uses its built-in GM bank when no override is present.
+A malformed override fails channel preparation. Joysticks read host controller
+samples.
 
 The CRT exports provide argc/argv, the narrow environment, the x87 control
 word, the MSVC `rand` generator, `time` and a CRT `sprintf` (a double takes two

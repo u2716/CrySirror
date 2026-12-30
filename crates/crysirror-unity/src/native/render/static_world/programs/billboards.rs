@@ -96,10 +96,11 @@ pub(crate) fn draw_particles(
         &m,
         &mesh,
         i32::MIN,
-        0,
-        false,
+        (0, 0),
+        None,
         false,
         None,
+        PassChoice::Forward,
         Default::default(),
     )?
     else {
@@ -135,7 +136,7 @@ pub(crate) fn draw_particles(
             samplers: r.samplers,
             queue: r.queue,
             state: r.state,
-            skin: None,
+            shared: Vec::new(), skin: None,
         },
     )))
 }

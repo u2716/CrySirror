@@ -22,6 +22,8 @@ pub(super) struct Delivery {
 }
 #[derive(Clone)]
 enum Action {
+    // The next count entries are the default handling of this message.
+    Hook { msg: i64, w: i64, l: i64, count: usize },
     Call(ObjectHandle, &'static str, Vec<Variant>),
     Hover {
         stage: u8,
@@ -123,7 +125,44 @@ impl Delivery {
         [x, y, button, self.flags].map(Variant::Integer).to_vec()
     }
 }
+
+fn ctrl_only(
+    sample: &crysirror_core::input_buffer::InputSample,
+    pointer: [i32; 2],
+    host: &crate::host::KrkrHost,
+) -> bool {
+    let frame = sample.frame;
+    (frame.buttons_pressed | sample.released) == buttons::CTRL
+        && frame.buttons_down & !buttons::CTRL == 0
+        && [frame.pointer_x, frame.pointer_y] == pointer
+        && !host.event_disabled
+        && !host.exit_requested
+        && host.input_prompt.is_none()
+        && host.dialog_pending.is_none()
+        && host.modal_windows.is_empty()
+        && host.modal_layers.is_empty()
+        && host.extra.posted.is_empty()
+        && host.pads.closes.is_empty()
+}
+
 impl KrkrVm {
+    // A parked callback still owns the front sample until acknowledgement.
+    // Its pointer may already have been updated by a preceding mouse action.
+    pub(super) fn front_ctrl_edge(&self) -> Result<bool> {
+        if self.last_focus == Some(false)
+            || self
+                .input_delivery
+                .as_ref()
+                .is_some_and(|d| d.posted || d.pointer_active)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .inbox
+            .peek(self.client.0)?
+            .is_some_and(|s| ctrl_only(s, self.last_pointer, self.rt.as_ref().unwrap().host())))
+    }
+
     /// Returns None only while a shared image dependency is pending. The cursor
     /// and input receipt remain owned here until the entire delivery completes.
     pub(super) fn deliver_input(
@@ -134,24 +173,18 @@ impl KrkrVm {
     ) -> Result<Option<Option<crysirror_core::input_buffer::InputReceipt>>> {
         if self.input_delivery.is_none() {
             let rt = self.rt.as_mut().context("KiriKiri runtime absent")?;
-            rt.host_mut().input = frame;
-            rt.host_mut().input.buttons_down |= frame.buttons_pressed;
-            let window = rt
-                .host()
-                .modal_windows
-                .last()
-                .map(|m| ObjectHandle(m.window))
-                .or_else(|| {
-                    rt.host()
-                        .windows
-                        .iter()
-                        .find(|(_, w)| w.visible && w.output)
-                        .map(|(id, _)| ObjectHandle(*id))
-                });
+            let screen_point=[frame.pointer_x,frame.pointer_y];
+            let moved=screen_point!=self.last_pointer;
+            let mut frame=frame;
+            let window=if rt.host().event_disabled {None} else {
+                crate::window_stack::route(rt,&mut frame,self.last_down,moved)?
+            };
+            rt.host_mut().input=frame;
+            rt.host_mut().input.buttons_down|=frame.buttons_pressed;
             if rt.host().event_disabled || window.is_none() {
                 self.ctrl_repeat_at = None;
                 self.last_down = frame.buttons_down;
-                self.last_pointer = [frame.pointer_x, frame.pointer_y];
+                self.last_pointer = screen_point;
                 return Ok(Some(receipt));
             }
             let window = window.unwrap();
@@ -161,7 +194,7 @@ impl KrkrVm {
                 | (i64::from(bits & buttons::MOUSE_LEFT != 0) << 3)
                 | (i64::from(bits & buttons::MOUSE_RIGHT != 0) << 4);
             let mask = buttons::MOUSE_LEFT | buttons::MOUSE_RIGHT;
-            let moved = [frame.pointer_x, frame.pointer_y] != self.last_pointer;
+
             let active = moved
                 || ((frame.buttons_down ^ self.last_down) | frame.buttons_pressed) & mask != 0;
             let recheck = rt.host().now.saturating_sub(rt.host().mouse.last_recheck) > 1000;
@@ -171,9 +204,12 @@ impl KrkrVm {
             }
             let mut actions = VecDeque::new();
             let (x, y) = (i64::from(frame.pointer_x), i64::from(frame.pointer_y));
+            let point = (x & 0xffff) | ((y & 0xffff) << 16);
+            let mk = ((flags >> 3) & 3) | ((flags & 1) << 2) | ((flags & 4) << 1);
             if moved {
+                actions.push_back(Action::Hook { msg: 0x200, w: mk, l: point, count: 2 });
                 rt.set_object_member(window, "__temporary_cursor_hide", Variant::Integer(0));
-                self.last_pointer = [frame.pointer_x, frame.pointer_y];
+                self.last_pointer = screen_point;
                 actions.push_back(Action::Call(
                     window,
                     "onMouseMove",
@@ -194,10 +230,17 @@ impl KrkrVm {
                 let down = frame.buttons_down & bit != 0;
                 let was = self.last_down & bit != 0;
                 if (down || frame.buttons_pressed & bit != 0) && !was {
+                    actions.push_back(Action::Hook {
+                        msg: 0x201 + 3 * button, w: mk | (1 << button), l: point, count: 1,
+                    });
                     actions.push_back(Action::Down(button));
                 }
                 if !down && (was || frame.buttons_pressed & bit != 0) {
                     actions.push_back(Action::ReleaseBit(bit));
+                    actions.push_back(Action::Hook {
+                        msg: 0x202 + 3 * button, w: mk & !(1 << button), l: point,
+                        count: if button == 0 { 3 } else { 2 },
+                    });
                     if button == 0 {
                         actions.push_back(Action::ClickWindow);
                     }
@@ -233,6 +276,9 @@ impl KrkrVm {
                 if frame.buttons_pressed & bit != 0 || repeated {
                     let key_flags = if repeated { flags | crate::constants::SS_REPEAT } else { flags };
                     let args = vec![Variant::Integer(key), Variant::Integer(key_flags)];
+                    actions.push_back(Action::Hook {
+                        msg: 0x100, w: key, l: 1 | (i64::from(repeated) << 30), count: 2,
+                    });
                     actions.push_back(Action::Call(window, "onKeyDown", args));
                     actions.push_back(Action::LayerKey("onKeyDown", key, key_flags));
                 }
@@ -241,12 +287,16 @@ impl KrkrVm {
                 {
                     actions.push_back(Action::ReleaseBit(bit));
                     let args = vec![Variant::Integer(key), Variant::Integer(flags)];
+                    actions.push_back(Action::Hook { msg: 0x101, w: key, l: 0xc0000001, count: 2 });
                     actions.push_back(Action::Call(window, "onKeyUp", args));
                     actions.push_back(Action::LayerKey("onKeyUp", key, flags));
                 }
             }
             for (bit, delta) in [(buttons::WHEEL_UP, 120), (buttons::WHEEL_DOWN, -120)] {
                 if frame.buttons_pressed & bit != 0 {
+                    actions.push_back(Action::Hook {
+                        msg: 0x20a, w: mk | (delta << 16), l: point, count: 2,
+                    });
                     actions.push_back(Action::Call(
                         window,
                         "onMouseWheel",
@@ -285,6 +335,23 @@ impl KrkrVm {
             );
             let mut pending = false;
             match action.clone() {
+                Action::Hook { msg, w, l, count } => {
+                    let rt = self.rt.as_mut().unwrap();
+                    if let Some((event,button)) = crate::classic_plugins::tray_pointer(rt, delivery.window, msg, x, y) {
+                        delivery.actions.drain(..count);
+                        let shift = delivery.flags & 5 | (i64::from(delivery.frame.buttons_down & buttons::ALT != 0) << 1);
+                        delivery.call(delivery.window, event, [x,y,button,shift].map(Variant::Integer).to_vec());
+                    } else if crate::irrlicht::events::route(rt, delivery.window, msg, w, [x, y], delivery.flags)?
+                        || crate::plugin_ports::window_ex::dispatch_message(rt, delivery.window, msg, w, l)?
+                    {
+                        delivery.actions.drain(..count);
+                        if matches!(msg, 0x202 | 0x205)
+                            && delivery.frame.buttons_down & (buttons::MOUSE_LEFT | buttons::MOUSE_RIGHT) == 0
+                        {
+                            crate::native_mouse::release(rt);
+                        }
+                    }
+                }
                 Action::Call(h, m, args) => {
                     self.input_delivery = Some(delivery);
                     let old = self.rt.as_ref().unwrap().host().can_suspend;
@@ -528,12 +595,16 @@ impl KrkrVm {
             delivery.hit_candidates = None;
             return Ok(Some(Some(hit)));
         }
+        let window=delivery.window.0;
         let candidates = delivery.hit_candidates.get_or_insert_with(|| {
-            self.rt.as_ref().unwrap().host().hits(x, y).into()
+            let host=self.rt.as_ref().unwrap().host();
+            host.hits(x,y).into_iter().filter(|(id,_,_)|host.layers.get(id).is_some_and(|l|l.window==window)).collect()
         });
         while let Some(&(id, lx, ly)) = candidates.front() {
             let rt = self.rt.as_mut().unwrap();
-            if !rt.object_valid(ObjectHandle(id)) {
+            if !rt.object_valid(ObjectHandle(id))
+                || rt.object_member(ObjectHandle(id), "__irrOutputLayer").is_truthy()
+            {
                 candidates.pop_front();
                 continue;
             }
@@ -552,4 +623,39 @@ impl KrkrVm {
         delivery.hit_candidates = None;
         Ok(Some(None))
     }
+}
+
+#[test]
+fn ctrl_bursts_stop_at_motion_other_keys_and_dialogs() {
+    use crysirror_core::input_buffer::InputSample;
+    let mut host = crate::host::KrkrHost::new([32, 32], String::new());
+    let mut edge = InputSample {
+        sequence: 3,
+        time_ms: 12,
+        frame: InputFrame {
+            buttons_down: buttons::CTRL,
+            buttons_pressed: buttons::CTRL,
+            pointer_x: 3,
+            pointer_y: 7,
+        },
+        released: 0,
+    };
+    assert!(ctrl_only(&edge, [3, 7], &host));
+    assert!(!ctrl_only(&edge, [4, 7], &host));
+    edge.frame.buttons_down |= buttons::SHIFT;
+    assert!(!ctrl_only(&edge, [3, 7], &host));
+    edge.frame.buttons_down = 0;
+    edge.frame.buttons_pressed = 0;
+    edge.released = buttons::CTRL | buttons::MOUSE_LEFT;
+    assert!(!ctrl_only(&edge, [3, 7], &host));
+    edge.released = buttons::CTRL;
+    assert!(ctrl_only(&edge, [3, 7], &host));
+    host.dialog_pending = Some(1);
+    assert!(!ctrl_only(&edge, [3, 7], &host));
+    host.dialog_pending = None;
+    host.modal_layers.push(1);
+    assert!(!ctrl_only(&edge, [3, 7], &host));
+    host.modal_layers.clear();
+    host.event_disabled = true;
+    assert!(!ctrl_only(&edge, [3, 7], &host));
 }

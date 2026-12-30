@@ -21,7 +21,7 @@ decoder over the same encoded snapshot on a worker, then prewarms the existing
 bounded BufferedSource for realtime hosts. Explicit offline hosts retain the
 same preparation receipts with immediate CPU execution.
 
-The bank admits at most 32 retained/reserved handles per client, 128 per host,
+The bank admits at most 256 retained/reserved handles per client, 1024 per host,
 and 16/64 retained preparation receipts. Each encoded asset is at most 128 MiB.
 An atomic 512 MiB bank budget reserves encoded length plus 4 MiB probe scratch,
 then retains encoded length plus 8 KiB metadata estimate. These are admission

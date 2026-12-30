@@ -172,3 +172,18 @@ fn owner_system_nnn_installed_catalog() {
         }
     }
 }
+
+#[test]
+fn a_file_is_read_from_the_cabinet_of_a_program() {
+    let mut cab = cab::CabinetBuilder::new();
+    cab.add_folder(cab::CompressionType::MsZip).add_file("Library.dat");
+    let mut writer = cab.build(Cursor::new(Vec::new())).unwrap();
+    writer.next_file().unwrap().unwrap().write_all(b"library").unwrap();
+    let mut program = b"MZ program MSCF text".to_vec();
+    program.extend(writer.finish().unwrap().into_inner());
+    let source = MemoryAssetReader(program.into());
+    let cx = DecodeContext::new(ClientId(1));
+    let read = |name| crysirror_resource::installer::cabinet_file(&source, name, &cx).unwrap();
+    assert_eq!(read("library.DAT").as_deref(), Some(&b"library"[..]));
+    assert_eq!(read("other"), None);
+}

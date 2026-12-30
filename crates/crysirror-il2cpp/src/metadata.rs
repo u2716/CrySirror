@@ -7,6 +7,12 @@ use std::ops::Range;
 #[cfg(feature = "runtime")]
 mod burst;
 #[cfg(feature = "runtime")]
+mod enum_literals;
+#[cfg(feature = "runtime")]
+pub use enum_literals::EnumLiterals;
+#[cfg(feature = "runtime")]
+pub(crate) use enum_literals::compressed_enum_word;
+#[cfg(feature = "runtime")]
 pub(crate) mod player_directory;
 
 const HEADER_SIZE: usize = 256;

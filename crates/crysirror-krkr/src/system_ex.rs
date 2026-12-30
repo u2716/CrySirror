@@ -301,23 +301,7 @@ pub(crate) fn install_plugin(rt: &mut Rt) {
             Ok(Variant::String(encoding_rs::SHIFT_JIS.decode(&bytes[..end]).0.into_owned()))
         });
     }
-    // `main.cpp:27-111`: string values are REG_SZ, integers REG_DWORD; any
-    // other type writes nothing.
-    rt.register_object_native(system, "writeRegValue", |rt: &mut Rt, _, a: Vec<Variant>| {
-        if a.len() < 2 {
-            return Err(TjsError::bad_param_count());
-        }
-        let path = reg_path(&a[0].to_tjs_string()?);
-        let value = match &a[1] {
-            Variant::String(s) => Some(RegValue::Text(s.clone())),
-            Variant::Integer(n) => Some(RegValue::Dword(*n as u32)),
-            _ => None,
-        };
-        if let Some(value) = value {
-            rt.host_mut().system_ex.registry.insert(path, value);
-        }
-        Ok(Variant::Void)
-    });
+    install_reg_write(rt, system);
     // RtlGetVersion is absent on this host: the native's failure branch
     // answers void (`main.cpp:452-480`).
     rt.register_object_native(system, "getOSVersion", |_: &mut Rt, _, _| Ok(Variant::Void));
@@ -353,4 +337,97 @@ pub(crate) fn install_plugin(rt: &mut Rt) {
     for (name, value) in [("llsApplicationDir", 0x200), ("llsDefaultDirs", 0x1000), ("llsSystem32", 0x800), ("llsUserDirs", 0x400)] {
         rt.set_object_member(system, name, Variant::Integer(value));
     }
+}
+
+fn install_reg_write(rt: &mut Rt, system: crysirror_tjs2::runtime::ObjectHandle) {
+    // `main.cpp:27-111`: string values are REG_SZ, integers REG_DWORD; any
+    // other type writes nothing.
+    rt.register_object_native(system, "writeRegValue", |rt: &mut Rt, _, a: Vec<Variant>| {
+        if a.len() < 2 {
+            return Err(TjsError::bad_param_count());
+        }
+        let path = reg_path(&a[0].to_tjs_string()?);
+        let value = match &a[1] {
+            Variant::String(s) => Some(RegValue::Text(s.clone())),
+            Variant::Integer(n) => Some(RegValue::Dword(*n as u32)),
+            _ => None,
+        };
+        if let Some(value) = value {
+            rt.host_mut().system_ex.registry.insert(path, value);
+        }
+        Ok(Variant::Void)
+    });
+}
+
+pub(crate) fn install_registry(rt: &mut Rt, system: crysirror_tjs2::runtime::ObjectHandle) {
+    install_reg_write(rt, system);
+    rt.register_object_native(system, "deleteRegValue", |rt: &mut Rt, _, a: Vec<Variant>| {
+        let key = reg_path(&string(&a, 0, "deleteRegValue")?);
+        rt.host_mut().system_ex.registry.remove(&key);
+        Ok(Variant::Void)
+    });
+    rt.register_object_native(system, "deleteRegKey", |rt: &mut Rt, _, a: Vec<Variant>| {
+        let key = string(&a, 0, "deleteRegKey")?;
+        let prefix = reg_path(&format!("{}\\", key.trim_end_matches('\\')));
+        let registry = &mut rt.host_mut().system_ex.registry;
+        // RegDeleteKey cannot remove a key with subkeys.
+        if !registry.keys().any(|k| k.strip_prefix(&prefix).is_some_and(|s| s.contains('\\'))) {
+            registry.retain(|k, _| !k.starts_with(&prefix));
+        }
+        Ok(Variant::Void)
+    });
+}
+
+// WScript.Shell through the same per-client overlay as registory.dll.
+// Only registry values are emulated. No command execution or host access.
+pub(crate) fn shell_registry(rt: &mut Rt, op: &str, args: &[Variant]) -> Result<Variant> {
+    let invalid = || TjsError::runtime("WScript.Shell: invalid registry operation");
+    let path = args.first().ok_or_else(invalid)?.to_tjs_string()?;
+    let (root, rest) = path.split_once('\\').ok_or_else(invalid)?;
+    let hive = match root.to_ascii_uppercase().as_str() {
+        "HKCR" | "HKEY_CLASSES_ROOT" => "HKEY_CLASSES_ROOT",
+        "HKCU" | "HKEY_CURRENT_USER" => "HKEY_CURRENT_USER",
+        "HKLM" | "HKEY_LOCAL_MACHINE" => "HKEY_LOCAL_MACHINE",
+        "HKU" | "HKEY_USERS" => "HKEY_USERS",
+        "HKCC" | "HKEY_CURRENT_CONFIG" => "HKEY_CURRENT_CONFIG",
+        _ => return Err(invalid()),
+    };
+    if rest.is_empty() || rest.contains('\0') {
+        return Err(invalid());
+    }
+    let full = format!("{hive}\\{rest}");
+    let key = reg_path(&full);
+    match op {
+        "regread" => match read_reg_value(rt, &full) {
+            Variant::Void => return Err(invalid()),
+            v => return Ok(v),
+        },
+        "regwrite" => {
+            let v = args.get(1).ok_or_else(invalid)?;
+            let typ = args.get(2).map(Variant::to_tjs_string).transpose()?;
+            let entry = match typ.as_deref().unwrap_or("REG_SZ").to_ascii_uppercase().as_str() {
+                "REG_DWORD" => RegValue::Dword(v.to_integer()? as u32),
+                "REG_SZ" | "REG_EXPAND_SZ" => RegValue::Text(v.to_tjs_string()?),
+                _ => return Err(invalid()),
+            };
+            rt.host_mut().system_ex.registry.insert(key, entry);
+        }
+        "regdelete" => {
+            let registry = &mut rt.host_mut().system_ex.registry;
+            if rest.ends_with('\\') {
+                if registry.keys().any(|k| k.strip_prefix(&key).is_some_and(|suffix| suffix.contains('\\'))) {
+                    return Err(invalid());
+                }
+                let n = registry.len();
+                registry.retain(|k, _| !k.starts_with(&key));
+                if n == registry.len() {
+                    return Err(invalid());
+                }
+            } else if registry.remove(&key).is_none() {
+                return Err(invalid());
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(Variant::Void)
 }

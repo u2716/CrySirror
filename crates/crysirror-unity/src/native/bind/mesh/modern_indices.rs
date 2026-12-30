@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Verified recent Mesh CPU triangle uploads from typed arrays and spans.
+//! Verified recent Mesh CPU index uploads from typed arrays and spans.
 //! Preserve the original whole-mesh (-1) replacement separately from
 //! the explicit submesh route. This is not a borrowed NativeArray path.
-use super::{CLASS_MESH, SubMesh, buffers, ints, managed_buffer, mesh, modern_native_geometry, update};
+use super::{
+    CLASS_MESH, SubMesh, buffers, ints, managed_buffer, mesh, modern_native_geometry, update,
+};
 use crate::native::{
     R, Shared,
     bind::{managed_utf16, props::mono6},
@@ -13,7 +15,6 @@ use crysirror_dotnet::clr::{
     Runtime, TypeHandle, Value, metadata::TypeSig, runtime::MethodKey, value::ObjectData,
 };
 
-const CORE: &str = "UnityEngine.CoreModule";
 const MESH: &str = "UnityEngine.Mesh";
 const SET: &str = "SetIndicesImpl_Injected";
 const TOPOLOGY: &str = "UnityEngine.MeshTopology";
@@ -26,10 +27,7 @@ enum Source {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some((asm, _)) = vm
-        .assemblies()
-        .find(|(_, a)| a.name == CORE && mono6::verified_linux_core(e, a.module_version_id))
-    else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     let (has_lod, has_span) = match e.unity_version.as_str() {
@@ -114,7 +112,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let [
             raw,
             Value::I32(sub),
-            Value::I32(0),
+            Value::I32(topology),
             Value::I32(format),
             src,
             start,
@@ -124,14 +122,19 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             lod @ ..,
         ] = args
         else {
-            return Err(host("unsupported typed Mesh triangle upload arguments"));
+            return Err(host("unsupported typed Mesh index upload arguments"));
         };
-        if !matches!((has_lod, lod), (false, []) | (true, [Value::I32(0)])) {
-            return Err(host("unsupported Mesh index LOD"));
-        }
+        let level = match (has_lod, lod) {
+            (false, []) => 0,
+            (true, [Value::I32(n)]) if *n >= 0 => *n as usize,
+            _ => return Err(host("invalid Mesh index LOD")),
+        };
         let receiver = mono6::asset_receiver(&engine, vm, &owner, CLASS_MESH, raw)?;
         let id = engine.world()?.id(&receiver)?;
         let current = mesh(&engine, id)?;
+        if level >= current.lod_count() {
+            return Err(host("invalid Mesh index LOD"));
+        }
         let start = usize::try_from(start.as_i32()?).map_err(|_| host("invalid index start"))?;
         let count = usize::try_from(count.as_i32()?).map_err(|_| host("invalid index count"))?;
         let end = start
@@ -146,16 +149,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             1 => false,
             _ => return Err(host("invalid typed Mesh index format")),
         };
-        if current.script_access_disabled || count % 3 != 0 {
-            return Err(host("invalid or inaccessible CPU triangle data"));
+        if current.script_access_disabled {
+            return Err(host("inaccessible CPU index data"));
         }
         if whole {
-            if base != 0 || narrow {
+            if *topology != 0 || count % 3 != 0 || base != 0 || narrow {
                 return Err(host("whole-mesh upload requires original Int32 triangles"));
             }
         } else {
             let sub = usize::try_from(*sub).map_err(|_| host("invalid CPU Mesh submesh"))?;
-            modern_native_geometry::prepare_cpu_submesh(&engine, id, sub, count)?;
+            modern_native_geometry::prepare_cpu_submesh(&engine, id, sub, *topology, count)?;
         }
         let set = match &source {
             Source::Array if src.is_null() && end == 0 => Vec::new(),
@@ -173,7 +176,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                     ..
                 } = vm.heap.get(src.as_object()?)?
                 else {
-                    return Err(host("expected exact typed Mesh triangle array"));
+                    return Err(host("expected exact typed Mesh index array"));
                 };
                 if *element_type != int
                     || lengths.len() != 1
@@ -181,7 +184,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                     || end > elements.len()
                 {
                     return Err(host(
-                        "expected valid extent within the original typed Mesh triangle array",
+                        "expected valid extent within the original typed Mesh index array",
                     ));
                 }
                 ints(vm, src, start, count)?
@@ -195,16 +198,29 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 Ok(u32::from_le_bytes(row))
             })?,
         };
+        let part = SubMesh { topology: *topology, indices: set, base_vertex: base };
         if !whole {
             drop(current);
             return modern_native_geometry::publish_cpu_submesh(
-                &engine, id, *sub as usize, base, set, bounds,
-            ).map(|()| None);
+                &engine,
+                id,
+                *sub as usize,
+                part,
+                bounds,
+                level,
+            )
+            .map(|()| None);
         }
-        if current.index_format == 0 && set.iter().any(|&i| i > u32::from(u16::MAX)) {
+        if current.lods.is_some() {
+            drop(current);
+            modern_native_geometry::publish_cpu_submesh(&engine, id, 0, part, bounds, level)?;
+            update(&engine, id, |m| m.submeshes.truncate(1))?;
+            return buffers::repack_existing(&engine, id).map(|()| None);
+        }
+        if current.index_format == 0 && part.indices.iter().any(|&i| i > u32::from(u16::MAX)) {
             return Err(host("triangle index exceeds the Mesh UInt16 index format"));
         }
-        if set.iter().any(|&i| {
+        if part.indices.iter().any(|&i| {
             i.checked_add(base)
                 .is_none_or(|index| index as usize >= current.positions.len())
         }) {
@@ -213,13 +229,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             ));
         }
         drop(current);
-        let triangles = SubMesh {
-            topology: 0,
-            indices: set,
-            base_vertex: base,
-        };
         update(&engine, id, |mesh| {
-            mesh.submeshes = vec![triangles];
+            mesh.submeshes = vec![part];
             mesh.index_starts.clear();
             if bounds {
                 mesh.recalculate_bounds();
@@ -257,7 +268,7 @@ mod tests {
                 vm.load_assembly(&fs::read(scripting)?)?;
             }
         }
-        let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+        let e = session::empty_engine_for_target(&version, [320, 180], Some(super::super::modern_mono::test_target()?));
         bind::install(&mut vm, &e);
         let ty = vm.find_type(asm, MESH)?;
         let vector = vm.find_type(asm, "UnityEngine.Vector3")?;
@@ -304,6 +315,11 @@ mod tests {
         let data = idx(&mut vm, &[0, 1, 2, 1, 3, 2])?;
         let _indices = vm.root(data.as_object()?)?;
         write(&mut vm, data.clone()).context("original public whole-mesh triangle setter")?;
+        let getter = vm.find_method(asm, MESH, "get_triangles", 0)?;
+        let returned = vm.invoke(getter.clone(), std::slice::from_ref(&object))?
+            .context("original public whole-mesh triangle getter")?;
+        assert_ne!(returned, data);
+        assert_eq!(vm.array_values(&returned)?, vm.array_values(&data)?);
         assert_eq!(mesh(&e, id)?.submeshes.len(), 1);
         assert_eq!(mesh(&e, id)?.submeshes[0].indices, [0, 1, 2, 1, 3, 2]);
         assert_eq!(mesh(&e, id)?.positions, vertices);
@@ -373,6 +389,9 @@ mod tests {
 
         let lod0 = idx(&mut vm, &[2, 1, 0])?;
         write(&mut vm, lod0)?;
+        let replaced = vm.invoke(getter, std::slice::from_ref(&object))?
+            .context("whole-mesh replacement readback")?;
+        assert_eq!(vm.array_values(&replaced)?, [2, 1, 0].map(Value::I32));
         assert_eq!(mesh(&e, id)?.submeshes[0].indices, [2, 1, 0]);
         write(&mut vm, Value::Null)?;
         assert!(mesh(&e, id)?.submeshes[0].indices.is_empty());

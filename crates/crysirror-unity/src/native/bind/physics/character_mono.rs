@@ -236,7 +236,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         });
     }
 }
-fn control_settings(e: &Engine, id: i32) -> R<(bool, f32)> {
+pub(super) fn control_settings(e: &Engine, id: i32) -> R<(bool, f32)> {
     let w = e.world()?;
     let Kind::Component(c) = &w.obj(id)?.kind else {
         return Err(world::destroyed());

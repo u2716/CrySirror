@@ -5,7 +5,7 @@ use anyhow::Context;
 use std::{env, fs, path::PathBuf};
 
 #[test]
-#[ignore = "requires exact original recent Linux Mono Unity framework"]
+#[ignore = "requires original recent Linux or Windows Mono Unity framework"]
 fn original_mesh_vertex_descriptors_resize_and_reuse_typed_lists() -> anyhow::Result<()> {
     let v = env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = PathBuf::from(env::var_os("UNITY_FRAMEWORK_DIR").context("UNITY_FRAMEWORK_DIR")?);
@@ -21,10 +21,12 @@ fn original_mesh_vertex_descriptors_resize_and_reuse_typed_lists() -> anyhow::Re
         }
     }
     let core = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e0 = session::empty_engine_for_target(&v, [320, 180], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let e0 = session::empty_engine_for_target(&v, [320, 180], Some(wrong_target));
     bind::install(&mut vm, &e0);
     assert!(!vm.has_any_binding(MESH, SLOT, 2, true));
-    let e = session::empty_engine_for_target(&v, [320, 180], Some(24));
+    let e = session::empty_engine_for_target(&v, [320, 180], Some(target));
     bind::install(&mut vm, &e);
     assert!(vm.has_any_binding(MESH, SLOT, 2, true));
     let owner = vm.find_type(core, MESH)?;

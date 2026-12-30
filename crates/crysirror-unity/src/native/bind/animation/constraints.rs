@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Animation constraints (Position, Rotation, Scale, Parent, Aim, LookAt):
 //! properties and sources as serialized component state, evaluated each
-//! frame after animation and before LateUpdate.
+//! in the ConstraintManagerUpdate step (after LateUpdate by default).
 //!
 //! An active constraint blends its rest pose (local values, used at weight
 //! 0) towards the weighted average of its sources: positions plus a world
@@ -13,7 +13,7 @@
 use super::*;
 use crate::managed;
 use crate::native::math::{bool_arg, boolean, f32_arg};
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat3, Quat, Vec3};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -35,32 +35,37 @@ const OWNERS: [(&str, C); 6] = [
     ("UnityEngine.Animations.LookAtConstraint", C::LookAt),
 ];
 
-fn kinds() -> R<std::sync::MutexGuard<'static, HashMap<i32, Option<C>>>> {
-    static K: std::sync::OnceLock<std::sync::Mutex<HashMap<i32, Option<C>>>> = std::sync::OnceLock::new();
-    K.get_or_init(Default::default).lock().map_err(|_| host("constraint registry lock"))
+// Instance IDs and membership revisions can coincide across player sessions.
+#[derive(Default)]
+pub(super) struct Registry {
+    kinds: HashMap<crysirror_dotnet::clr::TypeHandle, Option<C>>,
+    cached: Option<(u64, Vec<(i32, C)>)>,
 }
 
 fn euler(v: Vec3) -> Quat {
     Quat::from_euler(EulerRot::YXZ, v.y.to_radians(), v.x.to_radians(), v.z.to_radians())
 }
 
-/// (transform, weight) of each source with a live transform.
-fn sources(e: &Engine, vm: &mut Runtime, id: i32) -> R<Vec<(i32, f32)>> {
+/// Keep each serialized index: a missing transform still owns its offset slot.
+fn sources(e: &Engine, vm: &mut Runtime, id: i32) -> R<Vec<(usize, i32, f32)>> {
     let (list, file) = props::with_fields(e, id, |f, file| (match props::field(f, "m_Sources") { Some(managed::Value::Array(v)) => v.clone(), _ => Vec::new() }, file))?;
     let mut out = Vec::new();
-    for s in list {
+    for (slot, s) in list.into_iter().enumerate() {
         let managed::Value::Struct(s) = s else { continue };
         let weight = props::num(props::field(&s, "weight")).unwrap_or(1.0) as f32;
         let tr = match props::field(&s, "sourceTransform") {
             Some(managed::Value::PPtr(p)) if p.file_id == props::INSTANCE_FILE => Some(p.path_id as i32),
             Some(managed::Value::PPtr(p)) if p.path_id != 0 => match file {
-                Some(file) => e.world()?.try_id(&crate::native::loader::load_pptr(e, vm, file, *p)?),
+                Some(file) => {
+                    let source = crate::native::loader::load_pptr(e, vm, file, *p)?;
+                    e.world()?.try_id(&source)
+                }
                 None => None,
             },
             _ => None,
         };
         if let Some(tr) = tr.filter(|t| e.world().is_ok_and(|w| w.tr(*t).is_ok())) {
-            out.push((tr, weight));
+            out.push((slot, tr, weight));
         }
     }
     Ok(out)
@@ -108,8 +113,32 @@ fn source_list(e: &Engine, id: i32) -> R<(Vec<managed::Value>, Option<usize>)> {
     props::with_fields(e, id, |f, file| (match props::field(f, "m_Sources") { Some(managed::Value::Array(v)) => v.clone(), _ => Vec::new() }, file))
 }
 
-fn store_sources(e: &Engine, id: i32, list: Vec<managed::Value>) -> R<()> {
-    props::update_fields(e, id, |f| props::set_field(f, "m_Sources", managed::Value::Array(list)))
+fn store_sources(e: &Engine, id: i32, kind: C, list: Vec<managed::Value>, removed: Option<usize>) -> R<()> {
+    props::update_fields(e, id, |fields| {
+        if kind == C::Parent {
+            for key in ["m_TranslationOffsets", "m_RotationOffsets"] {
+                let mut values = match props::field(fields, key) {
+                    Some(managed::Value::Array(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                if let Some(i) = removed.filter(|i| *i < values.len()) {
+                    values.remove(i);
+                }
+                values.resize_with(list.len(), || managed::Value::Floats(vec![0.; 3]));
+                props::set_field(fields, key, managed::Value::Array(values));
+            }
+        }
+        props::set_field(fields, "m_Sources", managed::Value::Array(list))
+    })
+}
+
+fn masked_rotation(axes: [bool; 3], new: Quat, old: Quat) -> Quat {
+    if axes == [true; 3] { return new; }
+    if axes == [false; 3] { return old; }
+    let (ny, nx, nz) = new.to_euler(EulerRot::YXZ);
+    let (oy, ox, oz) = old.to_euler(EulerRot::YXZ);
+    let xyz = pick(axes, Vec3::new(nx, ny, nz), Vec3::new(ox, oy, oz));
+    Quat::from_euler(EulerRot::YXZ, xyz.y, xyz.x, xyz.z)
 }
 
 /// Per-axis flags (x, y, z) of `prefix` (m_AffectTranslation…).
@@ -146,7 +175,7 @@ fn evaluate_one(e: &Engine, vm: &mut Runtime, id: i32, kind: C) -> R<()> {
     }
     let weight = props::get_num(e, id, "m_Weight", 1.0)?.clamp(0.0, 1.0) as f32;
     let sources = sources(e, vm, id)?;
-    let total: f32 = sources.iter().map(|s| s.1.max(0.0)).sum();
+    let total: f32 = sources.iter().map(|s| s.2.max(0.0)).sum();
     if total <= 0.0 {
         return Ok(());
     }
@@ -162,7 +191,7 @@ fn evaluate_one(e: &Engine, vm: &mut Runtime, id: i32, kind: C) -> R<()> {
     let mut position = Vec3::ZERO;
     let mut scale = Vec3::ZERO;
     let mut rotation = glam::Vec4::ZERO;
-    for &(t, wgt) in &sources {
+    for &(_, t, wgt) in &sources {
         let k = wgt.max(0.0) / total;
         let (p, q, s) = pose(t)?;
         position += p * k;
@@ -172,20 +201,22 @@ fn evaluate_one(e: &Engine, vm: &mut Runtime, id: i32, kind: C) -> R<()> {
     }
     let average_rotation = Quat::from_vec4(rotation).normalize();
     let (own_p, own_q, _) = pose(tr)?;
-    let parent_rot = parent.to_scale_rotation_translation().1;
+    // A rotated child below a nonuniformly scaled parent may be sheared.
+    // Resolve rotations from Transform quaternions rather than decomposing
+    // that matrix. Keep the matrix for position offsets.
+    let rest_rotation = |angles: Vec3| e.world()?.rotation_from_local(tr, euler(angles));
     let v3 = |path: &str, d: [f32; 3]| -> R<Vec3> { let f = props::get_floats(e, id, path, &d)?; Ok(Vec3::new(f[0], f[1], f[2])) };
-    let w = e.world()?;
+    // props reads the component through the same non-reentrant world lock.
+    // Acquire it only for the final pose writes below.
     match kind {
         C::Position => {
             let rest = parent.transform_point3(v3("m_TranslationAtRest", [0.0; 3])?);
             let target = position + v3("m_TranslationOffset", [0.0; 3])?;
-            drop(w);
             let a = axes(e, id, "m_AffectTranslation")?;
             e.world()?.set_world_position(tr, pick(a, rest.lerp(target, weight), own_p))?;
         }
         C::Rotation | C::Aim | C::LookAt => {
-            let rest = parent_rot * euler(v3("m_RotationAtRest", [0.0; 3])?);
-            drop(w);
+            let rest = rest_rotation(v3("m_RotationAtRest", [0.0; 3])?)?;
             let target = match kind {
                 C::Rotation => average_rotation * euler(v3("m_RotationOffset", [0.0; 3])?),
                 C::Aim => {
@@ -213,48 +244,48 @@ fn evaluate_one(e: &Engine, vm: &mut Runtime, id: i32, kind: C) -> R<()> {
             };
             let q = rest.slerp(target, weight);
             let a = axes(e, id, "m_AffectRotation")?;
-            let q = if a == [true; 3] {
-                q
-            } else {
-                let (ny, nx, nz) = q.to_euler(EulerRot::YXZ);
-                let (oy, ox, oz) = own_q.to_euler(EulerRot::YXZ);
-                Quat::from_euler(EulerRot::YXZ, if a[1] { ny } else { oy }, if a[0] { nx } else { ox }, if a[2] { nz } else { oz })
-            };
-            e.world()?.set_world_rotation(tr, q)?;
+            e.world()?.set_world_rotation(tr, masked_rotation(a, q, own_q))?;
         }
         C::Scale => {
             let rest = v3("m_ScaleAtRest", [1.0; 3])?;
             let target = scale * v3("m_ScaleOffset", [1.0; 3])?;
-            // World scale back to local through the parent's scale.
-            let parent_scale = parent.to_scale_rotation_translation().0;
-            let local = rest.lerp(target / parent_scale.max(Vec3::splat(1e-6)), weight);
-            drop(w);
+            // Invert the same projection that Transform.lossyScale uses.
+            // This also keeps mirrored axes signed and singular axes finite.
+            let projected = {
+                let w = e.world()?;
+                let basis = Mat3::from_mat4(parent) * Mat3::from_quat(w.tr(tr)?.rotation);
+                crate::native::world::World::projected_scale(own_q, basis)
+            };
+            let inv = crate::native::world::World::inverse_scale_axes(projected);
+            let local = rest.lerp(target * inv, weight);
             let a = axes(e, id, "m_AffectScaling")?;
-            let own = e.world()?.tr(tr)?.scale;
             let mut w = e.world()?;
+            let own = w.tr(tr)?.scale;
             w.tr_mut(tr)?.scale = pick(a, local, own);
-            w.mark_changed(tr);
+            w.mark_scale_changed(tr);
         }
         C::Parent => {
-            drop(w);
             let translations = props::with_fields(e, id, |f, _| match props::field(f, "m_TranslationOffsets") { Some(managed::Value::Array(v)) => v.iter().map(|x| props::floats(Some(x), 3).map_or(Vec3::ZERO, |c| Vec3::new(c[0], c[1], c[2]))).collect(), _ => Vec::new() })?;
             let rotations = props::with_fields(e, id, |f, _| match props::field(f, "m_RotationOffsets") { Some(managed::Value::Array(v)) => v.iter().map(|x| props::floats(Some(x), 3).map_or(Vec3::ZERO, |c| Vec3::new(c[0], c[1], c[2]))).collect::<Vec<_>>(), _ => Vec::new() })?;
             let mut p = Vec3::ZERO;
             let mut r = glam::Vec4::ZERO;
-            for (i, &(t, wgt)) in sources.iter().enumerate() {
+            for &(i, t, wgt) in &sources {
                 let k = wgt.max(0.0) / total;
-                let m = e.world()?.world_matrix(t)?;
-                let offset = Mat4::from_rotation_translation(euler(rotations.get(i).copied().unwrap_or(Vec3::ZERO)), translations.get(i).copied().unwrap_or(Vec3::ZERO));
-                let (_, q, pos) = (m * offset).to_scale_rotation_translation();
+                let w = e.world()?;
+                let offset = translations.get(i).copied().unwrap_or(Vec3::ZERO);
+                let pos = w.world_matrix(t)?.transform_point3(offset);
+                let rotation = euler(rotations.get(i).copied().unwrap_or(Vec3::ZERO));
+                let q = w.world_rotation(t)? * rotation;
                 p += pos * k;
                 let q4 = glam::Vec4::from(q);
                 r += if r.dot(q4) < 0.0 { -q4 } else { q4 } * k;
             }
             let rest_p = parent.transform_point3(v3("m_TranslationAtRest", [0.0; 3])?);
-            let rest_q = parent_rot * euler(v3("m_RotationAtRest", [0.0; 3])?);
+            let rest_q = rest_rotation(v3("m_RotationAtRest", [0.0; 3])?)?;
             let at = axes(e, id, "m_AffectTranslation")?;
             let new_p = pick(at, rest_p.lerp(p, weight), own_p);
-            let new_q = rest_q.slerp(Quat::from_vec4(r).normalize(), weight);
+            let ar = axes(e, id, "m_AffectRotation")?;
+            let new_q = masked_rotation(ar, rest_q.slerp(Quat::from_vec4(r).normalize(), weight), own_q);
             let mut w = e.world()?;
             w.set_world_position(tr, new_p)?;
             w.set_world_rotation(tr, new_q)?;
@@ -265,35 +296,29 @@ fn evaluate_one(e: &Engine, vm: &mut Runtime, id: i32, kind: C) -> R<()> {
 
 /// Constraint components by world membership revision: the list is
 /// rebuilt only when objects were added or removed.
-fn live(e: &Engine, vm: &mut Runtime) -> R<Vec<(i32, C)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, Vec<(i32, C)>)>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let membership = e.world()?.membership;
-    if let Ok(c) = cache.lock()
-        && c.0 == membership
+fn live(e: &Engine, vm: &Runtime) -> R<Vec<(i32, C)>> {
+    let w = e.world()?;
+    let mut animators = e.animators()?;
+    let registry = &mut animators.constraints;
+    if let Some((membership, ids)) = &registry.cached
+        && *membership == w.membership
     {
-        return Ok(c.1.clone());
+        return Ok(ids.clone());
     }
-    let candidates: Vec<(i32, crysirror_dotnet::clr::TypeHandle)> = {
-        let w = e.world()?;
-        let known = kinds()?;
-        w.order.iter().filter_map(|&i| {
-            let o = w.objects.get(&i)?;
-            if known.get(&i).is_some_and(Option::is_none) || !matches!(o.kind, Kind::Component(_) | Kind::Script(_)) {
-                return None;
-            }
-            Some((i, o.ty.clone()))
-        }).collect()
-    };
     let mut out = Vec::new();
-    for (id, ty) in candidates {
-        let known = kinds()?.get(&id).copied();
-        let kind = match known {
-            Some(k) => k,
+    for &id in &w.order {
+        let Some(o) = w.objects.get(&id) else { continue };
+        if !matches!(o.kind, Kind::Component(_) | Kind::Script(_)) {
+            continue;
+        }
+        // type_name only reads metadata. Release both guards before resolving
+        // any sources, which can in turn load objects into this world.
+        let kind = match registry.kinds.get(&o.ty) {
+            Some(k) => *k,
             None => {
-                let name = vm.type_name(&ty)?;
+                let name = vm.type_name(&o.ty)?;
                 let k = OWNERS.iter().find(|(n, _)| *n == name).map(|(_, k)| *k);
-                kinds()?.insert(id, k);
+                registry.kinds.insert(o.ty.clone(), k);
                 k
             }
         };
@@ -301,16 +326,25 @@ fn live(e: &Engine, vm: &mut Runtime) -> R<Vec<(i32, C)>> {
             out.push((id, kind));
         }
     }
-    if let Ok(mut c) = cache.lock() {
-        *c = (membership, out.clone());
-    }
+    registry.cached = Some((w.membership, out.clone()));
     Ok(out)
 }
 
-/// Evaluate every live constraint (after animation, before LateUpdate).
-pub(super) fn evaluate(e: &Engine, vm: &mut Runtime) -> R<()> {
+/// Both the experimental (2018.1–2019.2) and stable player loops have a
+/// separate PreLateUpdate.ConstraintManagerUpdate system.
+pub(crate) fn evaluate(e: &Engine, vm: &mut Runtime) -> R<()> {
+    if !e.since(2018, 1) {
+        return Ok(());
+    }
     for (id, kind) in live(e, vm)? {
-        let active = { let w = e.world()?; w.objects.contains_key(&id) && w.owner(id).is_ok_and(|g| w.active_in_hierarchy(g)) };
+        let active = {
+            let w = e.world()?;
+            w.objects.get(&id).is_some_and(|o| match &o.kind {
+                Kind::Component(c) => c.enabled,
+                Kind::Script(s) => s.enabled,
+                _ => false,
+            }) && w.owner(id).is_ok_and(|g| w.active_in_hierarchy(g))
+        };
         if active {
             evaluate_one(e, vm, id, kind)?;
         }
@@ -326,7 +360,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             if e.world()?.try_id(&a[0]).is_none() {
                 return Err(host(format!("{owner} must be added with AddComponent")));
             }
-            kinds()?.insert(e.world()?.id(&a[0])?, Some(kind));
             Ok(None)
         });
         props::table(vm, e, owner, &[
@@ -355,31 +388,31 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             }
             Ok(None)
         });
-        on(vm, e, owner, &["SetSourcesInternal"], 2, true, |e, vm, a| {
+        on(vm, e, owner, &["SetSourcesInternal"], 2, true, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
             let items = if a[1].is_null() { Vec::new() } else { vm.list_values(a[1].as_object()?)? };
             let list = items.iter().map(|v| read_source(e, vm, v)).collect::<R<Vec<_>>>()?;
-            store_sources(e, id, list)?;
+            store_sources(e, id, kind, list, None)?;
             Ok(None)
         });
-        on(vm, e, owner, &["AddSource_Injected"], 1, false, |e, vm, a| {
+        on(vm, e, owner, &["AddSource_Injected"], 1, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
             let s = read_source(e, vm, &a[1])?;
             let (mut list, _) = source_list(e, id)?;
             list.push(s);
             let n = list.len() as i32 - 1;
-            store_sources(e, id, list)?;
+            store_sources(e, id, kind, list, None)?;
             Ok(Some(Value::I32(n)))
         });
-        on(vm, e, owner, &["SetSourceInternal_Injected"], 2, false, |e, vm, a| {
+        on(vm, e, owner, &["SetSourceInternal_Injected"], 2, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
             let s = read_source(e, vm, &a[2])?;
             let (mut list, _) = source_list(e, id)?;
             *list.get_mut(a[1].as_i32()? as usize).ok_or_else(|| host("constraint source index out of range"))? = s;
-            store_sources(e, id, list)?;
+            store_sources(e, id, kind, list, None)?;
             Ok(None)
         });
-        on(vm, e, owner, &["RemoveSourceInternal"], 1, false, |e, _, a| {
+        on(vm, e, owner, &["RemoveSourceInternal"], 1, false, move |e, _, a| {
             let id = e.world()?.id(&a[0])?;
             let (mut list, _) = source_list(e, id)?;
             let i = a[1].as_i32()? as usize;
@@ -387,7 +420,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 return Err(host("constraint source index out of range"));
             }
             list.remove(i);
-            store_sources(e, id, list)?;
+            store_sources(e, id, kind, list, Some(i))?;
             Ok(None)
         });
     }
@@ -466,6 +499,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         on(vm, e, PAC, &[set_one], 2, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
             let i = a[1].as_i32()? as usize;
+            if i >= source_list(e, id)?.0.len() {
+                return Err(host("constraint offset index out of range"));
+            }
             let v = e.layouts.vec3(vm, &a[2])?;
             props::update_fields(e, id, |f| {
                 let mut list = match props::field(f, field) { Some(managed::Value::Array(v)) => v.clone(), _ => Vec::new() };
@@ -484,6 +520,208 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::{bind::{core, playerloop}, lifecycle, session};
+
+    fn setup() -> anyhow::Result<(Shared, Runtime, i32)> {
+        let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+        let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+        let mut vm = Runtime::with_game_config(Default::default());
+        for name in ["UnityEngine.CoreModule.dll", "UnityEngine.AnimationModule.dll"] {
+            vm.load_assembly(&std::fs::read(dir.join(name))?)?;
+        }
+        let e = session::empty_engine(&version, [64, 64]);
+        crate::native::bind::install(&mut vm, &e);
+        let scene = e.world()?.new_scene("Constraints", "Constraints.unity", 0);
+        e.world()?.active_scene = scene;
+        let go = core::create_game_object(&e, &mut vm, None, "source", false)?;
+        let source = e.world()?.transform_of(go)?;
+        Ok((e, vm, source))
+    }
+
+    fn attach(e: &Engine, vm: &mut Runtime, source: i32, kind: C) -> R<(i32, i32)> {
+        let name = OWNERS.iter().find(|(_, k)| *k == kind).unwrap().0;
+        let ty = e.managed_type(vm, name)?;
+        let go = core::create_game_object(e, vm, None, "target", false)?;
+        let id = core::add_component(e, vm, go, &ty)?;
+        store_sources(e, id, kind, vec![source_value(e, Some(source), 1.)?], None)?;
+        Ok((id, e.world()?.transform_of(go)?))
+    }
+
+    #[test]
+    #[ignore = "set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to an original Mono player"]
+    fn constraint_poses_apply_in_default_lifecycle_without_reentrant_world_lock() -> anyhow::Result<()> {
+        let (e, mut vm, source) = setup()?;
+        let mut targets = Vec::new();
+        for (_, kind) in OWNERS {
+            let (_, tr) = attach(&e, &mut vm, source, kind)?;
+            targets.push((kind, tr));
+        }
+        let p = Vec3::X * 4.;
+        let q = Quat::from_rotation_y(0.6);
+        let s = Vec3::new(2., 3., 4.);
+        {
+            let mut w = e.world()?;
+            w.set_world_position(source, p)?;
+            w.set_world_rotation(source, q)?;
+            w.tr_mut(source)?.scale = s;
+            w.mark_scale_changed(source);
+        }
+        super::super::frame(&e, &mut vm)?;
+        for &(_, tr) in &targets {
+            let w = e.world()?;
+            assert_eq!(w.world_position(tr)?, Vec3::ZERO);
+            assert_eq!(w.world_rotation(tr)?, Quat::IDENTITY);
+            assert_eq!(w.tr(tr)?.scale, Vec3::ONE);
+        }
+        lifecycle::frame(&e, &mut vm)?;
+        let w = e.world()?;
+        for (kind, tr) in targets {
+            let position = if matches!(kind, C::Position | C::Parent) { p } else { Vec3::ZERO };
+            let forward = match kind {
+                C::Rotation | C::Parent => q * Vec3::Z,
+                C::Aim | C::LookAt => Vec3::X,
+                _ => Vec3::Z,
+            };
+            let scale = if kind == C::Scale { s } else { Vec3::ONE };
+            assert!(w.world_position(tr)?.abs_diff_eq(position, 1e-5), "{kind:?}");
+            assert!((w.world_rotation(tr)? * Vec3::Z).abs_diff_eq(forward, 1e-5), "{kind:?}");
+            assert!(w.tr(tr)?.scale.abs_diff_eq(scale, 1e-5), "{kind:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to an original Mono player"]
+    fn constraint_pose_respects_mirrored_and_sheared_parent_frames() -> anyhow::Result<()> {
+        let (e, mut vm, source) = setup()?;
+        let (_, child) = attach(&e, &mut vm, source, C::Parent)?;
+        let (_, scaled) = attach(&e, &mut vm, source, C::Scale)?;
+        let pivot = core::create_game_object(&e, &mut vm, None, "rotated", false)?;
+        let pivot = e.world()?.transform_of(pivot)?;
+        let ancestor = core::create_game_object(&e, &mut vm, None, "ancestor", false)?;
+        let ancestor = e.world()?.transform_of(ancestor)?;
+        {
+            let mut w = e.world()?;
+            w.tr_mut(ancestor)?.scale = Vec3::new(-3., 1.4, 2.);
+            w.mark_scale_changed(ancestor);
+            w.set_parent(pivot, Some(ancestor), false)?;
+            w.set_local_rotation(pivot, Quat::from_rotation_z(0.63))?;
+            w.set_parent(source, Some(pivot), false)?;
+            w.set_local_position(source, Vec3::new(0.3,-1.,0.4))?;
+            w.set_local_rotation(source, Quat::from_rotation_y(0.42))?;
+            w.set_parent(scaled, Some(pivot), false)?;
+            w.set_local_rotation(scaled, Quat::from_rotation_x(-0.58))?;
+        }
+        lifecycle::frame(&e, &mut vm)?;
+        let w = e.world()?;
+        assert!(w.world_rotation(child)?.dot(w.world_rotation(source)?).abs() > 0.99999);
+        assert!(w.world_position(child)?.abs_diff_eq(w.world_position(source)?, 1e-5));
+        assert!(w.lossy_scale(scaled)?.abs_diff_eq(w.lossy_scale(source)?, 1e-5));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to an original Mono player"]
+    fn constraint_pose_parent_masks_and_offsets_follow_source_slots() -> anyhow::Result<()> {
+        let (e, mut vm, source) = setup()?;
+        let (id, target) = attach(&e, &mut vm, source, C::Parent)?;
+        let owner = "UnityEngine.Animations.ParentConstraint";
+        let asm = e.managed_type(&vm, owner)?.assembly;
+        let this = e.world()?.wrapper(id)?;
+        let call = |vm: &mut Runtime, method: &str, args: &[Value]| -> anyhow::Result<_> {
+            let m = vm.find_method(asm, owner, method, args.len())?;
+            let mut params = vec![this.clone()];
+            params.extend_from_slice(args);
+            Ok(vm.invoke(m, &params)?)
+        };
+        // A null first source cannot contribute, but still owns offset 0.
+        store_sources(&e, id, C::Parent, vec![
+            source_value(&e, None, 1.)?, source_value(&e, Some(source), 1.)?
+        ], None)?;
+        for (slot, offset) in [(0, Vec3::X * 7.), (1, Vec3::Y * 3.)] {
+            let value = e.layouts.new_vec3(&mut vm, offset)?;
+            call(&mut vm, "SetTranslationOffset", &[Value::I32(slot), value])?;
+        }
+        let base = Quat::from_rotation_z(0.4);
+        let yaw = Quat::from_rotation_y(0.65);
+        e.world()?.set_world_rotation(target, base)?;
+        e.world()?.set_world_rotation(source, yaw)?;
+        call(&mut vm, "set_rotationAxis", &[Value::I32(2)])?;
+        for count in [2, 1] {
+            lifecycle::frame(&e, &mut vm)?;
+            assert_eq!(source_list(&e, id)?.0.len(), count);
+            let p = e.world()?.world_position(target)?;
+            let q = e.world()?.world_rotation(target)?;
+            assert!(p.abs_diff_eq(Vec3::Y * 3., 1e-5), "{p:?}");
+            assert!(q.dot(yaw * base).abs() > 0.99999, "{q:?}");
+            if count == 2 {
+                call(&mut vm, "RemoveSource", &[Value::I32(0)])?;
+                let v = call(&mut vm, "GetTranslationOffset", &[Value::I32(0)])?.unwrap();
+                assert!(e.layouts.vec3(&mut vm, &v)?.abs_diff_eq(Vec3::Y * 3., 1e-5));
+            }
+        }
+        call(&mut vm, "set_rotationAxis", &[Value::I32(0)])?;
+        e.world()?.set_world_rotation(target, base)?;
+        lifecycle::frame(&e, &mut vm)?;
+        assert!(e.world()?.world_rotation(target)?.dot(base).abs() > 0.99999);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to an original Mono player"]
+    fn constraint_pose_follows_player_loop_phase_and_delegate() -> anyhow::Result<()> {
+        const LATE: &str = "ScriptRunBehaviourLateUpdate";
+        const SOLVE: &str = "ConstraintManagerUpdate";
+        let (e, mut vm, source) = setup()?;
+        let (id, target) = attach(&e, &mut vm, source, C::Position)?;
+        let entry = |name: &str, children: i32| playerloop::Entry {
+            name: name.into(), ty: None, delegate: None, update_fn: 1, condition_fn: 0, children,
+        };
+        // A foreign late callback observes the pose and changes the source.
+        // Moving the native step relative to it must change the result.
+        for (order, replace, observed, result) in [
+            (vec![LATE, SOLVE], false, 0., 7.),
+            (vec![SOLVE, LATE], false, 4., 4.),
+            (vec![LATE, SOLVE], true, 0., 0.),
+            (vec![LATE], false, 0., 0.),
+        ] {
+            e.world()?.set_world_position(target, Vec3::ZERO)?;
+            e.world()?.set_world_position(source, Vec3::X * 4.)?;
+            let n = order.len() as i32;
+            let mut entries = vec![entry("", n + 1), entry("PreLateUpdate", n)];
+            entries.extend(order.iter().map(|name| entry(name, 0)));
+            let mut seen = None;
+            playerloop::run_entries(&e, &mut vm, &entries, &mut |index, _| {
+                match entries[index].name.as_str() {
+                    LATE => {
+                        seen = Some(e.world()?.world_position(target)?.x);
+                        e.world()?.set_world_position(source, Vec3::X * 7.)?;
+                        Ok(true)
+                    }
+                    SOLVE => Ok(replace),
+                    _ => Ok(false),
+                }
+            })?;
+            assert_eq!(seen, Some(observed));
+            assert_eq!(e.world()?.world_position(target)?, Vec3::X * result);
+        }
+        // A loop with animation and late scripts but no constraint step
+        // must not run either an implicit solve or a default-loop fallback.
+        e.player_loop()?.custom = Some(vec![
+            entry("", 3), entry("PreLateUpdate", 2),
+            entry("DirectorUpdateAnimationBegin", 0), entry(LATE, 0),
+        ]);
+        lifecycle::frame(&e, &mut vm)?;
+        assert_eq!(e.world()?.world_position(target)?, Vec3::ZERO);
+        e.player_loop()?.custom = Some(vec![entry("", 2), entry("PreLateUpdate", 1), entry(SOLVE, 0)]);
+        core::set_behaviour_enabled(&e, &mut vm, id, false, false)?;
+        lifecycle::frame(&e, &mut vm)?;
+        assert_eq!(e.world()?.world_position(target)?, Vec3::ZERO);
+        core::set_behaviour_enabled(&e, &mut vm, id, true, false)?;
+        lifecycle::frame(&e, &mut vm)?;
+        assert_eq!(e.world()?.world_position(target)?, Vec3::X * 7.);
+        Ok(())
+    }
 
     #[test]
     fn aim_rotation_points_the_aim_axis_and_keeps_up() {

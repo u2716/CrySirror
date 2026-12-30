@@ -2,6 +2,7 @@
 //! Shared desktop runtime. Native engine adapters are registered explicitly.
 #![forbid(unsafe_code)]
 pub mod assets;
+pub mod classic;
 pub mod csv;
 pub mod frame;
 pub mod layer_presenter;
@@ -11,6 +12,7 @@ pub mod model;
 #[cfg(target_os = "macos")]
 pub mod monotonic_time;
 pub mod physics;
+mod pose_crossings;
 pub mod runtime;
 pub mod script;
 pub mod structured_text;

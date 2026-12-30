@@ -11,11 +11,50 @@ const BOOL: &str = "System.Boolean";
 const WRAPPER: &str = "UnityEngine.Bindings.BlittableArrayWrapper&";
 const SPAN: &str = "UnityEngine.Bindings.ManagedSpanWrapper&";
 
-pub(super) fn rows(data: &MeshData, requested: i32, apply: bool, triangles: bool) -> R<Vec<i32>> {
+/// UnityPlayer Linux 6000.7, 0x2e9bea0. Both 16- and 32-bit paths emit
+/// (0,1,2),(0,2,3). The renderer uses a cyclic rotation of the latter,
+/// equivalent for rasterization but observable when reading the array.
+pub(super) fn faces<'a>(
+    s: &super::SubMesh,
+    indices: &'a [u32],
+) -> R<impl ExactSizeIterator<Item = [u32; 3]> + 'a> {
+    let quad = s.topology == 2;
+    let faces = s.triangles_in(indices)
+        .ok_or_else(|| host("invalid Mesh face topology or index count"))?;
+    Ok(faces.enumerate().map(move |(i, mut face)| {
+        if quad && i % 2 == 1 {
+            face.rotate_right(1);
+        }
+        face
+    }))
+}
+
+pub(super) fn triangle_count(s: &super::SubMesh, indices: &[u32]) -> R<usize> {
+    if matches!(s.topology, 3..=5) {
+        return Ok(0);
+    }
+    let count = faces(s, indices)?.len();
+    if count > crate::MAX_OBJECTS / 3 {
+        return Err(host("Mesh triangle output exceeds budget"));
+    }
+    Ok(count)
+}
+
+pub(super) fn rows(
+    e: &crate::native::Engine,
+    data: &MeshData,
+    requested: i32,
+    apply: bool,
+    triangles: bool,
+    level: i32,
+) -> R<Vec<i32>> {
     if data.script_access_disabled {
         return Err(host("Mesh index readback is not CPU-accessible"));
     }
     let mut out = Vec::new();
+    if requested == 0 && data.submeshes.is_empty() {
+        return Ok(out);
+    }
     let slices = if requested == -1 && apply && triangles {
         data.submeshes.as_slice()
     } else {
@@ -26,20 +65,31 @@ pub(super) fn rows(data: &MeshData, requested: i32, apply: bool, triangles: bool
             .ok_or_else(|| host("Mesh submesh index out of range"))?;
         std::slice::from_ref(slice)
     };
-    for s in slices {
-        if triangles && (s.topology != 0 || s.indices.len() % 3 != 0) {
-            return Err(host(
-                "Mesh triangle readback requires CPU triangle topology",
-            ));
-        }
+    for (offset, s) in slices.iter().enumerate() {
+        let sub = requested.max(0) as usize + offset;
+        let indices = if level < 0 {
+            &s.indices[..]
+        } else {
+            data.lod_indices(sub, level as usize)
+                .ok_or_else(|| host("invalid Mesh LOD range"))?
+        };
+        let count = if triangles {
+            if matches!(s.topology, 3..=5) {
+                e.warn("Failed getting triangles. Submesh topology is lines or points.");
+                continue;
+            }
+            triangle_count(s, indices)? * 3
+        } else {
+            indices.len()
+        };
         if out
             .len()
-            .checked_add(s.indices.len())
+            .checked_add(count)
             .is_none_or(|n| n > crate::MAX_OBJECTS)
         {
             return Err(host("Mesh index output exceeds budget"));
         }
-        for &raw in &s.indices {
+        let append = |raw: u32| -> R<()> {
             let absolute = raw
                 .checked_add(s.base_vertex)
                 .filter(|i| (*i as usize) < data.positions.len())
@@ -47,6 +97,12 @@ pub(super) fn rows(data: &MeshData, requested: i32, apply: bool, triangles: bool
             let value = i32::try_from(if apply { absolute } else { raw })
                 .map_err(|_| host("Mesh index outside Int32 range"))?;
             out.push(value);
+            Ok(())
+        };
+        if triangles {
+            faces(s, indices)?.flatten().try_for_each(append)?;
+        } else {
+            indices.iter().copied().try_for_each(append)?;
         }
     }
     Ok(out)
@@ -102,9 +158,7 @@ fn copy_existing(
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared, capsule: Option<&ArrayCapsule>) {
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     let Ok(owner) = vm.find_type(asm, MESH) else {
@@ -170,7 +224,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, capsule: Option<&ArrayCapsul
                     continue;
                 };
                 let pin = Pin::for_version(v);
-                if vm.type_name(&ty).ok().as_deref() != Some(pin.type_name()) {
+                if vm.type_name(&ty).ok().as_deref() != Some(pin.type_name())
+                    || (e.build_target == Some(19) && !capsule.is_some_and(|c| c.ty == ty))
+                {
                     continue;
                 }
                 types.push(out.clone());
@@ -242,13 +298,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, capsule: Option<&ArrayCapsul
             } else {
                 (false, tail)
             };
-            let tail = if has_lod {
-                let [Value::I32(0), rest @ ..] = tail else {
-                    return Err(host("only the verified base Mesh LOD is supported"));
+            let (tail, level) = if has_lod {
+                let [Value::I32(level), rest @ ..] = tail else {
+                    return Err(host("missing Mesh LOD"));
                 };
-                rest
+                (rest, *level)
             } else {
-                tail
+                (tail, 0)
             };
             if let Route::Count = route {
                 if !tail.is_empty() {
@@ -257,13 +313,14 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, capsule: Option<&ArrayCapsul
                 let s = usize::try_from(*submesh)
                     .ok()
                     .and_then(|i| data.submeshes.get(i))
-                    .filter(|s| {
-                        s.topology == 0
-                            && s.indices.len() % 3 == 0
-                            && s.indices.len() <= crate::MAX_OBJECTS
-                    })
-                    .ok_or_else(|| host("triangle count requires a configured triangle submesh"))?;
-                return Ok(Some(Value::I32((s.indices.len() / 3) as i32)));
+                    .ok_or_else(|| host("triangle count requires a configured submesh"))?;
+                let indices = if level < 0 {
+                    &s.indices[..]
+                } else {
+                    data.lod_indices(*submesh as usize, level as usize)
+                        .ok_or_else(|| host("invalid Mesh LOD"))?
+                };
+                return Ok(Some(Value::I32(triangle_count(s, indices)? as i32)));
             }
             if *submesh < 0 {
                 return Err(host("a concrete Mesh submesh is required"));
@@ -275,7 +332,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared, capsule: Option<&ArrayCapsul
                     ..
                 }
             );
-            let values = rows(&data, *submesh, apply, tris)?;
+            let values = rows(&e, &data, *submesh, apply, tris, level)?;
             match (&route, tail, out) {
                 (Route::Array, [], None) => {
                     let int = vm.builtin("System.Int32");

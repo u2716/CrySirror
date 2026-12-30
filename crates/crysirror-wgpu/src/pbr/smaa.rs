@@ -7,13 +7,14 @@ pub(super) struct Smaa {
     pub size: [u32; 2],
     pub quality: u8,
     pub color: wgpu::TextureView,
+    pub hdr_src: Option<wgpu::TextureView>,
     edges: wgpu::TextureView,
     weights: wgpu::TextureView,
     stages: [(wgpu::RenderPipeline, wgpu::BindGroup); 3],
 }
 
 impl Smaa {
-    pub fn new(gpu: &Gpu, output: wgpu::TextureFormat, size: [u32; 2], quality: u8) -> Self {
+    pub fn new(gpu: &Gpu, output: wgpu::TextureFormat, size: [u32; 2], quality: u8, hdr_src: Option<&wgpu::TextureView>) -> Self {
         let d = &gpu.device;
         let desc = |label, format, extent: [u32; 2]| wgpu::TextureDescriptor {
             label: Some(label),
@@ -33,7 +34,14 @@ impl Smaa {
             d.create_texture(&desc(label, format, size))
                 .create_view(&Default::default())
         };
-        let color = view("SMAA tonemapped", output);
+        // In the HDR path the caller supplies the input and color is the
+        // destination. The display path uses color as the tonemap output.
+        let output = if hdr_src.is_some() { super::HDR } else { output };
+        let mut color_desc = desc("SMAA color", output, size);
+        if hdr_src.is_some() {
+            color_desc.usage |= super::hdr_probe::copy_usage();
+        }
+        let color = d.create_texture(&color_desc).create_view(&Default::default());
         let edges = view("SMAA edges", wgpu::TextureFormat::Rg8Unorm);
         let weights = view("SMAA weights", wgpu::TextureFormat::Rgba8Unorm);
         let table = d
@@ -95,7 +103,7 @@ impl Smaa {
                     resource: wgpu::BindingResource::TextureView(if pass {
                         &edges
                     } else {
-                        &color
+                        hdr_src.unwrap_or(&color)
                     }),
                 },
                 wgpu::BindGroupEntry {
@@ -129,11 +137,33 @@ impl Smaa {
             size,
             quality,
             color,
+            hdr_src: hdr_src.cloned(),
             edges,
             weights,
             stages,
         }
     }
+    // Camera composition and distortion may switch the HDR source between
+    // frames. Rebind only the two readers without rebuilding the pipelines.
+    pub fn rebind(&mut self, device: &wgpu::Device, input: &wgpu::TextureView) {
+        if self.hdr_src.as_ref() == Some(input) {
+            return;
+        }
+        let entries = [
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.weights) },
+        ];
+        for (stage, count) in [(0, 1), (2, 2)] {
+            let (pipe, group) = &mut self.stages[stage];
+            *group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SMAA HDR input"),
+                layout: &pipe.get_bind_group_layout(0),
+                entries: &entries[..count],
+            });
+        }
+        self.hdr_src = Some(input.clone());
+    }
+
     pub fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -149,7 +179,7 @@ impl Smaa {
                     view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: if i == 2 {
+                        load: if i == 2 && self.hdr_src.is_none() {
                             wgpu::LoadOp::Load
                         } else {
                             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)

@@ -117,7 +117,26 @@ pub struct ReflectionProbeSpec {
     /// Box-projected (true) or infinitely distant (false) reflections.
     #[serde(default = "probe_parallax")]
     pub parallax: bool,
+    /// Omit for a centered, axis-aligned capture visible to every layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub influence: Option<ReflectionInfluence>,
 }
+
+/// Parameters independent of the authored cubemap. Moving the volume or
+/// changing its weight does not invalidate a prefiltered source.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReflectionInfluence {
+    /// Local to world rotation, XYZW. Capture offset is in world axes.
+    pub rotation: [f32; 4],
+    pub capture_offset: [f32; 3],
+    pub blend_positive: [f32; 3],
+    pub blend_negative: [f32; 3],
+    pub rendering_mask: u32,
+    pub weight: f32,
+    pub sphere: bool,
+}
+
 fn probe_parallax() -> bool {
     true
 }
@@ -139,6 +158,18 @@ impl ReflectionProbeSpec {
                 && (0.0..=100_000.).contains(&self.blend_distance),
             "invalid reflection probe"
         );
+        if let Some(v) = self.influence {
+            let norm = v.rotation.iter().map(|x| x * x).sum::<f32>();
+            anyhow::ensure!(
+                (norm - 1.).abs() <= 1e-4
+                    && v.capture_offset.iter().all(|v| v.is_finite())
+                    && v.blend_positive.iter().chain(&v.blend_negative)
+                        .all(|x| (0.0..=100_000.).contains(x))
+                    && (0.0..=1.).contains(&v.weight)
+                    && (!v.sphere || self.extent == [self.extent[0]; 3]),
+                "invalid reflection influence"
+            );
+        }
         if let Some(s) = &self.source {
             anyhow::ensure!(
                 s.ends_with(".hdr")
@@ -701,6 +732,53 @@ impl ColliderSpec {
 mod tests {
     use super::*;
     #[test]
+    fn contact_shadows_opt_in_is_restricted_to_point_and_spot() {
+        let mut light: LightSpec = serde_json::from_str(r#"{"response":{"specular":false}}"#).unwrap();
+        assert!(!light.response.contact_shadows);
+        let legacy = serde_json::to_value(&light).unwrap();
+        assert!(legacy["response"].get("contact_shadows").is_none());
+        light.response.specular = true;
+        assert!(serde_json::to_value(&light).unwrap().get("response").is_none());
+        for shape in [
+            LightShape::Point,
+            LightShape::Spot { inner_degrees: 12., outer_degrees: 40. },
+            LightShape::Rect { size: [1., 2.] },
+            LightShape::Directional,
+            LightShape::Ambient,
+        ] {
+            light.shape = shape;
+            light.response.contact_shadows = false;
+            light.validate().unwrap();
+            light.response.contact_shadows = true;
+            let encoded = serde_json::to_value(&light).unwrap();
+            assert_eq!(encoded["response"]["contact_shadows"], true);
+            let read: LightSpec = serde_json::from_value(encoded).unwrap();
+            assert!(read.response.contact_shadows);
+            assert_eq!(read.validate().is_ok(), matches!(shape, LightShape::Point | LightShape::Spot { .. }));
+        }
+    }
+
+    #[test]
+    fn punctual_roughness_is_opt_in_and_validated() {
+        let mut light: LightSpec = serde_json::from_str(r#"{"response":{"diffuse":false}}"#).unwrap();
+        assert_eq!(light.response.direct_min_roughness, None);
+        let json = serde_json::to_value(&light).unwrap();
+        assert!(json["response"].get("direct_min_roughness").is_none());
+        for a in [f32::NAN, -0.001, 1.001] {
+            light.response.direct_min_roughness = Some(a);
+            assert!(light.validate().is_err());
+        }
+        for a in [0., 0.1, 1.] {
+            light.response.direct_min_roughness = Some(a);
+            light.validate().unwrap();
+            let json = serde_json::to_value(&light).unwrap();
+            assert_eq!(serde_json::from_value::<LightSpec>(json).unwrap(), light);
+        }
+        light.shape = LightShape::Rect { size: [2., 2.] };
+        assert!(light.validate().is_err());
+    }
+
+    #[test]
     fn joint_local_offsets_require_their_own_base() {
         let mut a = AnimationState::default();
         a.play("base", 1., 0., false);
@@ -910,7 +988,7 @@ pub enum LightShape {
         /// Full-intensity half angle, degrees.
         #[serde(default = "spot_inner")]
         inner_degrees: f32,
-        /// Zero-intensity half angle, degrees (≤ 89).
+        /// Zero-intensity half angle, degrees (≤ 89.5 for a 179° cone).
         #[serde(default = "spot_outer")]
         outer_degrees: f32,
     },
@@ -927,6 +1005,11 @@ pub enum LightShape {
     Ambient,
 }
 impl LightShape {
+    /// Screen-space contact rays require a point or spot emitter.
+    pub fn supports_contact_shadows(self) -> bool {
+        matches!(self, Self::Point | Self::Spot { .. })
+    }
+
     /// Whether intensity is luminous intensity (candela) rather than illuminance.
     pub fn punctual(self) -> bool {
         matches!(self, Self::Point | Self::Spot { .. } | Self::Rect { .. })
@@ -976,7 +1059,107 @@ pub enum LightUnits {
     /// Total luminous flux. Point and spot lights use lm / 4π (as UE does, so
     /// narrowing a cone does not brighten it); rect lights use lm / π.
     Lumens,
+    /// Luminance of a one-sided rectangular emitter in cd/m².
+    Nits,
 }
+/// Spot footprint perpendicular to the light's forward axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+pub enum SpotProjection {
+    #[default]
+    Cone,
+    /// The smaller angular dimension follows the spot angle.
+    Pyramid { aspect: f32 },
+    /// Parallel rays through an aperture of constant world-space size.
+    Box { size: [f32; 2] },
+}
+
+impl SpotProjection {
+    /// Half-extents of the aperture at one world unit along the optical axis.
+    pub fn half_extents(self, outer_degrees: f32) -> [f32; 2] {
+        match self {
+            Self::Cone => [0.; 2],
+            Self::Pyramid { aspect } => {
+                let half = outer_degrees.to_radians().tan();
+                [half * aspect.max(1.), half / aspect.min(1.)]
+            }
+            Self::Box { size } => size.map(|v| v * 0.5),
+        }
+    }
+
+    pub fn bounding_radius(self, range: f32) -> f32 {
+        match self {
+            Self::Box { size } => range.hypot(0.5 * size[0].hypot(size[1])),
+            _ => range,
+        }
+    }
+}
+
+/// Authored shadow view at the light origin. A perspective cone is measured
+/// across the shorter side, in full degrees. Bias is in shadow-texel diagonals.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowFrustum {
+    pub near: f32,
+    pub normal_bias: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cone_degrees: Option<f32>,
+}
+
+/// Independent response terms. By default the emitter lights both lobes
+/// and fades at its spherical range, as in older scene descriptions.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LightResponse {
+    /// Receiver-only override. Shadow culling still uses the light entity mask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_object_mask: Option<u32>,
+    pub diffuse: bool,
+    pub specular: bool,
+    pub smooth_range: bool,
+    /// For a finite rectangle, extend each lateral side by its half-size.
+    pub box_range: bool,
+    /// Optional GGX alpha floor for this point or spot light's direct specular lobe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_min_roughness: Option<f32>,
+    /// RGBA channel of this light's baked visibility on each receiver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadowmask_channel: Option<u8>,
+    /// Limit realtime shadow casters to objects without a baked lightmap.
+    #[serde(skip_serializing_if = "is_false")]
+    pub shadowmask_non_lightmapped_only: bool,
+    /// Trace against camera depth independently of shadow map allocation.
+    #[serde(skip_serializing_if = "is_false")]
+    pub contact_shadows: bool,
+}
+
+impl Default for LightResponse {
+    fn default() -> Self {
+        Self {
+            receiver_object_mask: None,
+            diffuse: true,
+            specular: true,
+            smooth_range: true,
+            box_range: false,
+            direct_min_roughness: None,
+            shadowmask_channel: None,
+            shadowmask_non_lightmapped_only: false,
+            contact_shadows: false,
+        }
+    }
+}
+
+impl LightResponse {
+    fn is_default(&self) -> bool { *self == Self::default() }
+
+    pub fn bounding_radius(self, shape: LightShape, projection: SpotProjection, range: f32) -> f32 {
+        if self.box_range && let LightShape::Rect { size: [w, h] } = shape {
+            return range.hypot((range + w * 0.5).hypot(range + h * 0.5));
+        }
+        projection.bounding_radius(range)
+    }
+}
+
 /// A local light on an entity (ADR 0018). Position and direction come from
 /// the entity's world transform; spot and rect lights emit along local -Z.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1003,6 +1186,22 @@ pub struct LightSpec {
     /// Cast shadows (budgeted by the renderer).
     #[serde(default)]
     pub shadows: bool,
+    /// Fraction of a local light removed by complete occlusion.
+    #[serde(default = "one")]
+    pub shadow_strength: f32,
+    /// Optional rendering-layer mask for casters independent of receivers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_rendering_mask: Option<u32>,
+    /// Override the default virtual eye and clip planes for raster shadows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_frustum: Option<ShadowFrustum>,
+    #[serde(default, skip_serializing_if = "LightResponse::is_default")]
+    pub response: LightResponse,
+    /// Soften inverse-square attenuation independently of shadow penumbra.
+    #[serde(default)]
+    pub attenuation_radius: f32,
+    #[serde(default)]
+    pub projection: SpotProjection,
     /// Turn the light off without removing it.
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -1030,6 +1229,12 @@ impl Default for LightSpec {
             falloff: Falloff::InverseSquare,
             range: light_range(),
             shadows: false,
+            shadow_strength: 1.,
+            shadow_rendering_mask: None,
+            shadow_frustum: None,
+            response: LightResponse::default(),
+            attenuation_radius: 0.,
+            projection: SpotProjection::Cone,
             enabled: true,
             source_radius: 0.,
         }
@@ -1050,11 +1255,44 @@ impl LightSpec {
             self.range.is_finite() && (0.01..=100_000.).contains(&self.range),
             "invalid light range"
         );
+        ensure!(self.attenuation_radius >= 0. && self.attenuation_radius.powi(2).is_finite(),
+            "invalid attenuation radius");
+        ensure!(self.response.shadowmask_channel.is_none_or(|c| c < 4),
+            "invalid local light shadowmask channel");
+        ensure!(!self.response.contact_shadows || self.shape.supports_contact_shadows(),
+            "contact shadows require a point or spot light");
+        if let Some(alpha) = self.response.direct_min_roughness {
+            ensure!(
+                matches!(self.shape, LightShape::Point | LightShape::Spot { .. })
+                    && (0.0..=1.0).contains(&alpha),
+                "invalid punctual light roughness floor"
+            );
+        }
+        if self.projection != SpotProjection::Cone {
+            ensure!(matches!(self.shape, LightShape::Spot { .. }) && self.units == LightUnits::Candela
+                && self.falloff == Falloff::InverseSquare, "projected light requires a photometric spot");
+            match self.projection {
+                SpotProjection::Box { size } => ensure!(size.iter().all(|&s| s > 0. && s.is_finite())
+                    && self.projection.bounding_radius(self.range).is_finite(), "invalid box light size"),
+                SpotProjection::Pyramid { aspect } => ensure!((1e-4..=1e4).contains(&aspect), "invalid pyramid aspect"),
+                SpotProjection::Cone => {}
+            }
+        }
+        if let Some(s) = self.shadow_frustum {
+            ensure!(s.near > 0. && (s.near + self.range).is_finite() && s.near + self.range > s.near
+                && s.normal_bias.is_finite() && s.normal_bias >= 0.
+                && s.cone_degrees.is_none_or(|d| d > 0. && d < 180.), "invalid shadow frustum");
+        }
+        ensure!((0.0..=1.0).contains(&self.shadow_strength), "invalid local shadow strength");
         ensure!(
             self.source_radius.is_finite()
                 && self.source_radius >= 0.
                 && self.source_radius <= self.range,
             "invalid light source radius"
+        );
+        ensure!(
+            self.units != LightUnits::Nits || matches!(self.shape, LightShape::Rect { .. }),
+            "luminance requires a rectangular emitter"
         );
         match self.shape {
             LightShape::Point => {}
@@ -1066,7 +1304,7 @@ impl LightSpec {
                     && outer_degrees.is_finite()
                     && 0.0 <= inner_degrees
                     && inner_degrees <= outer_degrees
-                    && (0.1..=89.).contains(&outer_degrees),
+                    && (0.1..=89.5).contains(&outer_degrees),
                 "invalid spot cone"
             ),
             LightShape::Rect { size } => ensure!(
@@ -1099,6 +1337,8 @@ impl LightSpec {
     /// Intensity in candela (for rect lights: candela along the normal).
     pub fn candela(&self) -> f32 {
         match (self.units, self.shape) {
+            (LightUnits::Nits, LightShape::Rect { size }) => self.intensity * size[0] * size[1],
+            (LightUnits::Nits, _) => 0., // rejected by validate
             (LightUnits::Candela, _) => self.intensity,
             (LightUnits::Lumens, LightShape::Rect { .. }) => self.intensity / std::f32::consts::PI,
             (LightUnits::Lumens, _) => self.intensity / (4. * std::f32::consts::PI),

@@ -24,7 +24,9 @@ fn original_mesh_vertex_upload_changes_real_stream_bytes_and_positions() -> anyh
     }
     let original = fs::read(dir.join("UnityEngine.CoreModule.dll"))?;
     let asm = vm.load_assembly(&original)?;
-    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(wrong_target));
     install(&mut vm, &wrong);
     assert!(!vm.has_any_binding(MESH, SET, 8, true));
     if matches!(version.as_str(), "6000.6.12f1" | "6000.7.0f1") {
@@ -32,11 +34,11 @@ fn original_mesh_vertex_upload_changes_real_stream_bytes_and_positions() -> anyh
         no_companion.load_assembly(&original)?;
         install(
             &mut no_companion,
-            &session::empty_engine_for_target(&version, [640, 480], Some(24)),
+            &session::empty_engine_for_target(&version, [640, 480], Some(target)),
         );
         assert!(!no_companion.has_any_binding(MESH, SET, 8, true));
     }
-    let e = session::empty_engine_for_target(&version, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&version, [640, 480], Some(target));
     bind::install(&mut vm, &e);
     assert!(vm.has_any_binding(MESH, SET, 8, true));
     let owner = vm.find_type(asm, MESH)?;
@@ -228,6 +230,15 @@ fn original_mesh_vertex_upload_changes_real_stream_bytes_and_positions() -> anyh
     vm.invoke(seal, &[m.clone(), Value::I32(1)])?;
     assert!(write(float, &mut vm, values, [0, 0, 1, 0, 0]).is_err());
     assert_eq!(super::super::mesh(&e, id)?.positions, expected);
+    let colors = vm.find_type(asm, "UnityEngine.Color32")?;
+    let raw = vec![99, 99, 99, 99, 1, 0, 3, 255, 5, 6, 128, 8, 9, 10, 11, 12];
+    let rgba = Value::Object(vm.array_from_native_image(&colors, &[4], raw)?);
+    super::super::set_channel(&e, &mut vm, id, 3, &rgba, 2, 1)?;
+    let scale = 1.0f32 / 255.;
+    assert_eq!(super::super::mesh(&e, id)?.colors, vec![
+        [scale, 0., 3. * scale, 1.],
+        [5. * scale, 6. * scale, 128. * scale, 8. * scale],
+    ]);
     println!(
         "{version}: original Mesh CIL writes live byte windows across position records and packed color stream; rejected input leaves existing revision unchanged"
     );
@@ -261,12 +272,14 @@ fn original_native_array_mesh_upload_uses_tracked_memory_until_dispose() -> anyh
     } else {
         core
     };
-    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(wrong_target));
     bind::install(&mut vm, &wrong);
     assert!(!vm.has_any_binding(UTIL, "FreeTracked", 2, true));
     assert!(!vm.has_any_binding(MESH, SET_TRACKED, 8, true));
 
-    let owner = session::empty_engine_for_target(&version, [640, 480], Some(24));
+    let owner = session::empty_engine_for_target(&version, [640, 480], Some(target));
     bind::install(&mut vm, &owner);
     assert!(vm.has_any_binding(UTIL, "FreeTracked", 2, true));
     assert!(vm.has_any_binding(MESH, SET_TRACKED, 8, true));

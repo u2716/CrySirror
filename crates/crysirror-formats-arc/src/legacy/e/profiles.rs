@@ -360,6 +360,78 @@ fn words_key(cx: &DecodeContext, id: &str) -> Result<[u32; 5]> {
     }
     Ok(out)
 }
+/// How the contents of LPK entries are hidden.
+#[derive(Clone, Copy)]
+struct LpkCode {
+    /// Every byte: a mask, then its halves change places.
+    swap: Option<u8>,
+    /// Only the first bytes, by words, with a turning key.
+    head: Option<(u32, u32)>,
+}
+impl LpkCode {
+    const HEAD: usize = 0x100;
+    fn swap(self, d: &mut [u8]) {
+        if let Some(mask) = self.swap {
+            for v in d {
+                *v = (*v ^ mask).rotate_right(4);
+            }
+        }
+    }
+    fn head(self, d: &mut [u8]) {
+        let Some((mut key, mut rotate)) = self.head else {
+            return;
+        };
+        for p in d.chunks_exact_mut(4) {
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]) ^ key;
+            p.copy_from_slice(&v.to_le_bytes());
+            rotate = rotate.rotate_right(4);
+            key = key.rotate_left(rotate & 31);
+        }
+    }
+}
+struct LpkReader {
+    input: Arc<dyn AssetReader>,
+    prefix: Arc<[u8]>,
+    code: LpkCode,
+}
+impl AssetReader for LpkReader {
+    fn is_immutable(&self) -> bool {
+        self.input.is_immutable()
+    }
+    fn len(&self) -> crysirror_core::Result<u64> {
+        Ok(self.input.len()? + self.prefix.len() as u64)
+    }
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> crysirror_core::Result<usize> {
+        let lead = self.prefix.len() as u64;
+        if offset < lead {
+            let rest = &self.prefix[offset as usize..];
+            let n = rest.len().min(out.len());
+            out[..n].copy_from_slice(&rest[..n]);
+            return Ok(n);
+        }
+        let at = offset - lead;
+        if at < LpkCode::HEAD as u64 && self.code.head.is_some() {
+            // The key turns with every word, so the start is decoded whole.
+            let mut head = [0; LpkCode::HEAD];
+            let mut n = 0;
+            while n < head.len() {
+                match self.input.read_at(n as u64, &mut head[n..])? {
+                    0 => break,
+                    more => n += more,
+                }
+            }
+            self.code.swap(&mut head[..n]);
+            self.code.head(&mut head[..n]);
+            let rest = head[..n].get(at as usize..).unwrap_or_default();
+            let n = rest.len().min(out.len());
+            out[..n].copy_from_slice(&rest[..n]);
+            return Ok(n);
+        }
+        let n = self.input.read_at(at, out)?;
+        self.code.swap(&mut out[..n]);
+        Ok(n)
+    }
+}
 pub(super) fn lpk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     ensure!(magic(s, 0, b"LPK1")?, "missing LPK1");
     let k = words_key(cx, "lucifen/lpk")?;
@@ -372,7 +444,8 @@ pub(super) fn lpk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
         .context("LPK needs source_name to derive filename keys")?;
     let name = source.rsplit('/').next().unwrap_or(source);
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
-    let name = encoding_rs::SHIFT_JIS.encode(stem).0;
+    let stem = stem.to_ascii_uppercase();
+    let name = encoding_rs::SHIFT_JIS.encode(&stem).0;
     let (mut key1, mut key2) = (k[0], k[1]);
     for i in 0..name.len() {
         key1 = (key1 ^ name[name.len() - 1 - i] as u32).rotate_right(7);
@@ -440,44 +513,38 @@ pub(super) fn lpk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
             .context("LPK entry outside table")?;
         let entry_flags = p[0];
         let off = (le32(p, 1)? as u64) << if flags & 1 != 0 { 11 } else { 0 };
-        let stored = le32(p, 5)? as u64;
-        let size = if flags & 8 != 0 {
-            le32(p, 9)? as u64
-        } else {
-            stored
-        };
+        // Sizes count the common prefix, which is stored only in the table.
+        let lead = prefix.len() as u64;
+        let stored = (le32(p, 5)? as u64).checked_sub(lead).context("LPK entry size")?;
+        // A size of zero marks an entry that is stored as it is.
+        let unpacked = if flags & 8 != 0 { le32(p, 9)? as u64 } else { 0 };
+        let size = if unpacked != 0 { unpacked.checked_sub(lead).context("LPK entry size")? } else { stored };
         let pre = prefix.clone();
-        let out_size = size + pre.len() as u64;
-        ensure!(
-            out_size <= cx.limits.max_entry_size,
-            "LPK entry output limit"
-        );
-        let plan = decode(move |b, _| {
-            let mut d = if flags & 8 != 0 {
-                crysirror_resource::lzss_decompress(b, size as usize, &Default::default())?
-            } else {
-                b.to_vec()
-            };
-            if flags & 16 != 0 {
-                for v in &mut d {
-                    *v = (*v ^ xor).rotate_right(4);
-                }
-            }
-            if flags & 4 != 0 {
-                let mut key = key1;
-                let mut rotate = k[4];
-                let n = d.len().min(0x100) & !3;
-                for p in d[..n].chunks_exact_mut(4) {
-                    let v = u32::from_le_bytes(p.try_into()?) ^ key;
-                    p.copy_from_slice(&v.to_le_bytes());
-                    rotate = rotate.rotate_right(4);
-                    key = key.rotate_left(rotate & 31);
-                }
-            }
-            let mut out = pre.clone();
-            out.extend(d);
-            Ok(out)
-        });
+        let out_size = size + lead;
+        let code = LpkCode {
+            swap: (flags & 16 != 0).then_some(xor),
+            head: (flags & 4 != 0).then_some((key1, k[4])),
+        };
+        let plan = if unpacked == 0 {
+            let prefix: Arc<[u8]> = pre.into();
+            Plan::View(Arc::new(move |input| {
+                Arc::new(LpkReader { input, prefix: prefix.clone(), code })
+            }))
+        } else {
+            ensure!(
+                out_size <= cx.limits.max_entry_size,
+                "LPK entry output limit"
+            );
+            decode(move |b, _| {
+                let mut d = crysirror_resource::lzss_decompress(b, size as usize, &Default::default())?;
+                code.swap(&mut d);
+                let n = d.len().min(LpkCode::HEAD);
+                code.head(&mut d[..n]);
+                let mut out = pre.clone();
+                out.extend(d);
+                Ok(out)
+            })
+        };
         rows.push(
             Row::packed(sjis(&name)?, off, stored, out_size, plan)
                 .meta(serde_json::json!({"flags":flags,"entry_flags":entry_flags})),
@@ -485,42 +552,31 @@ pub(super) fn lpk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     }
     checked_rows(s, cx, rows)
 }
-fn number(c: &mut Cursor<'_>) -> Result<u64> {
-    let mut n = 0u64;
-    for _ in 0..8 {
-        let b = c.u8()?;
-        n = n.checked_mul(10).context("Cyberworks decimal overflow")?;
-        if b != 255 {
-            n = n
-                .checked_add((b ^ 127) as u64)
-                .context("Cyberworks decimal overflow")?;
-        }
-    }
-    Ok(n)
-}
+mod cyber_movie;
+mod cyber_index;
+mod cyber_audio;
+mod cyber_picture;
+mod media;
+
+use crate::cyberworks::{Directory, directory, number, record_header};
+
 pub(super) fn appendix(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let h = window(s, cx, 0)?;
     let mut c = Cursor::new(&h);
     let n = c.le32()? as usize;
     c.take(n.checked_mul(2).context("Appendix name length")?)?;
-    let orig = number(&mut c)?;
-    let comp = number(&mut c)?;
+    let orig = number(&mut c, 8)?;
+    let comp = number(&mut c, 8)?;
     let at = c.at as u64;
     let table = lzss_index(&index(s, cx, at, comp)?, orig, cx, false)?;
     let base = at + comp;
     cyber_rows(s, cx, &table, Some(base))
 }
 pub(super) fn cyber_dat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let h = bytes(s, 0, 16, 16)?;
-    let mut c = Cursor::new(&h);
-    let orig = number(&mut c)?;
-    let comp = number(&mut c)?;
-    ensure!(
-        comp == length(s)? - 16,
-        "Cyberworks DAT compressed index extent"
-    );
-    let table = lzss_index(&index(s, cx, 16, comp)?, orig, cx, false)?;
-    cyber_rows(s, cx, &table, None)
+    match directory(s, cx)? {
+        Directory::Binary(table) => cyber_rows(s, cx, &table, None),
+        Directory::Old(table) => cyber_index::old_rows(cx, &table),
+    }
 }
 fn cyber_rows(
     s: &dyn AssetReader,
@@ -548,29 +604,99 @@ fn cyber_rows(
     } else {
         Vec::new()
     };
+    let ordinary = base.is_none() && options(cx, id)?["ordinary_media"].as_bool() == Some(true);
+    let mixed = ordinary && media::mixed(t, cx)?;
+    // A caller profile keeps precedence over the recovered picture layout.
+    let mut bank = (ordinary && options(cx, id)?["image"].is_null())
+        .then(cyber_picture::Bank::default);
+    let mut cipher = cyber_audio::Cipher::new(options(cx, id).unwrap_or(&serde_json::Value::Null));
+    let mut native_pictures = Vec::new();
     while c.left() > 0 {
         limits(cx, rows.len() + 1)?;
-        ensure!(
-            c.le32()? == if base.is_some() { 24 } else { 23 },
-            "Cyberworks entry size"
-        );
-        let file_id = c.le32()?;
-        let orig = c.le32()? as u64;
-        let comp = c.le32()? as u64;
-        let off = c.le32()? as u64;
-        let kind = c.take(2)?.to_vec();
-        c.take(4)?;
+        let entry = record_header(&mut c, base.is_some())?;
+        let file_id = entry.file_id;
+        let orig = entry.size;
+        let comp = entry.stored_size;
+        let off = entry.offset;
+        let mut kind = entry.kind.to_vec();
         let dep = if base.is_some() {
-            c.take(2)?;
             None
         } else {
-            let dep = c.u8()? as usize;
-            Some(deps.get(dep).context("Cyberworks data file id")?.clone())
+            if entry.width < 23 {
+                if !kind[1].is_ascii_graphic() {
+                    kind.pop();
+                }
+
+            }
+            Some(
+                deps.get(usize::from(entry.volume))
+                    .context("Cyberworks data file id")?
+                    .clone(),
+            )
         };
         let at = base.unwrap_or(0) + off;
         let reader = dep.as_deref().unwrap_or(s);
         range(length(reader)?, at, comp)?;
         ensure!(orig <= cx.limits.max_entry_size, "Cyberworks output limit");
+        if let Some(volume)=&dep {
+            let audio=matches!(kind.as_slice(), b"j0" | b"k0" | b"u0" | b"j" | b"k");
+            if audio {
+                let plain=cyber_audio::plain_audio(volume.clone(),at,orig,comp,cx)?;
+                if plain.is_some() || mixed {
+                    let mut metadata = serde_json::json!({
+                        "file_id": file_id, "native_type": std::str::from_utf8(&kind)?
+                    });
+                    let plain = match plain {
+                        None => {
+                            // Only some titles store the loop before the music.
+                            let mut found = None;
+                            for prefix in if kind == b"u0" { [12, 0].as_slice() } else { &[0] } {
+                                found = cipher.member(volume.clone(), &entry, *prefix, cx)?;
+                                if found.is_some() {
+                                    break;
+                                }
+                            }
+                            found.map(|(size, plan, header)| {
+                                if let (Ok(start), Ok(end)) = (le32(&header, 0), le32(&header, 4)) {
+                                    metadata["loop"] = serde_json::json!([start, end]);
+                                }
+                                (size, plan)
+                            })
+                        }
+                        plain => plain,
+                    };
+                    let (size, plan) = plain.unwrap_or_else(|| {
+                        metadata["unsupported_audio"] = true.into();
+                        (orig, Plan::Unsupported("Cyberworks audio member requires an unavailable format profile"))
+                    });
+                    rows.push(Row::packed(format!("{file_id}.dat"), 0, 0, size, plan).meta(metadata));
+                    continue;
+                }
+                ensure!(entry.width>=23, "unsupported Cyberworks short audio type");
+            }
+            let picture = matches!(kind.as_slice(), b"b" | b"b\0" | b"b0" | b"n0" | b"o0");
+            if picture && let Some(bank) = &mut bank {
+                native_pictures.push((rows.len(), bank.add(cx, volume.clone(), &entry, false)?));
+            }
+            if picture && (mixed || bank.is_some()) {
+                let (size,plan)=media::picture(cx,volume.clone(),at,orig,comp)?;
+                let native=std::str::from_utf8(&kind)?.trim_end_matches('\0');
+                rows.push(Row::packed(format!("{file_id}.png"),0,0,size,plan)
+                    .meta(serde_json::json!({"file_id":file_id,"native_type":native})));
+                continue;
+            }
+        }
+        if let Some(volume) = &dep
+            && matches!(kind.as_slice(), b"b" | b"b\0")
+        {
+            let input = crysirror_resource::subrange(volume.clone(), at, comp)?;
+            let (size, plan) = cyber_index::plain_picture(cx, input, orig, comp)?;
+            rows.push(
+                Row::packed(format!("{file_id}.png"), 0, 0, size, plan)
+                    .meta(serde_json::json!({"file_id":file_id,"native_type":"b"})),
+            );
+            continue;
+        }
         let source = dep.clone();
         let image = matches!(kind.as_slice(), b"b0" | b"n0" | b"o0");
         let native = if image {
@@ -633,6 +759,9 @@ fn cyber_rows(
                         .context("Cyberworks image profile missing")?,
                 )?);
             }
+            if kind == b"y0" {
+                cyber_movie::decipher(&mut d);
+            }
             if kind == b"w0" {
                 d = d.get(5..).context("short Cyberworks w0")?.to_vec();
             }
@@ -659,6 +788,15 @@ fn cyber_rows(
             Row::packed(path, offset, stored, output_size, plan)
                 .meta(serde_json::json!({"file_id":file_id,"native_type":native_kind})),
         );
+    }
+    if let Some(bank) = bank {
+        let pictures = bank.finish(cyber_audio::uses_direct3d(cx)?);
+        for (row, picture) in native_pictures {
+            if let Some((size, plan)) = pictures.plan(picture, cx) {
+                rows[row].size = size;
+                rows[row].plan = plan;
+            }
+        }
     }
     checked_rows(s, cx, rows)
 }

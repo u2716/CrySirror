@@ -148,6 +148,13 @@ impl InputBuffer {
     pub fn observed_time(&self) -> u64 {
         self.state.observed_time
     }
+    /// Inspect the next sample without leasing it. In particular, pending
+    /// pointer motion can still coalesce until the consumer calls `read`.
+    pub fn peek(&self, client: u32) -> Result<Option<&InputSample>> {
+        self.owner(client)?;
+        Ok(self.queue.front())
+    }
+
     pub fn snapshot(&self) -> InputBufferSnapshot {
         let mut s = self.state.clone();
         s.samples = self.queue.iter().copied().collect();

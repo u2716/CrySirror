@@ -2,13 +2,11 @@
 //! Typed native AABB operations on verified Linux standalone Mono modules.
 //! Both override spaces feed the same live renderer and culling path.
 use super::{
-    BoundsPair, default_local_bounds, modern_mono::receiver, transform_bounds,
-    world_bounds_override,
+    BoundsPair, default_local_bounds, modern_mono::receiver, world_bounds,
 };
 use crate::native::{
     Engine, R, Shared,
     bind::{
-        props,
         props::mono6::{matches_call, valid_reference, verified_linux_core},
     },
     host,
@@ -124,26 +122,6 @@ impl Aabb {
     }
 }
 
-fn default_bound(e: &Engine, vm: &mut Runtime, id: i32) -> R<BoundsPair> {
-    if e.world()?.obj(id)?.class == super::CLASS_SKINNED_MESH_RENDERER {
-        // Skinned assets can have precomputed instance-local animation
-        // bounds not equal to their source mesh's rest-pose bounds.
-        let (f, _) = props::component_fields(e, id)?;
-        if let Some(aabb) = f.fields("m_AABB")
-            && let (Some(c), Some(n)) = (aabb.components("m_Center"), aabb.components("m_Extent"))
-            && let (Ok(c), Ok(n)) = (
-                <[f32; 3]>::try_from(c.as_slice()),
-                <[f32; 3]>::try_from(n.as_slice()),
-            )
-            && c.into_iter().all(f32::is_finite)
-            && n.into_iter().all(|x| x.is_finite() && x >= 0.0)
-        {
-            return Ok((Vec3::from_array(c), Vec3::from_array(n)));
-        }
-    }
-    default_local_bounds(e, vm, id)
-}
-
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
         a.name == "UnityEngine.CoreModule" && verified_linux_core(e, a.module_version_id)
@@ -223,15 +201,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                         let resolved = match space {
                             Space::Local => match previous {
                                 Some(bounds) => bounds,
-                                None => default_bound(&e, vm, id)?,
+                                None => default_local_bounds(&e, vm, id)?,
                             },
-                            Space::World => match world_bounds_override(&e, id)? {
-                                Some(bounds) => bounds,
-                                None => {
-                                    let local = default_bound(&e, vm, id)?;
-                                    transform_bounds(&e, id, local)?
-                                }
-                            },
+                            Space::World => world_bounds(&e, vm, id)?,
                         };
                         layout.write(&e, vm, out, resolved)?;
                         Ok(None)

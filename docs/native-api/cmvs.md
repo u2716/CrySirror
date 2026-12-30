@@ -23,7 +23,7 @@ Each connected entry still requires review of its operands, native flags,
 failure paths, timed continuations and host services. The ABI describes
 the examined contracts for implemented families. Missing routes are
 listed against their recorded x64 entry point.
-Unresolved work is listed on the [wiki page](../wiki/engines/cmvs.md#known-gaps).
+Unresolved work is listed on the [adapter notes](../native-api/guides/cmvs.md#known-gaps).
 
 <!-- BEGIN GENERATED DISPATCH TABLES -->
 

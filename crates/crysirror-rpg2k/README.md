@@ -28,7 +28,7 @@ Runtime state is the original save record (`lcf::Save`): system, screen, picture
 | Text | [`gfx.rs`](src/gfx.rs): glyphs are rasterized by the host font service, fitted to the editor's 6/12-pixel cells and coloured from the system graphic (20 font colours and the shadow). |
 | Scenes | Title, map, main menu (2003 menu commands), item, skill, equipment, status, save/load (15 slots), end, shop, inn, name entry and game over ([`app.rs`](src/app.rs), [`menus.rs`](src/menus.rs)); messages with faces, control codes and typewriter timing ([`message.rs`](src/message.rs)). |
 | Battle | [`battle.rs`](src/battle.rs): hit, evasion, critical, attack/skill/item effects, attributes and state ranks, variance, defend, charge, self-destruct, escape, transformation, enemy action ratings and conditions, troop page conditions (including the 2003 turn/command conditions), victory rewards. [`battle_scene.rs`](src/battle_scene.rs): the 2000 turn flow and the 2003 active-time flow, battle messages, animations and damage numbers. |
-| Audio | [`audio.rs`](src/audio.rs): looping BGM with volume, tempo, balance and fade, pooled sound effects; MIDI goes through the host synthesizer and the GM bank in `CRYSIRROR_MIDI_SOUNDFONT`. A missing file is logged and playback continues, like RPG_RT. |
+| Audio | [`audio.rs`](src/audio.rs): looping BGM with volume, tempo, balance and fade, pooled sound effects; MIDI uses the built-in GM bank or the SF2 selected with `CRYSIRROR_MIDI_SOUNDFONT`. A missing file is logged and playback continues, like RPG_RT. |
 
 Shared capabilities added for this engine: palette-preserving PNG/BMP/XYZ decode (`crysirror-image::palette_decode`, slot-0 transparency) and the retained layer presenter moved from RGSS into `crysirror-runtime::layer_presenter`.
 

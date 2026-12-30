@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Match the real scene move façade on three hash-identified Linux Mono players.
+//! Scene hierarchy transfers shared by the managed and pointer-based façades.
 use super::handle::{SCENE, scene_id};
 use super::{Engine, R, SceneAction, Shared};
 use crate::native::{
     bind::{core::modern_gameobject_activation::game_object, props::mono6::matches_call},
     host,
+    world::{Kind, World},
 };
 use crysirror_dotnet::clr::{
     Error, Runtime, TypeHandle, Value, metadata::TypeSig, runtime::MethodKey,
@@ -44,7 +45,7 @@ fn argument(message: &'static str) -> Error {
     }
 }
 
-fn transfer(e: &Engine, go: i32, destination: i32) -> R<()> {
+pub(super) fn transfer(e: &Engine, go: i32, destination: i32) -> R<()> {
     let mut w = e.world()?;
     let queue = e
         .scene_requests
@@ -53,9 +54,10 @@ fn transfer(e: &Engine, go: i32, destination: i32) -> R<()> {
     let target = w
         .scene(destination)
         .ok_or_else(|| argument("Destination scene is not valid"))?;
-    if queue
-        .iter()
-        .any(|r| matches!(r.action, SceneAction::Unload(id) if id == destination))
+    if target.retiring
+        || queue
+            .iter()
+            .any(|r| matches!(r.action, SceneAction::Unload(id) if id == destination))
     {
         return Err(argument("Destination scene is being unloaded"));
     }
@@ -85,14 +87,50 @@ fn transfer(e: &Engine, go: i32, destination: i32) -> R<()> {
     if source == destination {
         return Ok(());
     }
-    if w.scene(destination).is_some_and(|s| s.roots.contains(&go)) {
-        return Err(host(
-            "GameObject is already attached to a different scene root list",
-        ));
+    transfer_roots(&mut w, source, destination, &[go], false)?;
+    w.roots_mut(source)
+        .expect("validated source")
+        .retain(|&id| id != go);
+    Ok(())
+}
+
+// Return the committed active-scene transition so the caller can notify
+// managed subscribers after both locks and the source settings are released.
+pub(super) fn merge(e: &Engine, source: i32, destination: i32) -> R<bool> {
+    let mut w = e.world()?;
+    let queue = e
+        .scene_requests
+        .lock()
+        .map_err(|_| host("scene requests"))?;
+    let valid = |id| {
+        w.scene(id).is_some_and(|s| s.loaded && !s.retiring) && !super::queued_unload(&queue, id)
+    };
+    if source == destination || !valid(source) || !valid(destination) {
+        return Err(argument("MergeScenes requires two different loaded scenes"));
     }
-    // Validate the entire subtree before changing either root list. Preserve
-    // every transform link, managed wrapper, script, and serialized source.
-    let mut pending = vec![(go, transform, None)];
+    let roots = w.roots(source);
+    transfer_roots(&mut w, source, destination, &roots, true)?;
+    w.scenes.retain(|s| s.handle != source);
+    let activated = w.active_scene == source;
+    if activated {
+        w.active_scene = destination;
+    }
+    Ok(activated)
+}
+
+// Validate the entire forest before assigning the first destination. Keep
+// hierarchy links, root order, managed wrappers and serialized sources.
+fn transfer_roots(
+    w: &mut World,
+    source: i32,
+    destination: i32,
+    roots: &[i32],
+    whole_scene: bool,
+) -> R<()> {
+    let mut pending = Vec::with_capacity(roots.len());
+    for &go in roots.iter().rev() {
+        pending.push((go, w.transform_of(go)?, None));
+    }
     let mut checked = Vec::new();
     let mut visited = HashSet::new();
     while let Some((member, tr, parent)) = pending.pop() {
@@ -110,19 +148,43 @@ fn transfer(e: &Engine, go: i32, destination: i32) -> R<()> {
             pending.push((w.tr(child)?.go, child, Some(tr)));
         }
     }
-    w.roots_mut(destination)
-        .expect("validated destination")
-        .try_reserve(1)
-        .map_err(|_| Error::ResourceLimit("moving a scene root".into()))?;
-    for member in checked {
-        w.go_mut(member)?.scene = destination;
+    if whole_scene {
+        // Removing the handle must never strand a live GameObject that was
+        // omitted from its source root list or a parent's child list.
+        if w.objects.iter().any(|(id, object)| {
+            matches!(&object.kind, Kind::GameObject(g) if g.scene == source && !visited.contains(id))
+        }) {
+            return Err(host("MergeScenes source contains unreachable GameObjects"));
+        }
+    } else if w.roots_mut(source).is_some_and(|list| {
+        list.iter()
+            .any(|id| visited.contains(id) && !roots.contains(id))
+    }) {
+        return Err(host("A moved descendant is also a source root"));
     }
-    w.roots_mut(source)
-        .expect("validated source")
-        .retain(|&id| id != go);
+    let target = w
+        .scene(destination)
+        .ok_or_else(|| argument("Destination scene is not valid"))?;
+    for &go in &target.roots {
+        let tr = w.tr(w.transform_of(go)?)?;
+        if !visited.insert(go)
+            || w.go(go)?.scene != destination
+            || tr.go != go
+            || tr.parent.is_some()
+        {
+            return Err(host("Destination scene has inconsistent root membership"));
+        }
+    }
     w.roots_mut(destination)
         .expect("validated destination")
-        .push(go);
+        .try_reserve(roots.len())
+        .map_err(|_| Error::ResourceLimit("moving scene roots".into()))?;
+    for member in checked {
+        w.place_game_object(member, destination)?;
+    }
+    w.roots_mut(destination)
+        .expect("validated destination")
+        .extend_from_slice(roots);
     Ok(())
 }
 

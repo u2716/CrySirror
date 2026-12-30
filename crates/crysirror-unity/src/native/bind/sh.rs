@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `SphericalHarmonicsL2` operations for the 2017.4, 2018.2 and 2019.4 players.
+//! `SphericalHarmonicsL2` operations over the managed RGB coefficient fields.
 //!
 //! Coefficients are stored per channel (r, g, b × 9) already scaled by the
 //! SH basis normalisation, so evaluation is the ShadeSH9 form:
@@ -8,31 +8,16 @@
 //! managed wrapper passes `colour × 2·intensity`) with the player's basis
 //! constants; ambient light adds the colour to the constant terms.
 use super::on;
-use crate::native::bind::extras::{get_field, put_fields};
-use crate::native::math::f32_arg;
 use crate::native::{Engine, R, Shared, host};
 use crysirror_dotnet::clr::value::{ManagedByRef, ObjectData};
 use crysirror_dotnet::clr::{Error, Runtime, Value};
 use glam::Vec3;
 use std::f32::consts::PI;
 
-const CHANNELS: [&str; 3] = ["shr", "shg", "shb"];
-
-pub(crate) fn read(vm: &Runtime, v: &Value) -> R<[f32; 27]> {
-    let mut out = [0f32; 27];
-    for (c, prefix) in CHANNELS.iter().enumerate() {
-        for i in 0..9 {
-            out[c * 9 + i] = f32_arg(&get_field(vm, v, &format!("{prefix}{i}"))?)?;
-        }
-    }
-    Ok(out)
-}
-
-fn write(vm: &mut Runtime, out: &Value, sh: &[f32; 27]) -> R<()> {
-    let names: Vec<String> = CHANNELS.iter().flat_map(|p| (0..9).map(move |i| format!("{p}{i}"))).collect();
-    let values: Vec<(&str, Value)> = names.iter().zip(sh).map(|(n, v)| (n.as_str(), Value::F32(*v))).collect();
-    put_fields(vm, out, &values)
-}
+mod coefficients;
+mod span;
+pub(crate) use coefficients::{baked_row, read};
+use coefficients::write;
 
 /// The player's projection of a directional light (direction as given).
 pub(crate) fn add_directional(sh: &mut [f32; 27], d: Vec3, color: [f32; 3]) {
@@ -117,11 +102,14 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         write(vm, &a[2], &sh)?;
         Ok(None)
     });
-    on(vm, e, T, &["SetZero_Injected", "INTERNAL_CALL_ClearInternal"], 1, true, |_, vm, a| { write(vm, &a[0], &[0.0; 27])?; Ok(None) });
+    on(vm, e, T, &["SetZero_Injected", "INTERNAL_CALL_ClearInternal"], 1, true, coefficients::clear);
+    on(vm, e, T, &["SetZero"], 0, false, coefficients::clear);
+    on(vm, e, "UnityEngine.RenderSettings", &["set_ambientProbe_Injected", "INTERNAL_set_ambientProbe"], 1, true, coefficients::set_ambient);
     // 2017.4 passes the receiver in slot zero. The later static icall
     // receives ref sh there instead. Both pass ordinary array references.
     on(vm, e, T, &["Evaluate"], 2, false, evaluate_into);
     on(vm, e, T, &["EvaluateInternal"], 3, true, evaluate_into);
+    span::install(vm, e);
 }
 
 fn evaluate_into(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {

@@ -13,7 +13,7 @@ use crate::{
                 asset_receiver, component_receiver, install_owned_handle_marshaller, matches_call,
                 valid_reference, verified_linux_core,
             },
-            rendertexture::CLASS_RENDER_TEXTURE,
+            rendertexture::{CLASS_RENDER_TEXTURE, is_render_texture},
         },
         host, world,
     },
@@ -65,7 +65,7 @@ pub(super) fn target_extent(e: &Engine, id: i32) -> R<Vec2> {
             let live_rt = e
                 .world()?
                 .obj(id)
-                .is_ok_and(|o| o.class == CLASS_RENDER_TEXTURE);
+                .is_ok_and(|o| is_render_texture(o.class));
             if live_rt && let Some(size) = props::with_fields(e, id, |f, _| dimensions(f))? {
                 return Ok(size);
             }
@@ -75,7 +75,7 @@ pub(super) fn target_extent(e: &Engine, id: i32) -> R<Vec2> {
                 .files
                 .get(source.file)
                 .and_then(|f| f.file.object(source.path_id))
-                .is_some_and(|object| object.class_id == CLASS_RENDER_TEXTURE)
+                .is_some_and(|object| is_render_texture(object.class_id))
                 && let Some(size) =
                     dimensions(&files.decode(source).map_err(|err| host(err.to_string()))?)
             {

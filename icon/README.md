@@ -25,9 +25,10 @@ python3 icon/generate.py
 `manifest.json` records the source hash, renderer version and export hashes.
 
 For packaging, copy the ICNS to `Contents/Resources/crysirror.icns` and set
-`CFBundleIconFile` to `crysirror` in a macOS app's `Info.plist`. Windows resource
-scripts can reference the ICO. Linux packages can install the SVG as
+`CFBundleIconFile` to `crysirror` in a macOS app's `Info.plist`. The desktop
+build embeds the ICO in `crysirror.exe` as Windows icon group 1. The player
+loads its default window and taskbar icons from that group.
+Linux packages can install the SVG as
 `share/icons/hicolor/scalable/apps/crysirror.svg` and PNGs in the corresponding
 `hicolor/{size}x{size}/apps/crysirror.png` directories, with `Icon=crysirror` in
-their desktop entry. These are prepared assets; this change does not create an
-app bundle, Windows executable resource or Linux installer.
+their desktop entry.

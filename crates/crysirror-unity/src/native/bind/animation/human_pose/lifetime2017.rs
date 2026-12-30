@@ -58,6 +58,7 @@ impl Resources {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod pose_gather;
 mod set2017;
+pub(in crate::native::bind::animation) use set2017::clip::{lane as human_lane, retarget, retarget_motion, incoming, stance, foot_height, mask_roles, HumanoidPose, CachedRig};
 pub(super) use set2017::avatar_bind_anatomy;
 
 fn resources(e: &Engine, avatar: i32, root: i32) -> R<Resources> {
@@ -109,7 +110,7 @@ fn resources(e: &Engine, avatar: i32, root: i32) -> R<Resources> {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if e.unity_version != "2017.4.24f1" {
+    if e.unity_version != "2017.4.24f1" && !e.unity_version.starts_with("5.") {
         return;
     }
     // AnimationModule 2017 wraps native 809040 -> 7CD6C0 with managed

@@ -5,7 +5,7 @@ use crate::{
     native::{
         bind::{
             self,
-            animation::{parameters::verified_linux_animation, update},
+            animation::{parameters::animator_module, update},
             core::{add_component, create_game_object},
         },
         lifecycle, session,
@@ -144,11 +144,12 @@ fn unity_mono_animator_play_owned_queue_and_exact_phase() -> Result<()> {
     Arc::get_mut(&mut e.files()?.files[manager].file)
         .context("owned manager")?
         .platform = 24;
-    assert_eq!(verified_linux_animation(&vm, &e), Some(asm));
+    assert_eq!(animator_module(&vm, &e), Some(asm));
     bind::install(&mut vm, &e);
     assert!(vm.has_any_binding(ANIMATOR, "Play_Injected", 4, true));
     assert!(!vm.has_any_binding(ANIMATOR, "Update_Injected", 1, true));
-    assert!(!vm.has_any_binding(ANIMATOR, "Rebind_Injected", 2, true));
+    assert!(vm.has_any_binding(ANIMATOR, "Rebind_Injected", 2, true));
+    assert!(!vm.has_any_binding(ANIMATOR, "Rebind_Injected", 1, true));
     let fp = vm.find_method(asm, ANIMATOR, "PlayInFixedTime_Injected", 4)?;
     let cf = vm.find_method(asm, ANIMATOR, "CrossFade_Injected", 6)?;
     let ff = vm.find_method(asm, ANIMATOR, "CrossFadeInFixedTime_Injected", 6)?;
@@ -236,20 +237,17 @@ fn unity_mono_animator_play_owned_queue_and_exact_phase() -> Result<()> {
     assert_eq!(cur(a, true)?, Some((2, 0.5)));
     assert_eq!(cur(b, true)?, Some((2, 0.25)));
     assert_eq!((x(at)?, x(bt)?), (7.25, 4.875));
-    let err = vm
-        .invoke(cf, &[pa.clone(), h("Idle"), f(0.125), n(0), f(0.), f(0.)])
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("transition interruption"), "{err}");
+    vm.invoke(cf, &[pa.clone(), h("Idle"), f(0.125), n(0), f(0.), f(0.)])?;
     assert_eq!(e.animators()?.instances[&a].playback.fade(0), fa);
+    assert!(e.animators()?.instances[&a].pending_play.contains_key(&0));
+    update(&e, &mut vm, a, 0.)?;
+    assert_eq!(cur(a, false)?, Some((1, 2.)));
+    assert_eq!(cur(a, true)?, Some((0, 0.)));
+    assert_eq!(x(at)?, 7.25);
     assert!(e.animators()?.instances[&a].pending_play.is_empty());
-
     update(&e, &mut vm, a, 0.125)?;
     update(&e, &mut vm, b, 0.125)?;
-    assert_eq!(
-        e.animators()?.instances[&a].playback.fade(0),
-        Some((0.25, 0.5))
-    );
+    assert_eq!(e.animators()?.instances[&a].playback.fade(0), Some((0.125, 0.5)));
     assert_eq!(e.animators()?.instances[&b].playback.fade(0), None);
     assert_eq!(x(bt)?, 7.75);
     assert!(

@@ -10,7 +10,8 @@ use crate::native::{
     world::{self, Kind, World},
 };
 use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig, runtime::MethodKey};
-use glam::{Quat, Vec3};
+#[cfg(test)]
+use glam::Vec3;
 use std::collections::HashSet;
 
 const OBJECT: &str = "UnityEngine.Object";
@@ -339,25 +340,17 @@ fn copy(
             ));
         }
         let desired = if let Some((p, _, true)) = parent {
-            let matrix = w.world_matrix(p)?;
-            let det = matrix.determinant();
+            let position = w.world_position(tr)?;
+            let rotation = w.world_rotation(tr)?;
+            let scale = w.lossy_scale(tr)?;
             let q = w.world_rotation(p)?;
-            if !matrix.is_finite()
-                || !det.is_finite()
-                || det.abs() < 1e-10
-                || !q.is_finite()
-                || q.length_squared() < 1e-10
+            if !w.world_matrix(p)?.is_finite() || !q.is_finite() || q.length_squared() < 1e-10
+                || !position.is_finite() || !rotation.is_finite() || rotation.length_squared() < 1e-10
+                || !scale.is_finite()
             {
-                return Err(host(
-                    "Instantiate: destination parent has a singular or invalid pose",
-                ));
+                return Err(host("Instantiate: invalid world pose"));
             }
-            let pos = matrix.inverse().transform_point3(w.world_position(tr)?);
-            let rot = q.inverse() * w.world_rotation(tr)?;
-            if !pos.is_finite() || !rot.is_finite() || rot.length_squared() < 1e-10 {
-                return Err(host("Instantiate: resulting clone pose is not finite"));
-            }
-            Some((pos, rot))
+            Some((position, rotation, scale))
         } else {
             None
         };
@@ -368,10 +361,12 @@ fn copy(
     let id = *map
         .get(&original)
         .ok_or_else(|| host("Instantiate: missing exact clone in owned hierarchy"))?;
-    // Original true-parent branch applies position and rotation before
-    // finalizing Awake. It does not feed a parent-scale override into TRS.
-    if let Some((position, rotation)) = desired {
-        write_pose(e, new_root, position, rotation)?;
+    // Internal_CloneSingleWithParent_Injected uses the same TRS restoration
+    // as SetParent before Awake (Linux x64 6000.7: 250d19f -> 1ae9af0).
+    if let Some((position, rotation, scale)) = desired {
+        let mut w = e.world()?;
+        let tr = w.transform_of(new_root)?;
+        w.restore_world_trs(tr, position, rotation, scale)?;
     }
     let gos = e.world()?.hierarchy(new_root);
     let scripts = lifecycle::scripts_of(e, &gos)?;
@@ -386,12 +381,6 @@ fn copy(
         0
     };
     Ok(Some(Value::NativeInt(handle)))
-}
-fn write_pose(e: &Engine, new_root: i32, position: Vec3, rotation: Quat) -> R<()> {
-    let mut w = e.world()?;
-    let tr = w.transform_of(new_root)?;
-    w.set_local_position(tr, position)?;
-    w.set_local_rotation(tr, rotation)
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) -> bool {

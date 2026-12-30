@@ -68,6 +68,11 @@ pub enum PixelMath {
     /// `hold_alpha` the destination alpha is kept (`_HDA`), otherwise the
     /// result alpha is zero, as the native kernels write it.
     Ps { blend: PsBlend, hold_alpha: bool },
+    /// Whole-colour operation of the krkr `tvpgl` kernels: the source colour
+    /// is weighted by the opacity (or, for lighten and darken, the result is)
+    /// and the source alpha takes no part. Without `hold_alpha` the
+    /// destination alpha gets the byte those packed kernels leave there.
+    Whole { blend: WholeBlend, hold_alpha: bool },
     /// Encoded-byte scalar opaque-source blend onto straight alpha. Full
     /// opacity copies RGB and writes alpha 255; partial opacity uses the
     /// scalar opacity-on-opacity lookup table, ignoring source alpha.
@@ -83,6 +88,13 @@ pub enum PixelMath {
     /// saturating; mask zero skips, destination alpha is retained.
     /// Only opacity=255 is supported; native fade parameters need a separate operation.
     PremultipliedMask256,
+    /// Byte-table operation (`rgb_lut::byte_table::pixel`) at its own
+    /// 0..=256 opacity; the blit opacity only gates the draw.
+    ByteTable {
+        blend: crysirror_core::image_blend::ByteTableBlend,
+        opacity: u16,
+        alpha_channel: bool,
+    },
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,6 +196,62 @@ pub enum PsBlend {
     Difference5,
     /// `TVPPsExclusionBlend`: `d + ((s - (s * d >> 7)) * a >> 8)`.
     Exclusion,
+}
+
+/// The `tvpgl` operations that ignore the source alpha, and the
+/// premultiplied one (`AddAlpha`) that scales the destination by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WholeBlend {
+    Add,
+    /// `d - (255 - s)`.
+    Subtract,
+    Multiply,
+    ColorDodge,
+    Darken,
+    Lighten,
+    Screen,
+    /// `d·(255 − a) >> 8` plus the premultiplied source.
+    AddAlpha,
+}
+
+fn whole_pixel(blend: WholeBlend, d: &mut [u8], s: &[u8], opacity: u32, hold_alpha: bool) {
+    let full = opacity == 255;
+    let faded = |v: u8| if full { u32::from(v) } else { u32::from(v) * opacity >> 8 };
+    // Kernels whose neutral colour is white fade the complement instead.
+    let toward_white = |v: u8| 255 - faded(255 - v);
+    let alpha = match (blend, full) {
+        (WholeBlend::Add, true) => d[3].saturating_add(s[3]),
+        (WholeBlend::Subtract, true) => d[3].saturating_sub(255 - s[3]),
+        (WholeBlend::Add | WholeBlend::Subtract, false) => d[3],
+        (WholeBlend::Darken, true) => d[3].min(s[3]),
+        (WholeBlend::Lighten, true) => d[3].max(s[3]),
+        (WholeBlend::Screen, _) => 255,
+        (WholeBlend::AddAlpha, _) => faded(s[3]) as u8,
+        _ => 0,
+    };
+    let keep = 255 - faded(s[3]);
+    for c in 0..3 {
+        let (from, to) = (u32::from(s[c]), u32::from(d[c]));
+        d[c] = match blend {
+            WholeBlend::Add => (to + faded(s[c])).min(255) as u8,
+            WholeBlend::Subtract => (to + toward_white(s[c])).saturating_sub(255) as u8,
+            WholeBlend::Multiply => (to * toward_white(s[c]) >> 8) as u8,
+            WholeBlend::ColorDodge => {
+                let rest = 255 - faded(s[c]);
+                (to * (65536 / rest.max(1)) >> 8).min(255) as u8
+            }
+            WholeBlend::Darken if full => from.min(to) as u8,
+            WholeBlend::Lighten if full => from.max(to) as u8,
+            WholeBlend::Darken => lerp256(d[c], s[c].min(d[c]), opacity as u8),
+            WholeBlend::Lighten => lerp256(d[c], s[c].max(d[c]), opacity as u8),
+            WholeBlend::Screen => (255 - ((255 - faded(s[c])) * (255 - to) >> 8)) as u8,
+            WholeBlend::AddAlpha => ((to * keep >> 8) + faded(s[c])).min(255) as u8,
+        };
+    }
+    if !hold_alpha {
+        d[3] = alpha;
+    }
 }
 
 /// `TVPPsMakeTable` (krkrz visual/glgen/tvpps.c): table[s][d].
@@ -288,6 +356,10 @@ fn combine(d: &mut [u8], s: &[u8], opacity: u8, mode: PixelMath) {
         return;
     }
     match mode {
+        PixelMath::ByteTable { blend, opacity, alpha_channel } => {
+            let out = crate::rgb_lut::byte_table::pixel(blend, [d[0], d[1], d[2], d[3]], [s[0], s[1], s[2], s[3]], opacity, alpha_channel);
+            d[..4].copy_from_slice(&out);
+        }
         PixelMath::MaskSeparate256 => match s[3] {
             0 => {}
             255 => d[..3].copy_from_slice(&s[..3]),
@@ -334,6 +406,7 @@ fn combine(d: &mut [u8], s: &[u8], opacity: u8, mode: PixelMath) {
                 d[3] = 0;
             }
         }
+        PixelMath::Whole { blend, hold_alpha } => whole_pixel(blend, d, s, op, hold_alpha),
         PixelMath::MaskHoldAlphaScalar256 | PixelMath::MaskRgbaScalar256 => {
             let a = if opacity == 255 {
                 u32::from(s[3])
@@ -436,6 +509,12 @@ fn combine(d: &mut [u8], s: &[u8], opacity: u8, mode: PixelMath) {
             }
             d[3] = ((alpha_numerator + 127) / 255) as u8;
         }
+    }
+}
+impl PixelMath {
+    /// Combines one stored RGBA pixel, for draws whose sampling the caller owns.
+    pub fn combine(self, destination: &mut [u8], source: &[u8], opacity: u8) {
+        combine(destination, source, opacity, self);
     }
 }
 fn clipped(rect: BitmapRect, width: u32, height: u32) -> (i64, i64, i64, i64) {
@@ -663,6 +742,19 @@ mod tests {
             mode,
             color_key: None,
         }
+    }
+    #[test]
+    fn whole_colour_modes_fade_toward_their_neutral_colour() {
+        let run = |blend, s: [u8; 4], d: [u8; 4], opacity| {
+            let mut out = d;
+            PixelMath::Whole { blend, hold_alpha: true }.combine(&mut out, &s, opacity);
+            out
+        };
+        assert_eq!(run(WholeBlend::Add, [200, 10, 0, 9], [100, 20, 30, 7], 255), [255, 30, 30, 7]);
+        assert_eq!(run(WholeBlend::Add, [200, 10, 0, 9], [100, 20, 30, 7], 128), [200, 25, 30, 7]);
+        assert_eq!(run(WholeBlend::Subtract, [255, 155, 0, 9], [100, 120, 30, 7], 255), [100, 20, 0, 7]);
+        assert_eq!(run(WholeBlend::Multiply, [255, 0, 128, 9], [100, 120, 30, 7], 255), [99, 0, 15, 7]);
+        assert_eq!(run(WholeBlend::Screen, [0, 255, 0, 9], [100, 120, 30, 7], 255), [101, 255, 31, 7]);
     }
     const SCALAR_MODES: [PixelMath; 4] = [
         PixelMath::OpaqueScalar256,

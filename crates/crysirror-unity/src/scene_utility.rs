@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 const TYPE: &str = "UnityEngine.SceneManagement.SceneUtility";
 
-fn without_extension(path: &str) -> &str {
+pub(crate) fn without_extension(path: &str) -> &str {
     let filename = path.rsplit('/').next().unwrap_or(path);
     match filename.rfind('.') {
         Some(dot) => &path[..path.len() - filename.len() + dot],
@@ -13,23 +13,28 @@ fn without_extension(path: &str) -> &str {
     }
 }
 
+pub(crate) fn relative_stem(path: &str) -> &str {
+    let stem = without_extension(path);
+    stem.split_once('/')
+        .filter(|(dir, _)| dir.eq_ignore_ascii_case("Assets"))
+        .map_or(stem, |(_, tail)| tail)
+}
+
 // AI-Syoujyo UnityPlayer RVA 0x4c4720 searches full paths first, then a
 // project-relative path without its extension. A name with no slash uses
 // the filename stem. All three comparisons use the ASCII fold at 0x5570d0.
-fn index_of(levels: &[String], query: &str) -> i32 {
+pub(crate) fn index_of(levels: &[String], query: &str) -> i32 {
+    if query.is_empty() {
+        return -1;
+    }
     let found = if query.contains('/') {
         levels
             .iter()
             .position(|path| path.eq_ignore_ascii_case(query))
             .or_else(|| {
-                levels.iter().position(|path| {
-                    let stem = without_extension(path);
-                    let relative = stem
-                        .split_once('/')
-                        .filter(|(dir, _)| dir.eq_ignore_ascii_case("Assets"))
-                        .map_or(stem, |(_, tail)| tail);
-                    relative.eq_ignore_ascii_case(query)
-                })
+                levels
+                    .iter()
+                    .position(|path| relative_stem(path).eq_ignore_ascii_case(query))
             })
     } else {
         levels.iter().position(|path| {
@@ -79,6 +84,7 @@ mod tests {
             "Packages/Extra/Lobby.unity",
             "World/Foo",
             "Assets/World/Čaj.unity",
+            "",
         ]
         .map(str::to_owned);
         for (query, index) in [

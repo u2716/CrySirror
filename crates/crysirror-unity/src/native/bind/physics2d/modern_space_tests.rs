@@ -5,7 +5,7 @@ use anyhow::Context;
 use std::{env, fs, path::PathBuf};
 
 #[test]
-#[ignore = "requires exact original 2023.1–2023.2 or 6000.0–6000.7 Linux x64 Mono assemblies"]
+#[ignore = "requires exact original 2023.1–2023.2 or 6000.0–6000.7 desktop x64 Mono assemblies"]
 fn original_modern_rigidbody2d_point_space_uses_live_body() -> anyhow::Result<()> {
     let version = env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
@@ -17,7 +17,12 @@ fn original_modern_rigidbody2d_point_space_uses_live_body() -> anyhow::Result<()
     }
     let core = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.Physics2DModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let target = fixture_target()?;
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(target));
+    assert!(TypedAbi::check(&vm, &e).is_some(), "{version}: expected matched module pair");
+    let other = if target == 19 { 24 } else { 19 };
+    let wrong = session::empty_engine_for_target(&version, [320, 180], Some(other));
+    assert!(TypedAbi::check(&vm, &wrong).is_none(), "{version}: mismatched target accepted");
     e.clock
         .lock()
         .map_err(|_| anyhow::anyhow!("fixture clock"))?

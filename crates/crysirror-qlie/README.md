@@ -48,10 +48,19 @@ thumbnail at `ThumWidth`x`ThumHeight` q94, checksum) around a tagged
 CrySirror VM-state body. Restores rebuild objects, layers, cameras, image
 replacements and looping sounds through engine jobs. The original 6D5218
 story stream still requires a VM state mapping. Local `SystemData.dat` takes
-precedence. With no local profile, the read-only asset
-`pcsavedata/SystemData.dat` can seed the shared calculator bank and file
-and label log tables from ANSI or Unicode IMOSYSDATA12. The installation
-remains read-only. A native file in the save mount is protected from
+precedence. With no local profile, the adapter looks for the read-only asset
+`pcsavedata/SystemData.dat` or `pcsavedata/systemdata.dat` (ANSI or Unicode
+IMOSYSDATA12). To select a different file within the game directory, set the
+QLIE client configuration field `pc_system_data_path` or run
+`crysirror play GAME --qlie-pc-system-data import/SystemData.dat`. An explicit
+path replaces automatic lookup. A missing or invalid explicit source reports an
+error when the profile is empty. The option leaves the local save root unchanged.
+
+Only PC imports filter shared variables. The adapter recognizes settings by
+common option names and `svar` declarations in configuration scripts and
+`ConfigValueInit` blocks. It keeps file and label logs and recognized progress
+flags, including clear and gallery unlocks. Game-specific names can be
+ambiguous. The installation remains read-only. A native file in the save mount is protected from
 replacement. The app writes its own tagged data and
 `GameData/System/Config.txt` only in the save mount.
 

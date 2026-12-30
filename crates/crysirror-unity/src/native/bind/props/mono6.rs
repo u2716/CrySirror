@@ -5,7 +5,7 @@ use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig, runti
 pub(in crate::native::bind) use crate::native::bind::matches_static_icall as matches_call;
 
 // Official Mono module MVIDs as little-endian metadata #GUID bytes.
-const VERIFIED_LINUX_CORE_MVIDS: &[(&str, [u8; 16])] = &[
+pub(in crate::native::bind) const VERIFIED_LINUX_CORE_MVIDS: &[(&str, [u8; 16])] = &[
     (
         "2023.1.22f1",
         [
@@ -82,6 +82,31 @@ const VERIFIED_LINUX_CORE_MVIDS: &[(&str, [u8; 16])] = &[
 // Renderer receivers. Do not broaden earlier verified property families.
 pub(in crate::native::bind) fn verified_linux_core(e: &Engine, mvid: [u8; 16]) -> bool {
     e.build_target == Some(24) && VERIFIED_LINUX_CORE_MVIDS.contains(&(e.unity_version.as_str(), mvid))
+}
+
+/// Do not install native handles for a conflicting player. A target-free
+/// managed probe can still use platform-independent wrappers.
+pub(in crate::native::bind) fn conflicting_core_target(vm: &Runtime, e: &Engine) -> bool {
+    let Some(target) = e.build_target else { return false };
+    vm.assemblies().any(|(_, a)| {
+        if a.name != "UnityEngine.CoreModule" {
+            return false;
+        }
+        if target != 24 {
+            return VERIFIED_LINUX_CORE_MVIDS.contains(&(e.unity_version.as_str(), a.module_version_id));
+        }
+        // Both desktop modules expose PhotoCaptureFrame. The Windows player
+        // has native Windows.WebCam calls, while the Linux API is managed.
+        // Use positive ABI evidence only: stripped metadata proves nothing.
+        let Some(frame) = a.type_def_by_name("UnityEngine.Windows.WebCam.PhotoCaptureFrame")
+            .and_then(|token| a.type_def(token).ok()) else { return false };
+        [("GetDataLength_Injected", TypeSig::I4), ("GetHasLocationData_Injected", TypeSig::Bool)]
+            .iter().all(|(name, ret)| {
+                frame.methods.iter().filter_map(|&token| a.method(token).ok()).any(|m| {
+                    m.name == *name && matches_call(m, &[TypeSig::I], ret)
+                })
+            })
+    })
 }
 
 pub(in crate::native::bind) fn pointer_abi_profile(version: &str, mvid: [u8; 16]) -> bool {
@@ -167,6 +192,22 @@ pub(in crate::native::bind) fn install_owned_handle_marshaller(vm: &mut Runtime,
     install_handle_boundary(vm, e, asm)
 }
 
+// Win64 ContentLoadModule 2023.2 returns a borrowed GCHandle for GetObject.
+// Keep the original Linux receiver profiles unchanged for all other callers.
+pub(in crate::native::bind) fn install_win64_content_marshaller(
+    vm: &mut Runtime, e: &Shared, asm: usize,
+) -> bool {
+    if e.build_target != Some(19) || e.since(6000, 0)
+        || !vm.assembly(asm).is_ok_and(|m| m.name == "UnityEngine.CoreModule")
+        || conflicting_core_target(vm, e)
+    {
+        return false;
+    }
+    let owner = "UnityEngine.Bindings.Unmarshal";
+    let Ok(method) = vm.find_method(asm, owner, "FromIntPtrUnsafe", 1) else { return false };
+    bind_handle_boundary(vm, e, asm, method.token, owner)
+}
+
 /// Resolve the original Mono unmarshal helper against this world's borrowed CLR handles.
 fn install_handle_boundary(vm: &mut Runtime, e: &Shared, asm: usize) -> bool {
     let (token, owner) = match e.unity_version.as_str() {
@@ -181,6 +222,10 @@ fn install_handle_boundary(vm: &mut Runtime, e: &Shared, asm: usize) -> bool {
         "6000.7.0f1" => (0x060025c2, "UnityEngine.Object+MarshalledUnityObject"),
         _ => return false,
     };
+    bind_handle_boundary(vm, e, asm, token, owner)
+}
+
+fn bind_handle_boundary(vm: &mut Runtime, e: &Shared, asm: usize, token: u32, owner: &str) -> bool {
     let Ok(module) = vm.assembly(asm) else {
         return false;
     };

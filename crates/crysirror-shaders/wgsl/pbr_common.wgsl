@@ -39,7 +39,7 @@ struct Frame {
     ssr: vec4<f32>,
     // Reflection probe slots (ADR 0024): [3k] position+intensity, [3k+1] half extent+blend
     // (extent 0 = empty), [3k+2].x parallax (1 box-projected, 0 infinite)
-    probes: array<vec4<f32>, 24>,
+    probes: array<vec4<f32>, 48>,
     // Virtual shadow maps (ADR 0027): light view; x level-0 texel, y levels, z/w depth range
     vsm_view: mat4x4<f32>,
     vsm: vec4<f32>,
@@ -53,7 +53,7 @@ struct Frame {
     // Toon key light: xyz direction light travels, w intensity; rgb colour.
     toon_dir: vec4<f32>,
     toon_color: vec4<f32>,
-    // x: scene multiplier for baked vertex irradiance.
+    // Baked irradiance scale, tonemap, exposure, direct sun GGX alpha floor.
     baked_lighting: vec4<f32>,
     planar_vp: mat4x4<f32>,
     planar_clip: vec4<f32>,
@@ -67,6 +67,8 @@ struct Frame {
     raster_inverse:mat4x4<f32>,
     reduced_fog:vec4<f32>, // reduced graph selected, separate post-fog bank supplied
     post_fog_bank:array<vec4<f32>,6>,
+    contact:array<vec4<f32>,3>,
+    ao_lobes:vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;

@@ -2,11 +2,15 @@
 //! Retained layers, parent transforms, clips and painter ordering. Derived from
 //! siglus_rs layer.rs storage/ordering and render_math.rs projection semantics.
 mod checkpoint;
+mod colored_text;
+mod glyph_fade;
+pub use glyph_fade::GlyphFade;
 mod crossfade;
 mod depth_order;
 use depth_order::DepthOrders;
 pub use depth_order::{DepthOrderKey, DepthOrderStep, compare_primitives};
 pub mod crop;
+pub mod filters;
 pub mod render_target;
 mod crossfade_effect;
 mod external_motion;
@@ -151,8 +155,8 @@ impl SpriteTransform {
         value.rotate+=offset.rotation[2];
         (value,[offset.translation[0],offset.translation[1]])
     }
-    ///Whether the optional matrix can participate in retained 2D ancestry and
-    ///frozen 2D composition. Full3D parents still require the World hierarchy.
+    /// Whether the optional matrix and pose offset permit flat 2D composition.
+    /// Retained layers can also inherit full affine 3D transforms.
     pub fn matrix_is_2d(&self) -> bool {
         self.pose_offset.as_ref().is_none_or(|o|o.translation[2]==0. && o.rotation[0]==0. && o.rotation[1]==0. && o.scale[2]==0.) && self.local_matrix
             .is_none_or(|m| m[2] == 0. && m[6] == 0. && m[8] == 0. && m[9] == 0. && m[14] == 0.)
@@ -1610,6 +1614,9 @@ pub struct LayerSystem {
     transition: Option<ActiveTransition>,
     #[serde(default)]
     transition_serial: u64,
+    // Alternate fields continue across wipes, independently per player.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    odd_rule_fields: BTreeSet<u32>,
     #[serde(default)]
     motions: MotionTracks,
     #[serde(default)]
@@ -1637,6 +1644,7 @@ type SideState = (
     BTreeSet<(u32, u32)>,
     Option<ActiveTransition>,
     u64,
+    BTreeSet<u32>,
     MotionTracks,
     queued::Sequences,
     DepthOrders,
@@ -1670,6 +1678,47 @@ pub struct TransitionSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TransitionEffect {
+    /// Parallel slats, optionally staggered by position, or interleaved
+    /// one-pixel combs. Directions are down, up, right, left.
+    BandReveal {
+        direction: u8,
+        width: u16,
+        #[serde(default)]
+        stagger: bool,
+        #[serde(default)]
+        sequential: bool,
+        #[serde(default)]
+        comb: bool,
+    },
+    /// Move either or both scenes along a normalized cardinal vector.
+    /// Scale and rotation apply at the displaced endpoint. Mosaic sizes
+    /// and horizontal scanline noise are in logical pixels.
+    SceneMotion {
+        #[serde(default)]
+        incoming: bool,
+        #[serde(default)]
+        outgoing: bool,
+        #[serde(default)]
+        direction: [i8; 2],
+        #[serde(default)]
+        fade: bool,
+        #[serde(default)]
+        zoom_percent: u16,
+        #[serde(default)]
+        degrees: i16,
+        #[serde(default)]
+        mosaic: u8,
+        #[serde(default)]
+        jitter: u8,
+    },
+    /// Hold the incoming scene with a changing camera offset, overscan
+    /// in thousandths, or a temporary photographic negative.
+    CameraHold {
+        amplitude: u16,
+        overscan: u16,
+        #[serde(default)]
+        negative: bool,
+    },
     /// Plain cross-dissolve.
     Crossfade,
     /// Grayscale mask image: bright pixels reveal first; `fade` 0..=8 is the
@@ -1702,6 +1751,15 @@ pub enum TransitionEffect {
         denominator: u32,
         /// Milliseconds per discrete clock step.
         step_ms: u32,
+    },
+    /// An integer-percent wipe. Dark mask bytes reveal first over a ramp
+    /// measured in byte levels. RGB mode truncates each source contribution
+    /// independently. Blue mode uses one weight, truncates after summing
+    /// and updates alternate rows on successive ticks.
+    PercentRule {
+        asset: String,
+        feather: i16,
+        per_channel: bool,
     },
     /// Stretch scene pixels into a top-left rectangle at discrete clock steps.
     PixelStretch {
@@ -1837,7 +1895,7 @@ impl Easing {
 /// Transition codes implemented by shared GPU pipelines. Engine-owned effects
 /// use their own range; Siglus page curls (300/301) remain unsupported.
 pub fn transition_code_supported(code: i32) -> bool {
-    matches!(code, 0..=2 | 5..=199 | 200 | 210..=215 | 220 | 221 | 230 | 231 | 240..=243 | 900 | 901 | 910..=913 | ORDERED_DITHER_TRANSITION_CODE | BYTE_RULE_TRANSITION_CODE | PIXEL_STRETCH_TRANSITION_CODE)
+    matches!(code, 0..=2 | 5..=199 | 200 | 210..=215 | 220 | 221 | 230 | 231 | 240..=243 | 900 | 901 | 910..=916 | ORDERED_DITHER_TRANSITION_CODE | BYTE_RULE_TRANSITION_CODE | PIXEL_STRETCH_TRANSITION_CODE)
 }
 pub const PIXEL_STRETCH_TRANSITION_CODE: i32 = 1002;
 pub const BYTE_RULE_TRANSITION_CODE: i32 = 1001;
@@ -1851,6 +1909,22 @@ impl TransitionSpec {
     pub fn resolve(&self) -> (i32, [i32; 16], Option<String>) {
         let mut o = [0; 16];
         match &self.effect {
+            TransitionEffect::BandReveal { direction, width, stagger, sequential, comb } => {
+                o[..5].copy_from_slice(&[i32::from(*direction), i32::from(*width), i32::from(*stagger), i32::from(*comb), i32::from(*sequential)]);
+                (914, o, None)
+            }
+            TransitionEffect::SceneMotion { incoming, outgoing, direction, fade, zoom_percent, degrees, mosaic, jitter } => {
+                o[..9].copy_from_slice(&[
+                    i32::from(*incoming), i32::from(*outgoing), i32::from(direction[0]), i32::from(direction[1]),
+                    i32::from(*fade), i32::from(*zoom_percent), i32::from(*degrees), i32::from(*mosaic), i32::from(*jitter),
+                ]);
+                (915, o, None)
+            }
+            TransitionEffect::CameraHold { amplitude, overscan, negative } => {
+                o[..3].copy_from_slice(&[i32::from(*amplitude), i32::from(*overscan), i32::from(*negative)]);
+                o[3] = (self.duration_ms * 60 / 1000).max(1) as i32;
+                (916, o, None)
+            }
             TransitionEffect::Crossfade => (0, o, None),
             TransitionEffect::PixelStretch { canvas, axes, shrink_outgoing, .. } => {
                 o[1] = canvas[0] as i32;
@@ -1859,6 +1933,11 @@ impl TransitionSpec {
                 o[4] = i32::from(axes[1]);
                 o[5] = i32::from(*shrink_outgoing);
                 (PIXEL_STRETCH_TRANSITION_CODE, o, None)
+            }
+            TransitionEffect::PercentRule { asset, feather, per_channel } => {
+                o[2] = if *per_channel { 2 } else { 3 };
+                o[3] = i32::from(*feather);
+                (BYTE_RULE_TRANSITION_CODE, o, Some(asset.clone()))
             }
             TransitionEffect::ByteRule { asset, invert, soft, .. } => {
                 o[1] = i32::from(*invert);
@@ -1934,8 +2013,19 @@ impl TransitionSpec {
             "invalid transition duration"
         );
         match &self.effect {
+            TransitionEffect::BandReveal { direction, width, .. } => {
+                ensure!(*direction < 4 && *width > 0, "invalid reveal band");
+            }
+            TransitionEffect::SceneMotion { incoming, outgoing, direction, .. } => {
+                ensure!((*incoming || *outgoing) && direction.iter().all(|d| (-1..=1).contains(d)), "invalid scene motion");
+            }
+            TransitionEffect::CameraHold { .. } => {}
             TransitionEffect::PixelStretch { canvas, axes, denominator, step_ms, .. } => {
                 ensure!(canvas.iter().all(|d|(1..=16384).contains(d)) && axes.iter().any(|v|*v) && *denominator>0 && *step_ms>0,"invalid pixel stretch");
+            }
+            TransitionEffect::PercentRule { asset, .. } => {
+                VfsPath::new(Mount::Asset, asset).map_err(|e| anyhow::anyhow!("{e}"))?;
+                ensure!(self.easing == Easing::Linear, "percent rule requires a linear clock");
             }
             TransitionEffect::ByteRule { asset, denominator, step_ms, .. } => {
                 VfsPath::new(Mount::Asset, asset).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1972,7 +2062,7 @@ impl TransitionSpec {
                 mask,
             } => {
                 ensure!(
-                    transition_code_supported(*code) && !matches!(*code, ORDERED_DITHER_TRANSITION_CODE | BYTE_RULE_TRANSITION_CODE | PIXEL_STRETCH_TRANSITION_CODE),
+                    transition_code_supported(*code) && !matches!(*code, 914..=916 | ORDERED_DITHER_TRANSITION_CODE | BYTE_RULE_TRANSITION_CODE | PIXEL_STRETCH_TRANSITION_CODE),
                     "Siglus wipe type {code} is not supported by the compositor"
                 );
                 ensure!(
@@ -1996,6 +2086,9 @@ pub struct ActiveTransition {
     pub serial: u64,
     pub spec: TransitionSpec,
     pub elapsed_ms: u64,
+    /// Prior field time for an interlaced rule. No extra frame buffer is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_field_ms: Option<u64>,
 }
 /// What the renderer needs for this frame's transition.
 #[derive(Clone, Debug, PartialEq)]
@@ -2514,6 +2607,7 @@ impl LayerSystem {
             self.dynamic_puppets.clone(),
             self.transition.clone(),
             self.transition_serial,
+            self.odd_rule_fields.clone(),
             self.motions.clone(),
             self.sequences.clone(),
             self.depth_orders.clone(),
@@ -2558,6 +2652,7 @@ impl LayerSystem {
                 self.dynamic_puppets,
                 self.transition,
                 self.transition_serial,
+                self.odd_rule_fields,
                 self.motions,
                 self.sequences,
                 self.depth_orders,
@@ -2618,6 +2713,7 @@ impl LayerSystem {
                 self.dynamic_puppets,
                 self.transition,
                 self.transition_serial,
+                self.odd_rule_fields,
                 self.motions,
                 self.sequences,
                 self.depth_orders,
@@ -2956,6 +3052,7 @@ impl LayerSystem {
                         serial: staged.transition_serial,
                         spec: transition.clone(),
                         elapsed_ms: 0,
+                        previous_field_ms: None,
                     });
                     continue;
                 }
@@ -3271,11 +3368,22 @@ impl LayerSystem {
                 }
             }
         }
-        if let Some(transition) = self.transition.as_mut().filter(|t| t.owner == client.0) {
-            transition.elapsed_ms = transition.elapsed_ms.saturating_add(delta_ms);
-            if transition.elapsed_ms >= transition.spec.duration_ms {
-                self.transition = None;
+        if self.transition.as_ref().is_some_and(|t| t.owner == client.0) {
+            self.advance_transition(delta_ms);
+        }
+    }
+    fn advance_transition(&mut self, delta_ms: u64) {
+        let Some(t) = self.transition.as_mut() else { return };
+        if delta_ms == 0 { return; }
+        if matches!(t.spec.effect, TransitionEffect::PercentRule { per_channel: false, .. }) {
+            t.previous_field_ms = Some(t.elapsed_ms);
+            if !self.odd_rule_fields.remove(&t.owner) {
+                self.odd_rule_fields.insert(t.owner);
             }
+        }
+        t.elapsed_ms = t.elapsed_ms.saturating_add(delta_ms);
+        if t.elapsed_ms >= t.spec.duration_ms {
+            self.transition = None;
         }
     }
     /// Advance engine-owned text and transition clocks.
@@ -3314,12 +3422,7 @@ impl LayerSystem {
             }
           }
         }
-        if let Some(t) = &mut self.transition {
-            t.elapsed_ms = t.elapsed_ms.saturating_add(delta_ms);
-            if t.elapsed_ms >= t.spec.duration_ms {
-                self.transition = None;
-            }
-        }
+        self.advance_transition(delta_ms);
     }
     pub fn transition_frame(&self) -> Option<TransitionFrame> {
         let t = self.transition.as_ref()?;
@@ -3327,6 +3430,19 @@ impl LayerSystem {
         if let TransitionEffect::ByteRule { numerator, denominator, step_ms, .. } | TransitionEffect::PixelStretch { numerator, denominator, step_ms, .. } = &t.spec.effect {
             let steps = t.elapsed_ms / u64::from(*step_ms);
             options[0] = (steps * u64::from(*numerator) / u64::from(*denominator)).min(16384) as i32;
+        }
+        if let TransitionEffect::PercentRule { feather, per_channel, .. } = &t.spec.effect {
+            // The original clocks round down twice, first to whole percent.
+            let phase = |ms: u64| {
+                let percent = (ms.saturating_mul(100) / t.spec.duration_ms).min(100) as i32;
+                percent * (256 + i32::from(*feather)) / 100
+            };
+            options[0] = phase(t.elapsed_ms);
+            if !per_channel {
+                options[1] = i32::from(self.odd_rule_fields.contains(&t.owner));
+                options[4] = t.previous_field_ms.map(phase).unwrap_or(0);
+                options[5] = i32::from(t.previous_field_ms.is_some());
+            }
         }
         // Slot 15 is the per-wipe random seed (types 242/243 and random masks).
         options[15] = (t.serial as u32 as i32) & 0x7fff_ffff;
@@ -3524,8 +3640,8 @@ impl LayerSystem {
                     }
                     matrix = projection::sprite_parent_matrix(&s.transform,s.rect[0],s.rect[1],matrix)
                         * projection::sprite_model_matrix(&s.transform,s.rect[0],s.rect[1]);
-                    inherited_3d |= !t.matrix_is_2d() || t.camera_enabled || t.z!=0.
-                        ||t.pivot_z!=0. ||t.scale_z!=1.;
+                    // A rotation about X or Y alone can give a flat child depth.
+                    inherited_3d |= projection::uses_3d(&t);
                     if t.camera_enabled||t.canvas_projection.is_some() { inherited_camera=Some(&s.transform); }
                     opacity = opacity * u32::from(s.opacity) / 255;
                     if let Paint::Group{tint,add}=&s.paint {
@@ -3635,7 +3751,7 @@ impl LayerSystem {
                     ImageSampling::default()
                 };
                 out.push(ordered_state::Pending { world:geometry.world,camera:camera.clone(),mesh,
-                    ordinary_2d:!inherited_3d&&spec.transform.matrix_is_2d()&&!spec.transform.camera_enabled,
+                    ordinary_2d: !inherited_3d && !projection::uses_3d(&spec.transform),
                     geometry_order:spec.transform.geometry_order,
                     primitive:Primitive {
                     target: None, output: None,

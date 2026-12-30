@@ -35,14 +35,15 @@ pub struct PbrPrimitive {
     pub baked_sun: Option<Vec<f32>>,
 }
 
-/// One morph target of a primitive: displaced vertex indices and their
-/// position/normal deltas.
+/// One morph target of a primitive: affected indices and their attribute deltas.
 #[derive(Clone, Debug, Default)]
 pub struct MorphTarget {
     pub name: String,
     pub indices: Vec<u32>,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    /// Empty when no TANGENT displacement accessor was supplied.
+    pub tangents: Vec<[f32; 3]>,
 }
 
 /// Upper bound on morph targets per primitive.
@@ -62,6 +63,7 @@ impl PbrPrimitive {
             return None;
         }
         let mut out = self.vertices.clone();
+        let mut changed_tangents = false;
         for (t, w) in active {
             for (k, i) in t.indices.iter().enumerate() {
                 let v = &mut out[*i as usize];
@@ -73,12 +75,28 @@ impl PbrPrimitive {
                         v.normal[a] += n[a] * w;
                     }
                 }
+                if let Some(delta) = t.tangents.get(k) {
+                    for a in 0..3 {
+                        v.tangent[a] += delta[a] * w;
+                    }
+                    changed_tangents = true;
+                }
             }
         }
-        for v in &mut out {
+        for (i, v) in out.iter_mut().enumerate() {
             let n = glam::Vec3::from(v.normal);
             if n.length_squared() > 1e-12 {
                 v.normal = n.normalize().to_array();
+            }
+            // Blend all XYZ deltas before normalization. A cancellation
+            // cannot define a new tangent; retain the original in that case.
+            if changed_tangents && v.tangent != self.vertices[i].tangent {
+                let t = glam::Vec3::from_slice(&v.tangent[..3]);
+                if let Some(unit) = t.try_normalize() {
+                    v.tangent[..3].copy_from_slice(&unit.to_array());
+                } else {
+                    v.tangent = self.vertices[i].tangent;
+                }
             }
         }
         Some(out)
@@ -246,51 +264,94 @@ impl PbrModel {
     }
 }
 
+/// Exact sRGB half-code boundaries. A 1/4096 interval is narrower than
+/// the smallest gap (1/(255*12.92)), so one comparison suffices for any
+/// mean in the interval, including values exactly on a threshold.
+struct MipTransfer {
+    linear: [f32; 256],
+    thresholds: [f32; 256],
+    buckets: [u8; 4097],
+}
+
+impl MipTransfer {
+    fn new() -> Self {
+        let decode = |s: f32| {
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        let linear = std::array::from_fn(|i| decode(i as f32 / 255.));
+        let mut thresholds = std::array::from_fn(|i| decode((i as f32 + 0.5) / 255.));
+        thresholds[255] = f32::INFINITY;
+        let buckets = std::array::from_fn(|i| {
+            thresholds.partition_point(|&t| t <= i as f32 / 4096.) as u8
+        });
+        Self { linear, thresholds, buckets }
+    }
+
+    #[inline]
+    fn encode(&self, mean: f32) -> u8 {
+        let low = self.buckets[(mean * 4096.) as usize];
+        low + u8::from(mean >= self.thresholds[low as usize])
+    }
+}
+
 /// Box-filtered mip chain. Color images are averaged in linear space.
 pub fn mip_chain(width: u32, height: u32, rgba: Vec<u8>, srgb: bool) -> Vec<Vec<u8>> {
-    fn to_lin(c: u8) -> f32 {
-        let c = c as f32 / 255.;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
+    if srgb {
+        filter_mips::<true>(width, height, rgba)
+    } else {
+        filter_mips::<false>(width, height, rgba)
     }
-    fn decode(s: f32) -> f32 {
-        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+}
+
+#[inline]
+fn mip_pixel<const SRGB: bool>(
+    transfer: &MipTransfer,
+    [a, b]: [[u8; 4]; 2],
+    [c, d]: [[u8; 4]; 2],
+) -> [u8; 4] {
+    // Accumulate in source order. Reassociating the rows or averaging
+    // bytes directly can change rounding at a half-code boundary.
+    let linear = |i: usize| {
+        let unit = |v: u8| v as f32 / 255.;
+        let sum = unit(a[i]) + unit(b[i]) + unit(c[i]) + unit(d[i]);
+        (sum / 4. * 255. + 0.5) as u8
+    };
+    if SRGB {
+        let color = |i: usize| {
+            let decode = |v: u8| transfer.linear[v as usize];
+            let sum = decode(a[i]) + decode(b[i]) + decode(c[i]) + decode(d[i]);
+            transfer.encode(sum / 4.)
+        };
+        [color(0), color(1), color(2), linear(3)]
+    } else {
+        std::array::from_fn(linear)
     }
-    // Linear values at which the rounded sRGB code steps from k to k + 1:
-    // the code of `c` is the number of thresholds at or below it.
-    let steps: Vec<f32> = (0..255).map(|k| decode((k as f32 + 0.5) / 255.)).collect();
-    let to_srgb = |c: f32| steps.partition_point(|&t| t <= c) as u8;
-    let lut: Vec<f32> = (0..=255u8).map(to_lin).collect();
+}
+
+fn filter_mips<const SRGB: bool>(width: u32, height: u32, rgba: Vec<u8>) -> Vec<Vec<u8>> {
+    static TABLE: std::sync::LazyLock<MipTransfer> = std::sync::LazyLock::new(MipTransfer::new);
+    let transfer = &*TABLE;
     let mut levels = vec![rgba];
     let (mut w, mut h) = (width, height);
     while w > 1 || h > 1 {
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let src = levels.last().unwrap();
+        let src = levels.last().unwrap().as_chunks::<4>().0;
         let mut dst = vec![0u8; (nw * nh * 4) as usize];
-        for y in 0..nh {
-            for x in 0..nw {
-                for c in 0..4 {
-                    let mut acc = 0.;
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let sx = (x * 2 + dx).min(w - 1);
-                        let sy = (y * 2 + dy).min(h - 1);
-                        let v = src[((sy * w + sx) * 4 + c) as usize];
-                        acc += if srgb && c < 3 {
-                            lut[v as usize]
-                        } else {
-                            v as f32 / 255.
-                        };
-                    }
-                    acc /= 4.;
-                    dst[((y * nw + x) * 4 + c) as usize] = if srgb && c < 3 {
-                        to_srgb(acc)
-                    } else {
-                        (acc * 255. + 0.5) as u8
-                    };
-                }
+        // Odd trailing pixels are outside the floor-sized destination.
+        // A dimension already at one repeats its sole row or column.
+        let used = if w == 1 { 1 } else { 2 * nw as usize };
+        for (y, row) in dst.as_chunks_mut::<4>().0.chunks_exact_mut(nw as usize).enumerate() {
+            let top = 2 * y * w as usize;
+            let bottom = if h == 1 { top } else { top + w as usize };
+            let a = &src[top..top + used];
+            let b = &src[bottom..bottom + used];
+            if w == 1 {
+                row[0] = mip_pixel::<SRGB>(transfer, [a[0]; 2], [b[0]; 2]);
+                continue;
+            }
+            let pairs = a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0);
+            for (pixel, (&first, &second)) in row.iter_mut().zip(pairs) {
+                *pixel = mip_pixel::<SRGB>(transfer, first, second);
             }
         }
         levels.push(dst);
@@ -324,24 +385,44 @@ type ImageKey = ((u64, u64), usize, bool, bool);
 /// models embedding byte-identical images share one decoded mip chain.
 fn shared_image(key: ImageKey, decode: impl FnOnce() -> Result<MipImage>) -> Result<Arc<MipImage>> {
     use std::sync::{Mutex, OnceLock, Weak};
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<ImageKey, Weak<MipImage>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(image) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(Weak::upgrade) {
+    type Slot = Arc<Mutex<Weak<MipImage>>>;
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<ImageKey, Slot>>> = OnceLock::new();
+    // A supplied decoder can recursively import another model. A nested
+    // import must never wait for a decoder already running on this thread.
+    thread_local! { static DECODING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    struct DecodeScope;
+    impl Drop for DecodeScope {
+        fn drop(&mut self) { DECODING.set(false); }
+    }
+    if DECODING.get() {
+        return decode().map(Arc::new);
+    }
+    let slot = {
+        let mut map = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 64 && map.len().is_power_of_two() && !map.contains_key(&key) {
+            map.retain(|_, s| {
+                Arc::strong_count(s) > 1 || s.try_lock().map_or(true, |w| w.strong_count() > 0)
+            });
+        }
+        map.entry(key).or_default().clone()
+    };
+    // Only identical payloads wait for one another. Unrelated decodes
+    // proceed concurrently and failures leave the slot available for retry.
+    let mut weak = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(image) = weak.upgrade() {
         return Ok(image);
     }
+    DECODING.set(true);
+    let _scope = DecodeScope;
     let image = Arc::new(decode()?);
-    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 64 && map.len().is_power_of_two() {
-        map.retain(|_, w| w.strong_count() > 0);
-    }
-    map.insert(key, Arc::downgrade(&image));
+    *weak = Arc::downgrade(&image);
     Ok(image)
 }
 
 fn decode_image(bytes: &[u8], srgb: bool) -> Result<MipImage> {
     let img = image::load_from_memory(bytes)
         .context("decode glTF image")?
-        .to_rgba8();
+        .into_rgba8();
     let (w, h) = img.dimensions();
     ensure!(
         w <= MAX_TEXTURE_DIM && h <= MAX_TEXTURE_DIM,
@@ -523,11 +604,11 @@ fn engine_material(m: &gltf::Material) -> Result<Option<PbrMaterial>> {
 
 /// Load every mesh, material and texture of a glTF/GLB document.
 pub fn load_pbr(bytes: &[u8], external: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<PbrModel> {
-    load_pbr_with(bytes, external, true, None)
+    load_pbr_with(bytes, external, true, None, None)
 }
 /// Inject the host's shared CPU image registry for external or embedded textures.
 pub fn load_pbr_with_decoder(bytes:&[u8],external:impl FnMut(&str)->Result<Vec<u8>>,mut decoder:impl FnMut(&str,&[u8])->Result<crysirror_image::ImageSurface>)->Result<PbrModel>{
-    load_pbr_with(bytes,external,true,Some(&mut decoder))
+    load_pbr_with(bytes,external,true,Some(&mut decoder),None)
 }
 /// Geometry, nodes, skins and animations only (no texture decoding), e.g.
 /// for physics colliders.
@@ -535,28 +616,91 @@ pub fn load_geometry(
     bytes: &[u8],
     external: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<PbrModel> {
-    load_pbr_with(bytes, external, false, None)
+    load_pbr_with(bytes, external, false, None, None)
 }
-fn load_pbr_with(
+/// Decode directly from a storage cache allocation. Image URIs and GLB
+/// views need only a borrowed slice for hashing and image conversion.
+pub fn load_pbr_with_shared_decoder(
     bytes: &[u8],
-    mut external: impl FnMut(&str) -> Result<Vec<u8>>,
+    external: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    mut decoder: impl FnMut(&str, &[u8]) -> Result<crysirror_image::ImageSurface>,
+) -> Result<PbrModel> {
+    load_pbr_with(bytes, external, true, Some(&mut decoder), None)
+}
+
+/// Renderer-private import. Material indices address these slots in document
+/// order. No partially populated image vector can enter the CPU model cache.
+pub struct UploadModel {
+    pub geometry: PbrModel,
+    pub images: Vec<UploadImage>,
+}
+
+pub enum UploadImage {
+    Resident(usize),
+    Pixels(Arc<MipImage>, Option<std::sync::Weak<[u8]>>),
+}
+
+/// A resident index is supplied only for an already loaded external allocation
+/// with the requested color space. Embedded bytes always use the full decoder.
+pub fn load_pbr_for_upload(
+    bytes: &[u8],
+    external: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    mut decoder: impl FnMut(&str, &[u8]) -> Result<crysirror_image::ImageSurface>,
+    mut resident: impl FnMut(&Arc<[u8]>, bool) -> Option<usize>,
+) -> Result<UploadModel> {
+    let mut slots = Vec::new();
+    let mut geometry = load_pbr_with(
+        bytes, external, true, Some(&mut decoder),
+        Some(&mut |source: Option<&Arc<[u8]>>, srgb| {
+            let hit = source.and_then(|bytes| resident(bytes, srgb));
+            slots.push((hit, source.map(Arc::downgrade)));
+            hit.is_some()
+        }),
+    )?;
+    let mut decoded = std::mem::take(&mut geometry.images).into_iter();
+    let mut images = Vec::with_capacity(slots.len());
+    for (hit, source) in slots {
+        images.push(match hit {
+            Some(slot) => UploadImage::Resident(slot),
+            None => UploadImage::Pixels(decoded.next().context("missing imported image")?, source),
+        });
+    }
+    ensure!(decoded.len() == 0, "orphaned imported image");
+    Ok(UploadModel { geometry, images })
+}
+
+trait ExternalBytes: AsRef<[u8]> {
+    fn into_buffer(self) -> Vec<u8>;
+}
+impl ExternalBytes for Vec<u8> {
+    fn into_buffer(self) -> Vec<u8> { self }
+}
+impl ExternalBytes for Arc<[u8]> {
+    fn into_buffer(self) -> Vec<u8> { self.to_vec() }
+}
+
+fn load_pbr_with<B: ExternalBytes>(
+    bytes: &[u8],
+    mut external: impl FnMut(&str) -> Result<B>,
     decode_images: bool,
     mut decoder:Option<&mut dyn FnMut(&str,&[u8])->Result<crysirror_image::ImageSurface>>,
+    mut upload: Option<&mut dyn FnMut(Option<&B>, bool) -> bool>,
 ) -> Result<PbrModel> {
     ensure!(
         bytes.len() <= crate::MAX_IMPORT_BYTES,
         "glTF document exceeds 64 MiB"
     );
-    let converted = crate::interchange::to_gltf(bytes, &mut external)?;
+    let converted = crate::interchange::to_gltf(bytes, &mut |uri| external(uri).map(B::into_buffer))?;
     let doc = gltf::Gltf::from_slice(&converted).context("parse glTF")?;
-    let mut buffers = Vec::new();
+    use std::borrow::Cow;
+    let mut buffers: Vec<Cow<'_, [u8]>> = Vec::new();
     for b in doc.buffers() {
         buffers.push(match b.source() {
-            gltf::buffer::Source::Bin => doc.blob.clone().context("GLB BIN chunk missing")?,
+            gltf::buffer::Source::Bin => Cow::Borrowed(doc.blob.as_deref().context("GLB BIN chunk missing")?),
             gltf::buffer::Source::Uri(u) if u.starts_with("data:") => {
                 bail!("data-URI buffers unsupported")
             }
-            gltf::buffer::Source::Uri(u) => external(u)?,
+            gltf::buffer::Source::Uri(u) => Cow::Owned(external(u)?.into_buffer()),
         });
     }
     let mut model = PbrModel::default();
@@ -589,7 +733,11 @@ fn load_pbr_with(
             if extra.base_color_linear {
                 linear_bases.extend(extra.base_color_texture);
             }
-            for i in [extra.base_color_texture, extra.emissive_texture, extra.specular_texture, extra.toon.as_ref().and_then(|t| t.blend_texture)]
+            let specular = match extra.effect {
+                Some(ShaderEffect::SurfaceIrradianceAtlas { directional: true, .. }) => None,
+                _ => extra.specular_texture,
+            };
+            for i in [extra.base_color_texture, extra.emissive_texture, specular, extra.toon.as_ref().and_then(|t| t.blend_texture)]
                 .into_iter()
                 .flatten()
             {
@@ -614,26 +762,33 @@ fn load_pbr_with(
             break;
         }
         let name=match img.source(){gltf::image::Source::Uri{uri,..}=>uri,_=>"embedded.png"};
-        let data = match img.source() {
+        let source;
+        let (data, original): (&[u8], Option<&B>) = match img.source() {
             gltf::image::Source::View { view, .. } => {
                 let buf = &buffers[view.buffer().index()];
-                buf.get(view.offset()..view.offset() + view.length())
-                    .context("image view out of range")?
-                    .to_vec()
+                let bytes = buf.get(view.offset()..view.offset() + view.length())
+                    .context("image view out of range")?;
+                (bytes, None)
             }
             gltf::image::Source::Uri { uri, .. } if uri.starts_with("data:") => {
                 bail!("data-URI images unsupported")
             }
-            gltf::image::Source::Uri { uri, .. } => external(uri)?,
+            gltf::image::Source::Uri { uri, .. } => {
+                source = external(uri)?;
+                (source.as_ref(), Some(&source))
+            }
         };
-        let key = (content_hash(&data), data.len(), srgb[i], decoder.is_some());
+        if upload.as_mut().is_some_and(|reuse| reuse(original, srgb[i])) {
+            continue;
+        }
+        let key = (content_hash(data), data.len(), srgb[i], decoder.is_some());
         let image = shared_image(key, || {
             Ok(if let Some(ref mut decoder) = decoder {
-                let surface = decoder(name, &data)?;
+                let surface = decoder(name, data)?;
                 surface.validate()?;
                 MipImage { width: surface.width, height: surface.height, levels: mip_chain(surface.width, surface.height, surface.rgba, srgb[i]), srgb: srgb[i] }
             } else {
-                decode_image(&data, srgb[i])?
+                decode_image(data, srgb[i])?
             })
         })?;
         model.images.push(image);
@@ -709,7 +864,7 @@ fn load_pbr_with(
                 ));
                 continue;
             }
-            let r = prim.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+            let r = prim.reader(|b| buffers.get(b.index()).map(AsRef::as_ref));
             let pos: Vec<[f32; 3]> = r.read_positions().context("POSITION")?.collect();
             let indices: Vec<u32> = match r.read_indices() {
                 Some(i) => i.into_u32().collect(),
@@ -728,6 +883,7 @@ fn load_pbr_with(
                 .map(|t| t.into_f32().collect())
                 .unwrap_or_else(|| vec![[0.; 2]; pos.len()]);
             let tangents: Option<Vec<[f32; 4]>> = r.read_tangents().map(|t| t.collect());
+            ensure!(tangents.as_ref().is_none_or(|t| t.len() == pos.len()), "tangent attribute count");
             let mut vertices: Vec<PbrVertex> = (0..pos.len())
                 .map(|i| PbrVertex {
                     position: pos[i],
@@ -761,12 +917,17 @@ fn load_pbr_with(
             };
             let bounds = bounds(&vertices);
             let mut morphs = Vec::new();
-            for (ti, (p, n, _)) in r.read_morph_targets().enumerate() {
+            for (ti, (p, n, tangent)) in r.read_morph_targets().enumerate() {
                 ensure!(ti < MAX_MORPH_TARGETS, "primitive exceeds {MAX_MORPH_TARGETS} morph targets");
                 let p: Vec<[f32; 3]> = p.map(|x| x.collect()).unwrap_or_default();
                 let n: Vec<[f32; 3]> = n.map(|x| x.collect()).unwrap_or_default();
+                // A delta is relative to the authored tangent frame. It cannot
+                // be applied to a basis reconstructed from UV derivatives.
+                let tangent: Vec<[f32; 3]> = tangent.filter(|_| tangents.is_some())
+                    .map(|x| x.collect()).unwrap_or_default();
                 ensure!(
-                    (p.is_empty() || p.len() == pos.len()) && (n.is_empty() || n.len() == pos.len()),
+                    (p.is_empty() || p.len() == pos.len()) && (n.is_empty() || n.len() == pos.len())
+                        && (tangent.is_empty() || tangent.len() == pos.len()),
                     "morph target attribute count"
                 );
                 let mut t = MorphTarget {
@@ -779,11 +940,15 @@ fn load_pbr_with(
                 for i in 0..pos.len() {
                     let dp = p.get(i).copied().unwrap_or([0.; 3]);
                     let dn = n.get(i).copied().unwrap_or([0.; 3]);
-                    if dp.iter().chain(&dn).any(|v| *v != 0.) {
-                        ensure!(dp.iter().chain(&dn).all(|v| v.is_finite()), "non-finite morph delta");
+                    let dt = tangent.get(i).copied().unwrap_or([0.; 3]);
+                    if dp.iter().chain(&dn).chain(&dt).any(|v| *v != 0.) {
+                        ensure!(dp.iter().chain(&dn).chain(&dt).all(|v| v.is_finite()), "non-finite morph delta");
                         t.indices.push(i as u32);
                         t.positions.push(dp);
                         t.normals.push(dn);
+                        if !tangent.is_empty() {
+                            t.tangents.push(dt);
+                        }
                     }
                 }
                 morphs.push(t);
@@ -791,7 +956,7 @@ fn load_pbr_with(
             let aux = match prim.attributes().find(|(s, _)| matches!(s, gltf::Semantic::Extras(n) if n == "AUX")) {
                 None => None,
                 Some((_, a)) => {
-                    let values: Vec<[f32; 4]> = gltf::accessor::Iter::<[f32; 4]>::new(a, |b| buffers.get(b.index()).map(Vec::as_slice))
+                    let values: Vec<[f32; 4]> = gltf::accessor::Iter::<[f32; 4]>::new(a, |b| buffers.get(b.index()).map(AsRef::as_ref))
                         .context("_AUX accessor")?
                         .collect();
                     ensure!(values.len() == pos.len() && values.iter().flatten().all(|v| v.is_finite()), "_AUX attribute count");
@@ -800,7 +965,7 @@ fn load_pbr_with(
             };
             let baked_sun = match prim.attributes().find(|(s, _)| matches!(s, gltf::Semantic::Extras(n) if n == "BAKED_SUN")) {
                 Some((_, a)) => {
-                    let v: Vec<f32> = gltf::accessor::Iter::<f32>::new(a, |b| buffers.get(b.index()).map(Vec::as_slice))
+                    let v: Vec<f32> = gltf::accessor::Iter::<f32>::new(a, |b| buffers.get(b.index()).map(AsRef::as_ref))
                         .context("_BAKED_SUN accessor")?.collect();
                     ensure!(aux.is_some() && v.len() == pos.len() && v.iter().all(|x| x.is_finite()), "_BAKED_SUN attribute count");
                     Some(v)
@@ -840,7 +1005,7 @@ fn load_pbr_with(
         .map(|s| s.nodes().map(|n| n.index()).collect())
         .unwrap_or_default();
     for skin in doc.skins() {
-        let r = skin.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+        let r = skin.reader(|b| buffers.get(b.index()).map(AsRef::as_ref));
         let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
         let inverse_bind = match r.read_inverse_bind_matrices() {
             Some(m) => m.map(|m| glam::Mat4::from_cols_array_2d(&m)).collect(),
@@ -861,7 +1026,7 @@ fn load_pbr_with(
         let mut channels = Vec::new();
         let mut duration = 0f32;
         for c in a.channels() {
-            let r = c.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+            let r = c.reader(|b| buffers.get(b.index()).map(AsRef::as_ref));
             let times: Vec<f32> = r.read_inputs().context("animation input")?.collect();
             use gltf::animation::util::ReadOutputs as O;
             let (path, values): (ChannelPath, Vec<[f32; 4]>) =
@@ -943,6 +1108,250 @@ pub fn load_hdr(bytes: &[u8]) -> Result<HdrImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tangent_morph_glb_combines_targets_and_rejects_invalid_streams() -> Result<()> {
+        use crate::interchange::glb;
+        let mut doc = glb::Document::default();
+        doc.meshes.push(("triangle".into(), vec![glb::Primitive {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            normals: vec![[0., 0., 1.]; 3],
+            tangents: vec![[1., 0., 0., -1.]; 3],
+            indices: vec![0, 1, 2],
+            targets: vec![vec![[0.; 3]; 3]; 3],
+            target_names: vec!["x".into(), "y".into(), "none".into()],
+            target_tangents: vec![
+                vec![[-1., 0., 0.], [0.; 3], [0.; 3]],
+                vec![[0., 2., 0.], [0.; 3], [0.; 3]],
+                vec![],
+            ],
+            ..Default::default()
+        }]));
+        doc.nodes.push(glb::Node { mesh: Some(0), ..glb::Node::named("triangle") });
+        doc.roots.push(0);
+        let model = load_pbr(&doc.to_glb()?, |_| unreachable!())?;
+        let p = &model.meshes[0][0];
+        assert!(p.morphs[2].tangents.is_empty());
+        assert!(p.morphed(|_| 0.).is_none());
+        let vertices = p.morphed(|name| match name { "x" => 0.25, "y" => 0.5, _ => 0. }).unwrap();
+        assert_eq!(vertices[0].tangent, [0.6, 0.8, 0., -1.]);
+        assert_eq!(vertices[1..], p.vertices[1..]);
+        let cancelled = p.morphed(|name| if name == "x" { 1. } else { 0. }).unwrap();
+        assert_eq!(cancelled, p.vertices);
+
+        doc.meshes[0].1[0].target_tangents[0][0][0] = f32::NAN;
+        assert!(doc.to_glb().is_err());
+        doc.meshes[0].1[0].target_tangents[0] = vec![[0.; 3]; 2];
+        assert!(doc.to_glb().is_err());
+        doc.meshes[0].1[0].target_tangents[0] = vec![[0.; 3]; 3];
+        doc.meshes[0].1[0].tangents.clear();
+        assert!(doc.to_glb().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pbr_png_keeps_base_rgba_and_filtered_mips() -> Result<()> {
+        let source = crysirror_image::ImageSurface {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 255, 0, 0, 255, 255, 254],
+        };
+        let png = crysirror_image::encode_png_quick(&source)?;
+        for (srgb, mid) in [(false, 128), (true, 188)] {
+            let decoded = decode_image(&png, srgb)?;
+            assert_eq!((decoded.width, decoded.height, decoded.srgb), (2, 1, srgb));
+            assert_eq!(decoded.levels.len(), 2);
+            assert_eq!(decoded.levels[0], source.rgba);
+            assert_eq!(decoded.levels[1], [mid, mid, 255, 127]);
+        }
+        assert!(decode_image(&png[..png.len() / 2], false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn importer_reads_cached_images_without_copying_the_source() {
+        let bytes = br#"{"asset":{"version":"2.0"},"images":[{"uri":"cached.png"}]}"#;
+        let pixels = Arc::<[u8]>::from([1, 42, 87, 235, 11, 16, 39, 255]);
+        let mut decoded = false;
+        let model = load_pbr_with_shared_decoder(
+            bytes,
+            |path| {
+                assert_eq!(path, "cached.png");
+                Ok(pixels.clone())
+            },
+            |_, data| {
+                assert!(std::ptr::eq(data, &*pixels));
+                decoded = true;
+                Ok(crysirror_image::ImageSurface { width: 2, height: 1, rgba: data.to_vec() })
+            },
+        ).unwrap();
+        assert!(decoded);
+        assert_eq!(model.images[0].levels[0].as_slice(), &*pixels);
+        assert_eq!(model.images[0].levels.len(), 2);
+        assert_eq!(Arc::strong_count(&pixels), 1);
+    }
+
+    #[test]
+    fn concurrent_texture_imports_share_work_and_release_pixels() {
+        use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}};
+        let key = ((91, 3107), 4, true, false);
+        let image = || MipImage { width: 1, height: 1, levels: vec![vec![7; 4]], srgb: true };
+        assert!(shared_image(key, || anyhow::bail!("failed decode")).is_err());
+        let decodes = AtomicUsize::new(0);
+        let start = Barrier::new(4);
+        let images = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                start.wait();
+                shared_image(key, || {
+                    decodes.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    Ok(image())
+                }).unwrap()
+            })).collect();
+            jobs.into_iter().map(|job| job.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(decodes.load(Ordering::SeqCst), 1);
+        assert!(images.iter().all(|i| Arc::ptr_eq(i, &images[0])));
+        let weak = Arc::downgrade(&images[0]);
+        drop(images);
+        assert!(weak.upgrade().is_none());
+        let nested = shared_image(key, || {
+            let _inner = shared_image(key, || Ok(image()))?;
+            Ok(image())
+        }).unwrap();
+        assert_eq!(nested.levels[0], [7; 4]);
+    }
+
+    // Scalar per-channel filter retained as an independent traversal oracle.
+    fn mip_chain_reference(width: u32, height: u32, rgba: Vec<u8>, srgb: bool) -> Vec<Vec<u8>> {
+        static TABLE: std::sync::LazyLock<MipTransfer> = std::sync::LazyLock::new(MipTransfer::new);
+        let transfer = &*TABLE;
+        let mut levels = vec![rgba];
+        let (mut w, mut h) = (width, height);
+        while w > 1 || h > 1 {
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let src = levels.last().unwrap();
+            let mut dst = vec![0u8; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    for c in 0..4 {
+                        let mut acc = 0.;
+                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                            let sx = (x * 2 + dx).min(w - 1);
+                            let sy = (y * 2 + dy).min(h - 1);
+                            let v = src[((sy * w + sx) * 4 + c) as usize];
+                            acc += if srgb && c < 3 {
+                                transfer.linear[v as usize]
+                            } else {
+                                v as f32 / 255.
+                            };
+                        }
+                        acc /= 4.;
+                        dst[((y * nw + x) * 4 + c) as usize] = if srgb && c < 3 {
+                            transfer.encode(acc)
+                        } else {
+                            (acc * 255. + 0.5) as u8
+                        };
+                    }
+                }
+            }
+            levels.push(dst);
+            (w, h) = (nw, nh);
+        }
+        levels
+    }
+
+    fn mip_test_pixels(w: u32, h: u32) -> Vec<u8> {
+        let mut state = 0x4b96_21d5u32;
+        (0..w * h * 4).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        }).collect()
+    }
+
+    fn compare_mips(srgb: bool) {
+        for (w, h) in (1..=17).flat_map(|w| (1..=17).map(move |h| (w, h)))
+            .chain([(1, 257), (256, 1), (511, 127), (512, 256), (301, 512)])
+        {
+            let rgba = mip_test_pixels(w, h);
+            let expected = mip_chain_reference(w, h, rgba.clone(), srgb);
+            let actual = mip_chain(w, h, rgba, srgb);
+            assert_eq!(actual.len(), expected.len());
+            for (level, (got, want)) in actual.iter().zip(&expected).enumerate() {
+                assert!(got == want, "{w}x{h} level {level} srgb={srgb}");
+            }
+        }
+    }
+
+    #[test]
+    fn mip_chain_linear_matches_scalar_bytes() {
+        compare_mips(false);
+    }
+
+    #[test]
+    fn mip_chain_srgb_matches_scalar_bytes() {
+        compare_mips(true);
+    }
+
+    #[test]
+    #[ignore = "manual CPU timing, run with --ignored --nocapture"]
+    fn mip_chain_timing() {
+        use std::{hint::black_box, time::Instant};
+        const EDGE: u32 = 2048;
+        let rgba = mip_test_pixels(EDGE, EDGE);
+        for srgb in [false, true] {
+            let time = |filter: fn(u32, u32, Vec<u8>, bool) -> Vec<Vec<u8>>| {
+                let input = rgba.clone();
+                let start = Instant::now();
+                let chain = black_box(filter(EDGE, EDGE, input, srgb));
+                (start.elapsed(), chain)
+            };
+            let mut scalar = Vec::new();
+            let mut rows = Vec::new();
+            for pass in 0..6 {
+                let ((a, expected), (b, actual)) = if pass % 2 == 0 {
+                    (time(mip_chain_reference), time(mip_chain))
+                } else {
+                    let optimized = time(mip_chain);
+                    (time(mip_chain_reference), optimized)
+                };
+                assert!(expected == actual);
+                if pass > 0 {
+                    scalar.push(a);
+                    rows.push(b);
+                }
+            }
+            scalar.sort_unstable();
+            rows.sort_unstable();
+            eprintln!("{EDGE}x{EDGE} srgb={srgb} median scalar={:?} rows={:?}", scalar[2], rows[2]);
+        }
+    }
+
+    #[test]
+    fn mip_transfer_preserves_every_rounding_boundary() {
+        let transfer = MipTransfer::new();
+        let reference: Vec<_> = (0..255).map(|k| {
+            let s = (k as f32 + 0.5) / 255.;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        }).collect();
+        let check = |c: f32| assert_eq!(transfer.encode(c), reference.partition_point(|&t| t <= c) as u8);
+        for &t in &reference {
+            check(f32::from_bits(t.to_bits() - 1));
+            check(t);
+            check(f32::from_bits(t.to_bits() + 1));
+        }
+        for i in 0..=4096 {
+            check(i as f32 / 4096.);
+        }
+        for a in transfer.linear {
+            for b in transfer.linear {
+                check((a + b) * 0.5);
+            }
+        }
+    }
+
     #[test]
     fn mip_chain_reaches_one_pixel_and_averages_in_linear_space() {
         let rgba = [0u8, 0, 0, 255, 255, 255, 255, 255].repeat(2);

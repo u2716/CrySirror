@@ -217,6 +217,11 @@ impl Mx {
     }
 }
 
+/// What RCPSS gives, for host versions of guest routines.
+pub fn reciprocal(v: f32) -> f32 {
+    f32::from_bits(approx(v.to_bits(), false))
+}
+
 /// RCP (reciprocal) / RSQRT approximations on single precision.
 fn approx(bits: u32, sqrt: bool) -> u32 {
     let v = f32::from_bits(bits);

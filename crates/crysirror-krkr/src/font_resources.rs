@@ -6,6 +6,7 @@
 //! Both native extraction policies use the engine capability storage: no
 //! temporary installation or global OS font registration is needed.
 use crate::natives::{Rt, font_property};
+use std::borrow::Cow;
 use crysirror_core::service::{FontInfo, FontJob, FontLibrary, FontLoadSource, FontLoadSpec, FontLoadState};
 use crysirror_tjs2::{
     runtime::{ObjectHandle, Variant},
@@ -272,8 +273,53 @@ fn outline_alias(rt: &mut Rt, font: ObjectHandle) -> Result<String> {
     Ok(rt.host().font.clone())
 }
 
+// FreeTypeFontRasterizer::GetTextExtent and GetBitmap use the same
+// replacement order. Keep default-ignorable codepoints and bitmap runs intact.
+fn outline_text<'a>(rt: &Rt, alias: &str, text: &'a str) -> Result<Cow<'a, str>> {
+    let Some(lib) = &rt.host().fonts.library else { return Ok(Cow::Borrowed(text)) };
+    if rt.host().font_rasterizer_preference != 0
+        || !lib.is_loaded(alias).map_err(|e| TjsError::runtime(e.to_string()))?
+    {
+        return Ok(Cow::Borrowed(text));
+    }
+    Ok(replace_missing(text, |ch| matches!(lib.glyph_id(alias, ch), Ok(0))))
+}
+
+fn replace_missing(text: &str, missing: impl Fn(char) -> bool) -> Cow<'_, str> {
+    let mut output = String::new();
+    let mut start = 0;
+    let mut replacement = None;
+    for (at, ch) in text.char_indices() {
+        if ch.is_control() || matches!(ch, '?' | '\u{fffd}' | '\u{200b}'..='\u{200f}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}') || !missing(ch) {
+            continue;
+        }
+        let glyph = *replacement.get_or_insert_with(|| {
+            ['\u{fffd}', '?'].into_iter().find(|&c| !missing(c))
+        });
+        let Some(glyph) = glyph else { return Cow::Borrowed(text) };
+        output.push_str(&text[start..at]);
+        output.push(glyph);
+        start = at + ch.len_utf8();
+    }
+    if start == 0 { return Cow::Borrowed(text); }
+    output.push_str(&text[start..]);
+    Cow::Owned(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn freetype_fallback_preserves_joiners_and_variation_selectors() {
+        assert_eq!(replace_missing("a😀b", |c| c == '😀'), "a�b");
+        assert_eq!(replace_missing("中\u{200d}日\u{fe0f}", |c| c != '?'), "?\u{200d}?\u{fe0f}");
+        assert_eq!(replace_missing("中", |_| true), "中");
+    }
+}
+
 pub(crate) struct FontRun<'a> {
-    pub text: &'a str,
+    pub text: Cow<'a, str>,
     pub alias: String,
     pub raster: RasterSize,
     pub mapped: bool,
@@ -286,7 +332,7 @@ pub(crate) fn text_runs<'a>(rt: &mut Rt, font: ObjectHandle, em: u64, text: &'a 
     let Some(mapped) = mapped_alias(rt, font)?.map(str::to_owned) else {
         let alias = outline_alias(rt, font)?;
         let raster = raster_size(rt, font, &alias, em)?;
-        return Ok(vec![FontRun { text, alias, raster, mapped: false }]);
+        return Ok(vec![FontRun { text: outline_text(rt, &alias, text)?, alias, raster, mapped: false }]);
     };
     let library = rt.host().fonts.library.clone()
         .ok_or_else(|| TjsError::runtime("engine font library absent"))?;
@@ -306,7 +352,8 @@ pub(crate) fn text_runs<'a>(rt: &mut Rt, font: ObjectHandle, em: u64, text: &'a 
         let end = segments.get(i + 1).map_or(text.len(), |(next, _)| *next);
         let alias = if bitmap { &mapped } else { outline.as_ref().expect("outline fallback") };
         Ok(FontRun {
-            text: &text[start..end], alias: alias.clone(),
+            text: if bitmap { Cow::Borrowed(&text[start..end]) } else { outline_text(rt, alias, &text[start..end])? },
+            alias: alias.clone(),
             raster: raster_size(rt, font, alias, em)?, mapped: bitmap,
         })
     }).collect()

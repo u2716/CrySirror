@@ -4,7 +4,7 @@ Status: accepted.
 
 ## Decision
 
-Complete the named decoder migration from arc_unpacker at the inspected clean
+Migrate the specified decoders from upstream
 commit `456834ecf2e5686813802c37efd829310485c57d`. The optional GPL plugin
 contains binary layouts and native codecs; CrySirror owns the reusable resource,
 image, audio-container, key, transform, task and VFS contracts. A VM is not needed

@@ -75,7 +75,7 @@ impl Runtime {
     }
 
     fn gc_accounting_work(&mut self) -> Result<()> {
-        let work = (self.heap.stats().slots as u64).checked_add(1)
+        let work = (self.heap.slot_count() as u64).checked_add(1)
             .ok_or_else(|| Error::ResourceLimit("GC accounting work counter overflow".into()))?;
         self.steps = self.steps.checked_add(work)
             .ok_or_else(|| Error::ResourceLimit("GC accounting work counter overflow".into()))?;
@@ -187,7 +187,7 @@ impl Runtime {
             "CollectionCount" => {
                 let generation = args[0].as_i32()?;
                 if generation < 0 { return Err(self.gc_range("generation")); }
-                let count = if generation == 0 { self.heap.stats().collections as i32 } else { 0 };
+                let count = if generation == 0 { self.heap.collection_count() as i32 } else { 0 };
                 Ok(Some(Value::I32(count)))
             }
             "GetGeneration" => {

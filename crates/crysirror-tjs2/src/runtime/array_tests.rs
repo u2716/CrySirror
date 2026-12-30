@@ -491,3 +491,97 @@ fn load_struct_restores_a_binary_pack_into_the_receiver() {
             .starts_with(b"KBAD100\0")
     );
 }
+
+#[test]
+fn fresh_arrays_preserve_independent_members_lengths_and_extensions() {
+    let mut rt = Runtime::with_host(StorageHost::default());
+    let first = rt.alloc_array_object(vec![Variant::Integer(1)]);
+    let second = rt.alloc_array_object(vec![Variant::Integer(2)]);
+    assert!(
+        rt.heap[first.0]
+            .members
+            .shares_array_methods(&rt.heap[second.0].members)
+    );
+    let initial = rt.object_members(second);
+    let push = rt.object_member(second, "push");
+    assert!(push.object_handle().is_some());
+    rt.set_object_member(first, "push", Variant::Void);
+    rt.set_object_member(first, "1", Variant::Integer(3));
+    assert!(rt.delete_object_member(first, "sort"));
+    assert!(
+        !rt.heap[first.0]
+            .members
+            .shares_array_methods(&rt.heap[second.0].members)
+    );
+    assert_eq!(rt.object_member(first, "length"), Variant::Integer(2));
+    assert_eq!(rt.object_member(second, "length"), Variant::Integer(1));
+    assert_eq!(rt.object_member(second, "0"), Variant::Integer(2));
+    assert_eq!(rt.object_member(second, "push"), push);
+    assert_eq!(rt.object_members(second), initial);
+
+    rt.register_array_extension("plugin", Variant::Integer(7));
+    let third = rt.alloc_array_object(vec![Variant::Integer(2)]);
+    assert_eq!(rt.object_members(second), rt.object_members(third));
+    assert_eq!(rt.object_member(third, "plugin"), Variant::Integer(7));
+    rt.register_array_extension("0", Variant::Integer(42));
+    for _ in 0..2 {
+        let a = rt.alloc_array_object(vec![Variant::Void]);
+        assert_eq!(rt.object_member(a, "0"), Variant::Integer(42));
+    }
+}
+
+#[test]
+fn array_members_and_elements_remain_gc_roots_after_writes() {
+    let mut rt = Runtime::with_host(StorageHost::default());
+    let method = rt.alloc_ordinary_object();
+    rt.register_array_extension("plugin", Variant::Object(method));
+    let child = rt.alloc_ordinary_object();
+    let extra = rt.alloc_ordinary_object();
+    let a = rt.alloc_array_object(vec![Variant::Object(child)]);
+    let b = rt.alloc_array_object(vec![Variant::Void]);
+    rt.set_object_member(b, "plugin", Variant::Object(extra));
+    rt.collect_garbage(&[Variant::Object(a), Variant::Object(b)]);
+    assert!(rt.object_valid(child) && rt.object_valid(extra) && rt.object_valid(method));
+    rt.collect_garbage(&[Variant::Object(a)]);
+    assert!(!rt.object_valid(extra));
+    assert_eq!(rt.object_member(a, "plugin"), Variant::Object(method));
+}
+
+#[test]
+fn replacing_an_array_extension_releases_old_roots() {
+    let mut rt = Runtime::with_host(StorageHost::default());
+    let a = rt.alloc_dictionary_object();
+    rt.register_array_extension("data", Variant::Object(a));
+    let b = rt.alloc_dictionary_object();
+    let first = rt.alloc_array_object(vec![Variant::Object(b)]);
+    let other = rt.alloc_array_object(vec![Variant::Void]);
+    let c = rt.alloc_dictionary_object();
+    rt.set_object_member(first, "x", Variant::Object(c));
+    let roots = [Variant::Object(first), Variant::Object(other)];
+    rt.collect_garbage(&roots);
+    assert_eq!(rt.object_member(first, "0"), Variant::Object(b));
+    assert_eq!(rt.object_member(other, "0"), Variant::Void);
+    assert_eq!(rt.object_member(other, "data"), Variant::Object(a));
+    assert_eq!(rt.object_member(other, "x"), Variant::Void);
+    assert_eq!(rt.object_member(first, "x"), Variant::Object(c));
+    assert!(rt.object_valid(a) && rt.object_valid(b) && rt.object_valid(c));
+    rt.register_array_extension("data", Variant::Integer(6));
+    rt.collect_garbage(&roots[1..]);
+    assert!(!rt.object_valid(a) && !rt.object_valid(b) && !rt.object_valid(c));
+    assert_eq!(rt.object_member(other, "data"), Variant::Integer(6));
+}
+
+#[test]
+fn length_extensions_keep_their_setter_effects() {
+    for key in ["count", "length"] {
+        let mut rt = Runtime::with_host(StorageHost::default());
+        let a = rt.alloc_array_object(vec![Variant::Integer(7)]);
+        rt.register_array_extension(key, Variant::Integer(2));
+        for _ in 0..2 {
+            let b = rt.alloc_array_object(vec![Variant::Integer(9)]);
+            assert_eq!(rt.object_member(b, "0"), Variant::Integer(9));
+            assert_eq!(rt.object_member(b, "length"), Variant::Integer(2));
+            assert_eq!(rt.object_member(a, "count"), Variant::Integer(2));
+        }
+    }
+}

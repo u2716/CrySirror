@@ -33,7 +33,7 @@ fn invalid_s25_and_warc_inputs_fail_without_panics_or_budget_leaks(){
     let r=registry();let cx=DecodeContext::new(ClientId(4));for id in ["shiina-rio/s25","shiina-rio/warc"]{for n in 0..80 {let input=vec![0;n];assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||r.open(memory(input),Some(id),&cx))).is_ok());assert_eq!(cx.resident_bytes(),0);}}
 }
 #[test]
-#[ignore="requires complete pinned arc_unpacker checkout; no external image fixture is distributed"]
+#[ignore="requires complete pinned upstream checkout; no external image fixture is distributed"]
 fn pinned_s25_corpus_pixels_match_original_expected_images(){
     let root=std::path::PathBuf::from(std::env::var("ARC_UNPACKER_SOURCE").expect("ARC_UNPACKER_SOURCE"));let head=std::process::Command::new("git").arg("-C").arg(&root).args(["rev-parse","HEAD"]).output().unwrap();assert_eq!(String::from_utf8(head.stdout).unwrap().trim(),"456834ecf2e5686813802c37efd829310485c57d");let dir=root.join("tests/dec/shiina_rio/files/s25");
     let r=registry();let cx=DecodeContext::new(ClientId(7));

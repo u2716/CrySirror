@@ -4,54 +4,36 @@
 use super::{Engine, R, Runtime, Shared, Value, access_scalar, crc32, host};
 use crate::native::bind::{
     managed_utf16,
-    props::mono6::{component_receiver, matches_call, verified_linux_core},
+    props::mono6::{component_receiver, conflicting_core_target, matches_call},
 };
 use crysirror_dotnet::clr::{TypeHandle, metadata::TypeSig, runtime::MethodKey};
 
 const OWNER: &str = "UnityEngine.Animator";
 const CLASS: i32 = 95;
-const LINUX: i32 = 24;
 const MAX_NAME_UNITS: usize = 4096;
-const MODULES: &[(&str, [u8; 16])] = &[
-    (
-        "2023.2.22f1",
-        [
-            0xd0, 0x02, 0xd7, 0xe4, 0x77, 0x35, 0x4b, 0x46, 0x85, 0x15, 0xfc, 0x4a, 0x21, 0xdd,
-            0xa2, 0xfe,
-        ],
-    ),
-    (
-        "6000.0.85f2",
-        [
-            0xb4, 0xbd, 0x76, 0x44, 0x21, 0xe0, 0xb3, 0x4f, 0x88, 0xc3, 0xfa, 0x30, 0x7c, 0xcb,
-            0x1a, 0xbe,
-        ],
-    ),
-    (
-        "6000.7.0f1",
-        [
-            0x81, 0x43, 0xb0, 0x11, 0xff, 0x6d, 0x7e, 0x41, 0x85, 0xfc, 0x04, 0xc6, 0xb2, 0xb9,
-            0x6e, 0x76,
-        ],
-    ),
-];
 
+// Tokens and module IDs vary across player builds. Each family validates its
+// actual static InternalCall signatures and receiver before using this module.
 pub(in crate::native::bind::animation) fn verified(vm: &Runtime, e: &Engine) -> Option<usize> {
-    let (_, exact) = MODULES
-        .iter()
-        .find(|(version, _)| *version == e.unity_version.as_str())?;
-    let i = e.bundles().ok()?.resource_file?;
-    if e.files().ok()?.files.get(i)?.file.platform != LINUX {
+    if conflicting_core_target(vm, e) {
         return None;
     }
-    if !vm.assemblies().any(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && verified_linux_core(e, a.module_version_id)
-    }) {
-        return None;
+    if let Some(target) = e.build_target {
+        let index = e.bundles().ok()?.resource_file?;
+        if e.files().ok()?.files.get(index)?.file.platform != target {
+            return None;
+        }
     }
-    vm.assemblies()
-        .find(|(_, a)| a.name == "UnityEngine.AnimationModule" && a.module_version_id == *exact)
-        .map(|(i, _)| i)
+    let module = |name: &str| {
+        let mut ids = vm
+            .assemblies()
+            .filter(|(_, a)| a.name == name)
+            .map(|(i, _)| i);
+        let id = ids.next()?;
+        ids.next().is_none().then_some(id)
+    };
+    module("UnityEngine.CoreModule")?;
+    module("UnityEngine.AnimationModule")
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +41,8 @@ enum Op {
     Read,
     Write,
     Trigger(bool),
+    Damp,
+    Curve,
 }
 #[derive(Clone, Copy)]
 enum Kind {
@@ -89,11 +73,14 @@ impl Kind {
 enum Selector {
     Id,
     Name(TypeHandle),
+    String,
 }
 
-const CALLS: [(&str, Kind, Op); 8] = [
+const CALLS: [(&str, Kind, Op); 10] = [
     ("GetFloat", Kind::Float, Op::Read),
     ("SetFloat", Kind::Float, Op::Write),
+    ("SetFloat", Kind::Float, Op::Damp),
+    ("IsParameterControlledByCurve", Kind::Bool, Op::Curve),
     ("GetBool", Kind::Bool, Op::Read),
     ("SetBool", Kind::Bool, Op::Write),
     ("GetInteger", Kind::Integer, Op::Read),
@@ -111,8 +98,12 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     };
     for (verb, kind, op) in CALLS {
         for suffix in ["ID", "String"] {
-            let argc = if matches!(op, Op::Write) { 3 } else { 2 };
-            let name = format!("{verb}{suffix}_Injected");
+            let (argc, extra) = match op {
+                Op::Write => (3, ""),
+                Op::Damp => (5, "Damp"),
+                _ => (2, ""),
+            };
+            let name = format!("{verb}{suffix}{extra}_Injected");
             let Ok(method) = vm.find_method(assembly, OWNER, &name, argc) else {
                 continue;
             };
@@ -128,6 +119,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             let def = def.clone();
             let (selector_type, selector_name, selector) = if suffix == "ID" {
                 (TypeSig::I4, "System.Int32", Selector::Id)
+            } else if def.signature.params[1] == TypeSig::String {
+                (TypeSig::String, "System.String", Selector::String)
             } else {
                 let Some((s, t)) = managed_utf16::parameter(vm, assembly, &def.signature.params[1])
                 else {
@@ -142,13 +135,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             let mut args = vec![TypeSig::I, selector_type];
             let mut arg_names = vec!["System.IntPtr", selector_name];
             let (label, value_sig) = kind.signature();
-            let ret = if matches!(op, Op::Read) {
+            let ret = if matches!(op, Op::Read | Op::Curve) {
                 value_sig.clone()
             } else {
                 TypeSig::Void
             };
-            if matches!(op, Op::Write) {
-                args.push(value_sig);
+            for _ in 2..argc {
+                args.push(value_sig.clone());
                 arg_names.push(label);
             }
             if !matches_call(&def, &args, &ret) {
@@ -167,6 +160,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 let selector_arg = &a[1];
                 let hash = match (&selector, selector_arg) {
                     (Selector::Id, Value::I32(hash)) => *hash as u32,
+                    (Selector::String, Value::Null) => crc32(""),
+                    (Selector::String, arg) => crc32(&crate::native::text(vm, arg)?),
                     (Selector::Name(name), arg) => {
                         // The original hashes a length-delimited UTF-8 conversion;
                         // null/empty both reach ID zero, not any arbitrary name.
@@ -182,11 +177,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                         _ => return Err(host("wrong Animator parameter value")),
                     }
                 }
+                if matches!(op, Op::Curve) {
+                    return Ok(Some(Value::I32(i32::from(super::super::controlled(
+                        &engine, id, hash,
+                    )?))));
+                }
+                if matches!(op, Op::Damp) && !a[2..].iter().all(|v| matches!(v, Value::F32(_))) {
+                    return Err(host("wrong damped Animator parameter value"));
+                }
                 let write = !matches!(op, Op::Read);
                 match kind {
-                    Kind::Float => {
-                        super::super::blend::access_float(&engine, id, hash, write, false, &a[2..])
-                    }
+                    Kind::Float => super::super::blend::access_float(
+                        &engine,
+                        id,
+                        hash,
+                        write,
+                        matches!(op, Op::Damp),
+                        &a[2..],
+                    ),
                     _ => access_scalar(
                         &engine,
                         id,

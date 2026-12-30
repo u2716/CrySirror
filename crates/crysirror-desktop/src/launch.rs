@@ -73,6 +73,7 @@ pub fn offscreen(
         runtime(&mut core)?.host.mesh_frame_history =
             Some(materializer.mesh_frame_history_provider());
     }
+    runtime(&mut core)?.host.program_device = Some(materializer.program_device_provider());
     runtime(&mut core)?.set_canvas_image_presenter(true);
     runtime(&mut core)?.vfx.set_offline_cpu_fences(true);
     app::settle_vm_preparations(runtime(&mut core)?)?;
@@ -158,12 +159,18 @@ pub fn offscreen(
         };
         rt.host.publish_input_sources(input.sources_at(frame,frame_input))?;
         // Developer diagnostic: the window close button, without a window.
-        if close_frame == Some(frame) {
-            if let app::Core::Plain(rt) = &mut core {
-                if !rt.request_close() {
-                    break;
-                }
-            }
+        // Mounted projects also own native sessions through Core::Scripted.
+        // Deliver the same close event as the windowed host for both paths.
+        if close_frame == Some(frame) && !runtime(&mut core)?.request_close() {
+            break;
+        }
+        // Unpaced runs tick far faster than wall time: let a starting media
+        // resource deliver its first frame and audio track (bounded) so the
+        // movie starts at the tick it would under real pacing. Native time
+        // and completion receipts are unchanged.
+        let media_wait = std::time::Instant::now();
+        while runtime(&mut core)?.host.media.has_loading() && media_wait.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let completion_deadline = std::time::Instant::now() + std::time::Duration::from_millis(16);
         let step = crysirror_tasks::with_completion_deadline(completion_deadline, || -> Result<()> {
@@ -287,6 +294,10 @@ pub fn offscreen(
         eprintln!("offline native mix: ticks={first}:{last} samples={} stereo_rate=48000 device_opened=false",pcm_out.len());
     }
     let stats = app::capture_existing(&mut materializer, rt, font, output)?;
+    if let Some(path) = std::env::var_os("CRYSIRROR_HEADLESS_POSE_CROSSINGS") {
+        let report = rt.generated_pose_crossings()?;
+        std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+    }
     println!(
         "{}",
         serde_json::json!({"output":output, "gpu":adapter, "stats":stats,

@@ -74,7 +74,10 @@ fn decode_bc2(data: &[u8], w: usize, h: usize, out: &mut [u32]) {
 
 /// Decode straight into the output rows. Adjacent tiles in an atlas often share
 /// all sixteen encoded bytes. Only an all-zero RGBA tile can skip the row writes.
-fn decode_bc3_rgba(width: usize, height: usize, data: &[u8]) -> Vec<u8> {
+fn decode_rgba_tiles(
+    width: usize, height: usize, data: &[u8],
+    decode_tile: impl Fn(&[u8], &mut [u32]),
+) -> Vec<u8> {
     let stride = width * 4;
     let blocks_per_row = width.div_ceil(4);
     let mut rgba = vec![0; stride * height];
@@ -85,7 +88,7 @@ fn decode_bc3_rgba(width: usize, height: usize, data: &[u8]) -> Vec<u8> {
         for (column, block) in encoded.chunks_exact(16).enumerate() {
             if previous != Some(block) {
                 let mut pixels = [0u32; 16];
-                texture2ddecoder::decode_bc3_block(block, &mut pixels);
+                decode_tile(block, &mut pixels);
                 tile = pixels.map(|pixel| {
                     let [b, g, r, a] = pixel.to_le_bytes();
                     [r, g, b, a]
@@ -121,11 +124,13 @@ pub fn decode(kind: Block, width: u32, height: u32, data: &[u8]) -> Result<Image
             decode_bc2(data, w, h, out);
             Ok(())
         },
-        Block::Bc3 => return Ok(ImageSurface { width, height, rgba: decode_bc3_rgba(w, h, data) }),
+        Block::Bc3 => return Ok(ImageSurface { width, height, rgba: decode_rgba_tiles(w, h, data, texture2ddecoder::decode_bc3_block) }),
         Block::Bc4 => texture2ddecoder::decode_bc4,
         Block::Bc5 => texture2ddecoder::decode_bc5,
         Block::Bc6hUnsigned => texture2ddecoder::decode_bc6_unsigned,
-        Block::Bc7 => texture2ddecoder::decode_bc7,
+        Block::Bc7 => return Ok(ImageSurface {
+            width, height, rgba: decode_rgba_tiles(w, h, data, texture2ddecoder::decode_bc7_block),
+        }),
         Block::Pvrtc2 => texture2ddecoder::decode_pvrtc_2bpp,
         Block::Pvrtc4 => texture2ddecoder::decode_pvrtc_4bpp,
         Block::Etc1 => texture2ddecoder::decode_etc1,
@@ -174,6 +179,28 @@ mod tests {
                 [r, g, b, a]
             }).collect();
             assert_eq!(decode(Block::Bc3, width, height, &data).unwrap().rgba, expected);
+        }
+    }
+
+    #[test]
+    fn bc7_tiles_match_reference_for_every_mode_and_partial_edges() {
+        for (w, h) in [(1, 1), (3, 8), (9, 13), (42, 25), (259, 278)] {
+            let mut data = vec![0; Block::Bc7.level_bytes(w, h)];
+            for (i, block) in data.chunks_exact_mut(16).enumerate() {
+                let k = i / 2;
+                if k % 9 == 8 { continue; }
+                for (j, v) in block.iter_mut().enumerate() {
+                    *v = (k * 113 + j * 79) as u8;
+                }
+                block[0] = 1 << (k % 9);
+            }
+            let mut expected = vec![0; (w * h) as usize];
+            texture2ddecoder::decode_bc7(&data, w as usize, h as usize, &mut expected).unwrap();
+            let expected: Vec<u8> = expected.into_iter().flat_map(|p| {
+                let [b, g, r, a] = p.to_le_bytes();
+                [r, g, b, a]
+            }).collect();
+            assert_eq!(decode(Block::Bc7, w, h, &data).unwrap().rgba, expected);
         }
     }
 

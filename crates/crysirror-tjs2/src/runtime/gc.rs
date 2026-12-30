@@ -11,11 +11,18 @@ use super::*;
 use crate::runtime::object::{Object, ObjectKind};
 
 impl<H: TjsHost + 'static> Runtime<H> {
+    /// Whether a collection can run at this VM boundary. A suspended call
+    /// can still have live frames. In that case callers should keep a pending
+    /// collection request instead of treating a zero return as a completed sweep.
+    pub fn can_collect_garbage(&self) -> bool {
+        self.call_depth == 0
+    }
+
     /// Collect garbage. Only valid outside script execution (no live VM
     /// frames on the Rust stack); returns the number of freed objects, or 0
     /// when called during execution.
     pub fn collect_garbage(&mut self, extra: &[Variant]) -> usize {
-        if self.call_depth != 0 {
+        if !self.can_collect_garbage() {
             return 0;
         }
         let t0 = std::time::Instant::now();
@@ -91,7 +98,17 @@ impl<H: TjsHost + 'static> Runtime<H> {
                 }
                 _ => {}
             }
-            object.members.for_each_value(|v| value_handles(v, &mut children));
+            // Shared native functions and extensions are already rooted above.
+            // Only an exact match to the current template can skip these symbols.
+            let initial = matches!(
+                &object.kind,
+                ObjectKind::Array { elements }
+                    if self.array_template(elements.len())
+                        .is_some_and(|template| object.members.shares_array_methods(template))
+            );
+            if !initial {
+                object.members.for_each_value(|v| value_handles(v, &mut children));
+            }
             children.extend(object.super_class);
             for h in children.drain(..) {
                 push_handle(h, &mut marked, &mut stack);
@@ -132,4 +149,24 @@ impl<H: TjsHost + 'static> Runtime<H> {
     pub fn live_object_count(&self) -> usize {
         self.heap.len() - self.free_slots.len()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_deferred_collection_can_retry_with_the_same_roots() {
+    let mut rt = Runtime::new();
+    let root = rt.alloc_dictionary_object();
+    let orphan = rt.alloc_dictionary_object();
+    let child = rt.alloc_array_object(vec![Variant::Integer(78)]);
+    rt.set_object_member(root, "child", Variant::Object(child));
+    rt.enter_call_frame().unwrap();
+    assert!(!rt.can_collect_garbage());
+    assert_eq!(rt.collect_garbage(&[]), 0);
+    assert!(rt.object_valid(child) && rt.object_valid(orphan));
+    rt.leave_call_frame();
+    assert!(rt.can_collect_garbage());
+    assert!(rt.collect_garbage(&[Variant::Object(root)]) >= 1);
+    assert!(!rt.object_valid(orphan));
+    assert!(rt.object_valid(root) && rt.object_valid(child));
+    assert_eq!(rt.object_member(child, "0"), Variant::Integer(78));
 }

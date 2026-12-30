@@ -117,28 +117,69 @@ pub(super) fn linkn(s: &dyn AssetReader, cx: &DecodeContext, version: u8) -> Res
         if total == 0 {
             break;
         }
-        let h = index(s, cx, at, total.min(cx.limits.max_index_size))?;
+        // LINK interleaves records and payloads. Index only the header and name,
+        // even for members that cannot be opened by this client.
+        let fixed = if version == 6 { 15 } else { 16 };
+        ensure!(total >= fixed, "truncated LINK header");
+        let h = index(s, cx, at, fixed)?;
         let mut c = Cursor::new(&h);
         c.take(4)?;
         let flags = c.le16()?;
         c.take(7)?;
-        let path = if version == 6 {
-            let n = c.le16()? as usize;
-            utf16(c.take(n)?)?
+        let n = if version == 6 {
+            u64::from(c.le16()?)
         } else {
-            let n = c.u8()? as usize;
-            c.take(2)?;
-            sjis(c.take(n)?)?
+            u64::from(c.u8()?)
         };
-        let used = c.at as u64;
-        let size = total.checked_sub(used).context("LINK record size")?;
-        let plan = if flags & 4 != 0 {
-            super::crypt::kaguya_plan(cx, &format!("kaguya/link{version}"))?
+        let used = fixed + n;
+        ensure!(
+            used <= total && used <= cx.limits.max_index_size,
+            "invalid LINK name length"
+        );
+        let name = index(s, cx, at.checked_add(fixed).context("LINK name offset")?, n)?;
+        let path = if version == 6 {
+            utf16(&name)?
         } else {
-            Plan::Raw
+            sjis(&name)?
+        };
+        let size = total.checked_sub(used).context("LINK record size")?;
+        // LINK6 type 2 carries a complete BMR file. Advertise its actual
+        // decoded length to the mount so image metadata sees the inner BMP.
+        let (plan, logical_size) = if version == 6
+            && flags == 2
+            && size >= 20
+            && magic(s, at + used, b"BMR")?
+        {
+            let output = u64::from(u32_at(s, at + used + 4)?);
+            ensure!(
+                output <= cx.limits.max_entry_size.min(256 << 20),
+                "oversized LINK6 BMR"
+            );
+            let plan = decode_context(|b, _, cx| {
+                crate::files::compression::bmr(b, cx.limits.max_entry_size.min(256 << 20) as usize)
+            });
+            (plan, output)
+        } else if version == 6
+            && flags & 4 != 0
+            && !cx.parameters.contains_key("kaguya/link6")
+            && !cx.parameters.contains_key("kaguya/link")
+        {
+            // A mixed volume's other members remain independently readable.
+            (
+                Plan::Unsupported("missing native archive parameters: kaguya/link6 or kaguya/link"),
+                size,
+            )
+        } else if flags & 4 != 0 {
+            (
+                super::crypt::kaguya_plan(cx, &format!("kaguya/link{version}"))?,
+                size,
+            )
+        } else {
+            (Plan::Raw, size)
         };
         rows.push(
-            Row::packed(path, at + used, size, size, plan).meta(serde_json::json!({"flags":flags})),
+            Row::packed(path, at + used, size, logical_size, plan)
+                .meta(serde_json::json!({"flags":flags})),
         );
         limits(cx, rows.len())?;
         at = at.checked_add(total).context("LINK offset overflow")?;

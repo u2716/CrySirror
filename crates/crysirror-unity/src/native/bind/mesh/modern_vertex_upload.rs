@@ -30,9 +30,7 @@ pub(super) fn install_tracked(vm: &mut Runtime, e: &Shared) {
 }
 
 fn install_slot(vm: &mut Runtime, e: &Shared, slot: &'static str) {
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     let (Ok(owner), Ok(flags), Ok(m)) = (

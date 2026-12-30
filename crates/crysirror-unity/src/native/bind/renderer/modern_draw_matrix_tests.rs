@@ -12,6 +12,16 @@ use std::{env, fs, path::PathBuf};
 #[test]
 #[ignore = "exact official modern Mono framework via UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION"]
 fn original_renderer_matrices_follow_draw_and_static_batch_root() -> anyhow::Result<()> {
+    check_matrices(true)
+}
+
+#[test]
+#[ignore = "requires original Renderer CoreModule and matching managed modules"]
+fn renderer_matrix_abi_follows_live_static_batch() -> anyhow::Result<()> {
+    check_matrices(false)
+}
+
+fn check_matrices(strict_linux: bool) -> anyhow::Result<()> {
     let version = env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = PathBuf::from(env::var_os("UNITY_FRAMEWORK_DIR").context("UNITY_FRAMEWORK_DIR")?);
     let mut vm = Runtime::with_game_config(Default::default());
@@ -26,12 +36,20 @@ fn original_renderer_matrices_follow_draw_and_static_batch_root() -> anyhow::Res
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let wrong = session::empty_engine_for_target(&version, [320, 180], Some(19));
-    bind::install(&mut vm, &wrong);
-    assert!(!vm.has_any_binding(OWNER, GET_WORLD, 2, true));
-    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    if strict_linux {
+        let wrong = session::empty_engine_for_target(&version, [320, 180], Some(19));
+        bind::install(&mut vm, &wrong);
+        assert!(!vm.has_any_binding(OWNER, GET_WORLD, 2, true));
+    }
+    let e = session::empty_engine_for_target(&version, [320, 180], strict_linux.then_some(24));
     bind::install(&mut vm, &e);
-    assert!(vm.has_any_binding(OWNER, GET_WORLD, 2, true));
+    let pointer = vm.find_method(asm, OWNER, GET_WORLD, 2).ok();
+    if strict_linux {
+        assert!(pointer.is_some());
+    }
+    if pointer.is_some() {
+        assert!(vm.has_any_binding(OWNER, GET_WORLD, 2, true));
+    }
 
     let scene = e.world()?.new_scene("Draw Matrix", "Draw Matrix.unity", 0);
     e.world()?.active_scene = scene;
@@ -73,7 +91,7 @@ fn original_renderer_matrices_follow_draw_and_static_batch_root() -> anyhow::Res
     let flag = vm.find_method(asm, OWNER, "get_isPartOfStaticBatch", 0)?;
     let direct_w = vm.find_method(asm, OWNER, "get_localToWorldMatrix", 0)?;
     let direct_i = vm.find_method(asm, OWNER, "get_worldToLocalMatrix", 0)?;
-    let private = vm.find_method(asm, OWNER, GET_WORLD, 2)?;
+
     for method in [&direct_w, &direct_i] {
         assert!(vm.assembly(asm)?.method(method.token)?.body.is_some());
     }
@@ -140,12 +158,20 @@ fn original_renderer_matrices_follow_draw_and_static_batch_root() -> anyhow::Res
     let object_type = vm.builtin("System.Object");
     let wrong = vm.new_object(&object_type)?;
     let wrong = Value::ByRef(ManagedByRef::Boxed(wrong));
-    assert!(vm.invoke(private.clone(), &[raw.clone(), wrong]).is_err());
+    if let Some(private) = &pointer {
+        assert!(vm.invoke(private.clone(), &[raw.clone(), wrong]).is_err());
+    }
     lifecycle::destroy_now(&e, &mut vm, root_go)?;
     assert_pose(&mut vm, Mat4::IDENTITY)?;
-    assert_eq!(vm.invoke(flag, &[object])?, Some(Value::I32(1)));
+    assert_eq!(
+        vm.invoke(flag.clone(), &[object.clone()])?,
+        Some(Value::I32(1))
+    );
     lifecycle::destroy_now(&e, &mut vm, go)?;
-    assert!(vm.invoke(private, &[raw, Value::Null]).is_err());
+    assert!(vm.invoke(flag, &[object]).is_err());
+    if let Some(private) = pointer {
+        assert!(vm.invoke(private, &[raw, Value::Null]).is_err());
+    }
     println!(
         "{version}: original Renderer matrices and CPU static batch draw matrix follow the actual live batch root"
     );

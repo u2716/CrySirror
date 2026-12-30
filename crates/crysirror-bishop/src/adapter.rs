@@ -80,8 +80,7 @@ use crate::title_scene::{
     ChannelLiveness, DIAGNOSTIC_VISUAL_ID, MuseumReading, TitleEvent,
 };
 use crate::vm::{
-    BOOT_ARCHIVE, CANVAS, FRAME_MS, Machine, PROFILE, SCRIPT_PACK, SaveHelper, SaveRequest,
-    TEXT_FACE,
+    CANVAS, FRAME_MS, Machine, PROFILE, SaveHelper, SaveRequest, TEXT_FACE,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use crysirror_core::{
@@ -253,10 +252,15 @@ impl BishopVm {
     /// boot volume listed, canvas in range) before a session exists, so a
     /// misconfigured client fails here rather than on its first frame.
     pub fn new(client: ClientId, config: Config) -> Result<Self> {
+        let mut scenes = SceneManager::new();
+        scenes.set_archives(
+            config.graphics_archive().to_owned(),
+            config.config_archive().to_owned(),
+        );
         Ok(Self {
             client,
             machine: Machine::new(client, config).context("Bishop session")?,
-            scenes: SceneManager::new(),
+            scenes,
             error: None,
         })
     }
@@ -715,11 +719,11 @@ impl VmAdapter for BishopVm {
         let scenes = &self.scenes;
         let value = serde_json::json!({
             "engine": ENGINE_ID,
-            "profile": PROFILE,
+            "profile": machine.program().map_or(PROFILE, |program| program.profile()),
             "canvas": CANVAS,
             "dialect": format!("{:?}", machine.dialect()),
-            "boot_volume": BOOT_ARCHIVE,
-            "script_pack": SCRIPT_PACK,
+            "boot_volume": machine.config().boot_volume(),
+            "script_pack": machine.config().script_pack(),
             "archives": machine.config().archives.len(),
             "boot_chain": machine.boot_chain(),
             "pc": machine.pc(),
@@ -1712,5 +1716,114 @@ end
         let open = unresolved_gaps(&table);
         assert!(open.contains(&"menu"), "{open:?}");
         assert!(open.contains(&"save"), "{open:?}");
+    }
+
+    #[test]
+    fn bishop_flat_root_bsx31_renders_4digit_bg_suppresses_narration_marker_and_saves_without_lua() {
+        fn message_with_speaker(message: u32, speaker: u32) -> Vec<u8> {
+            let mut bytes = vec![0x1D, 1];
+            bytes.extend_from_slice(&message.to_le_bytes());
+            bytes.extend_from_slice(&speaker.to_le_bytes());
+            bytes
+        }
+
+        let mut code = Vec::new();
+        code.extend(marker(0));
+        code.extend(operand(0x03, 1));
+        let title = code.len();
+        code.extend(marker(1));
+        code.extend(mov18(4, 1, 1, 0));
+        code.push(0x37);
+        let prologue = code.len();
+        code.extend(marker(2));
+        code.extend(mov18(4, 1, 1, 1));
+        code.extend(mov18(4, 2, 0, 1));
+        code.push(0x1E);
+        code.extend(message_with_speaker(0, 0));
+        code.extend(message_with_speaker(1, 1));
+        let done = code.len();
+        code.extend(marker(3));
+
+        let mut pack = build_program(
+            &code,
+            &[
+                ("boot", 0u32),
+                ("title", title as u32),
+                ("prologue", prologue as u32),
+                ("done", done as u32),
+            ],
+            &["title", "bg0100b"],
+            &["#day", "#time"],
+            &["アリス", "\\B"],
+            &["最初のセリフ。", "ナレーション行。"],
+        );
+        pack[10..13].copy_from_slice(b"3.1");
+        put(2, &mut pack, 0x20);
+
+        let background = bsg_flat(8, 6, [0x20, 0x30, 0x40, 0xFF]);
+        let assets = vec![
+            ("bsxx.dat", pack),
+            (
+                "Graphics.bsa",
+                graphics_bsa(&[("bg/bg0100b.bsg", background.as_slice())]),
+            ),
+        ];
+        let mut host = TestHost::new(&assets);
+        let config = Config {
+            archives: vec!["Graphics.bsa".to_owned(), "define.bsa".to_owned()],
+            canvas: CANVAS,
+        };
+        let mut vm = BishopVm::new(CLIENT, config).expect("flat-root config validates");
+        enter_play(&mut vm, &mut host);
+
+        let diag: serde_json::Value =
+            serde_json::from_slice(&vm.diagnostics()).expect("diagnostics JSON");
+        assert_eq!(diag["profile"], "bishop-bsx-3.1");
+        assert!(diag["boot_volume"].is_null(), "{diag}");
+        assert_eq!(diag["script_pack"], "bsxx.dat");
+
+        // Line 0: 4-digit bg0100b renders from flat-root Graphics.bsa and speaker "アリス" displays.
+        vm.step(&mut host, InputFrame::default(), 100_000)
+            .expect("first line displays");
+        assert!(host.published.contains(&[8, 6]), "4-digit bg0100b decoded");
+        assert_eq!(
+            vm.machine()
+                .message()
+                .and_then(|line| line.character_name.as_deref()),
+            Some("アリス")
+        );
+
+        // Save and load succeed without boot.lua.
+        vm.step(&mut host, press(IN_GAME_SAVE_KEY), 100)
+            .expect("F5 saves without boot.lua");
+        assert!(host.saves.lock().unwrap().contains_key("bishop/rewrite/no000"));
+        vm.step(&mut host, press(IN_GAME_LOAD_KEY), 100)
+            .expect("F9 loads without boot.lua");
+
+        // Line 1: speaker "\B" is suppressed and removes the previous speaker visual.
+        let before = host.commands.len();
+        vm.step(&mut host, press(buttons::ENTER), 100_000)
+            .expect("advance to narration line");
+        assert_eq!(
+            vm.machine()
+                .message()
+                .and_then(|line| line.character_name.as_deref()),
+            None
+        );
+        let removed_speaker = host.commands[before..].iter().any(|cmd| {
+            matches!(
+                cmd,
+                Command::RemoveVisual { id } if *id == crate::vm::SPEAKER_VISUAL_ID
+            )
+        });
+        assert!(removed_speaker, "narration marker removes prior speaker layer");
+        let drew_marker = host.commands[before..].iter().any(|cmd| {
+            matches!(
+                cmd,
+                Command::PutVisual { node, .. }
+                    if matches!(&node.visual, Visual::Text(run) if run.text.contains("\\B"))
+            )
+        });
+        assert!(!drew_marker, "\\B narration marker must never be drawn");
     }
 }

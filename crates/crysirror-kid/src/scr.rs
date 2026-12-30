@@ -7,13 +7,15 @@
 
 use crate::bytes;
 use anyhow::{Context, Result, ensure};
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 const EVENTS: usize = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
     data: Vec<u8>,
+    /// Distinct word starts written by the VM, including unaligned writes.
+    pub(crate) writes: BTreeSet<usize>,
     events: Vec<Range<usize>>,
     talks: Vec<Range<usize>>,
     files: Vec<Range<usize>>,
@@ -71,6 +73,7 @@ impl Script {
         let files = ranges(&files, data.len())?;
         Ok(Self {
             data,
+            writes: BTreeSet::new(),
             events,
             talks,
             files,
@@ -82,6 +85,20 @@ impl Script {
             .get(index)
             .with_context(|| format!("KID script has no {kind} {index}"))?;
         bytes::slice(&self.data, range.start, range.len())
+    }
+
+    // Keep the original SC3 indices immutable. A store needs a complete
+    // little-endian DWORD in the event/data area, before the talk table.
+    pub(crate) fn write_number(&mut self, offset: usize, value: i32) -> Result<()> {
+        let end = offset.checked_add(4).context("KID data offset")?;
+        ensure!(
+            self.events.first().is_some_and(|e| offset >= e.start)
+                && self.events.last().is_some_and(|e| end <= e.end),
+            "KID write outside script data at {offset:#x}"
+        );
+        self.data[offset..end].copy_from_slice(&value.to_le_bytes());
+        self.writes.insert(offset);
+        Ok(())
     }
 
     pub fn event_count(&self) -> usize {

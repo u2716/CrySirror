@@ -48,7 +48,7 @@ impl Display for Arg {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Instruction {
-    /// Group and operation; `0xfe00` and `0xff00` have no operation byte.
+    /// Group and operation; `0xfd00` through `0xff00` have no operation byte.
     pub code: u16,
     pub op: Option<Op>,
     pub args: Vec<Arg>,
@@ -75,7 +75,7 @@ pub fn instruction(profile: &Profile, input: &mut Cursor) -> Result<Instruction>
 pub fn instruction_in(profile: &Profile, input: &mut Cursor, program: bool) -> Result<Instruction> {
     let group = input.u8()?;
     let code = u16::from(group) << 8
-        | if group >= 0xfe {
+        | if group >= 0xfd {
             0
         } else {
             u16::from(input.u8()?)
@@ -156,12 +156,12 @@ pub enum Token {
         shown_if: Option<Expr>,
         number: Option<u8>,
     },
-    /// No known meaning.
+    /// A control interpreted by the edition-specific conversation handler.
     Other(u8, Vec<Arg>),
 }
 
 fn is_text(byte: u8) -> bool {
-    byte >= 0x20 || matches!(byte, b'\n' | b'\t')
+    byte >= 0x20
 }
 
 fn raw_text(input: &mut Cursor) -> Vec<u8> {
@@ -223,15 +223,27 @@ pub fn token(profile: &Profile, input: &mut Cursor) -> Result<Token> {
                 number,
             }
         }
-        TokenKind::Format => match input.u8()? {
-            4 => Token::Page,
-            // 0 and 1 are around centred text, which has its own spaces.
-            other => Token::Other(first, vec![Arg::Number(other.into())]),
-        },
-        TokenKind::Size => {
-            ensure!(input.u8()? == 3, "KID text size is unknown");
-            Token::Large
+        // Ever17 0x413e78, secondary dispatch at 0x414808. Its
+        // entries follow the 19 main controls in the executable.
+        TokenKind::Format => {
+            let selector = input.u8()?;
+            let mut args = vec![Arg::Number(selector.into())];
+            match selector {
+                0 | 1 | 3 | 6 | 7 => {}
+                2 => {
+                    args.push(Arg::Number(input.u16()?));
+                    args.push(Arg::Number(input.u16()?));
+                }
+                4 => return Ok(Token::Page),
+                5 => args.push(Arg::Expr(Expr::parse(input)?)),
+                _ => bail!("KID text format {selector}"),
+            }
+            Token::Other(first, args)
         }
+        TokenKind::Size => match input.u8()? {
+            3 => Token::Large,
+            size => Token::Other(first, vec![Arg::Number(size.into())]),
+        },
     })
 }
 
@@ -249,6 +261,37 @@ pub struct Survey {
 
 const SAMPLES: usize = 12;
 
+// SC3 keeps unused file names and branch vectors alongside executable blocks.
+// Only classify complete, padded identifiers or a local vector of event IDs.
+// Runtime fetch still decodes every jump target as instructions.
+fn detached_data(script: &Script, index: usize) -> bool {
+    let Ok(bytes) = script.event(index) else {
+        return false;
+    };
+    if matches!(
+        bytes.first(),
+        Some(0 | 1 | 0x10 | 0x80 | 0x81 | 0x90 | 0xfd..=0xff)
+    ) {
+        return false;
+    }
+    if let Some(end) = bytes.iter().position(|b| *b == 0)
+        && end >= 3
+        && bytes[..end]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && bytes[end..].iter().all(|b| *b == 0)
+    {
+        return true;
+    }
+    let mut words = bytes
+        .chunks_exact(2)
+        .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    bytes.len() >= 12
+        && bytes.len() % 2 == 0
+        && words.next() == Some(index + 1)
+        && words.all(|target| target > index && target < script.event_count())
+}
+
 impl Survey {
     pub fn add(&mut self, name: &str, script: &Script, profile: &Profile) {
         let mut data = BTreeSet::new();
@@ -257,6 +300,9 @@ impl Survey {
             let Ok(block) = script.event(index) else {
                 continue;
             };
+            if detached_data(script, index) {
+                continue;
+            }
             let mut input = Cursor::new(block, 0);
             let mut steps = Vec::new();
             while !input.is_empty() {
@@ -440,7 +486,7 @@ pub fn listing(script: &Script, profile: &Profile, encoding: Encoding) -> (Strin
         blocks.push((index, text, result));
     }
     for (index, text, result) in blocks {
-        if data.contains(&index) {
+        if data.contains(&index) || detached_data(script, index) {
             continue;
         }
         let _ = write!(out, "block {index}\n{text}");
@@ -453,7 +499,7 @@ pub fn listing(script: &Script, profile: &Profile, encoding: Encoding) -> (Strin
         let _ = writeln!(out, "conversation {index}");
         let mut run = || -> Result<()> {
             let mut input = Cursor::new(script.talk(index)?, 0);
-            while !input.is_empty() {
+            while !input.is_empty() && input.peek() != Some(0) {
                 let at = input.at;
                 let token = token(profile, &mut input)
                     .with_context(|| format!("at {at:#x}: {}", ahead(script.talk(index), at)))?;

@@ -633,6 +633,71 @@ fn querying_an_unpinned_ticket_does_not_fail_an_unrelated_completion() {
 }
 
 #[test]
+fn renderer_upload_matches_live_allocations_and_material_color_space_per_slot() {
+    use crysirror_asset::pbr::UploadImage;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut assets = Assets::new(tmp.path()).unwrap();
+    let client = ClientId(1);
+    assets.register(client, "").unwrap();
+    let path = "__crysirror/dual.glb";
+    let uri = "__crysirror/tex-dual.png";
+    let rgba = [13, 81, 192, 255].repeat(4);
+    let png = crysirror_image::encode_png(&crysirror_image::ImageSurface {
+        width: 2, height: 2, rgba: rgba.clone(),
+    }).unwrap();
+    assets.register_generated(client, uri, png).unwrap();
+    let mut json = br#"{
+        "asset":{"version":"2.0"}, "scenes":[{"nodes":[]}], "scene":0,
+        "images":[{"uri":"tex-dual.png"},{"uri":"tex-dual.png"},{"uri":"extra.png"}],
+        "textures":[{"source":1}],
+        "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]
+    }"#.to_vec();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut glb = b"glTF".to_vec();
+    for n in [2, 20 + json.len() as u32, json.len() as u32] {
+        glb.extend_from_slice(&n.to_le_bytes());
+    }
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&json);
+    assets.register_generated(client, path, glb).unwrap();
+
+    let source = assets.generated_for(client, uri).unwrap().unwrap();
+    let lookup = |bytes: &Arc<[u8]>, srgb| (Arc::ptr_eq(bytes, &source) && srgb).then_some(42);
+    assert!(assets.prefetch_resident_upload(client, path, |_, _| None::<()>).is_none());
+    assets.set_nonblocking(true);
+    assert!(assets.prefetch_resident_upload(client, path, lookup).is_none());
+    assets.set_nonblocking(false);
+    // Skipping a resident slot must not hide failures in other slots.
+    let (missing, _) = assets.prefetch_resident_upload(client, path, lookup).unwrap();
+    assert!(missing.wait().is_err());
+    assets.register_generated(client, "__crysirror/extra.png", source.to_vec()).unwrap();
+    let (job, handles) = assets.prefetch_resident_upload(client, path, lookup).unwrap();
+    assert_eq!(handles, [42]);
+    let batch = job.wait().unwrap();
+    assert!(batch.geometry.images.is_empty());
+    let [UploadImage::Pixels(image, Some(original)), UploadImage::Resident(index),
+        UploadImage::Pixels(extra, None)] = &batch.images[..]
+        else { panic!("expected linear pixels and an sRGB handle") };
+    assert!(!image.srgb);
+    assert_eq!(image.levels[0], rgba);
+    assert!(Arc::ptr_eq(&original.upgrade().unwrap(), &source));
+    assert_eq!(extra.levels[0], rgba);
+    assert_eq!(handles[*index], 42);
+    assert_eq!(assets.tasks_inspect()["resident_bytes"], 0);
+
+    // The upload never published a geometry-only model as a CPU resource.
+    let ticket = assets.request(client, path, AssetKind::Model).unwrap();
+    assert!(assets.prefetch_resident_upload(client, path, lookup).is_none());
+    assert!(assets.prefetch_resident_upload(client, "__crysirror/./dual.glb", lookup).is_none());
+    let cpu = assets.model_for(client, path).unwrap().unwrap();
+    assert_eq!(cpu.images.len(), 3);
+    assert!(!cpu.images[0].srgb && cpu.images[1].srgb && !cpu.images[2].srgb);
+    assert_eq!(cpu.images[1].levels[0], rgba);
+    assert!(assets.prefetch_resident_upload(client, path, lookup).is_none());
+    assets.release_task(client, ticket).unwrap();
+}
+
+#[test]
 fn generated_upload_releases_only_exclusive_mips_and_can_reimport() {
     let t = tempfile::tempdir().unwrap();
     let client = ClientId(1);
@@ -655,7 +720,15 @@ fn generated_upload_releases_only_exclusive_mips_and_can_reimport() {
     }
     glb.extend_from_slice(b"JSON");
     glb.extend_from_slice(&json);
+    assert!(!a.prefetch_generated_model(client, path));
     a.register_generated(client, path, glb).unwrap();
+    assert!(!a.prefetch_generated_model(client, uri));
+    assert!(!a.prefetch_generated_model(ClientId(99), path));
+    a.set_nonblocking(true);
+    assert!(!a.prefetch_generated_model(client, path));
+    a.set_nonblocking(false);
+    assert!(a.prefetch_generated_model(client, path));
+    assert!(a.prefetch_generated_model(client, path));
     let mut model = a.model_for(client, path).unwrap().unwrap();
     let mip = Arc::downgrade(&model.images[0]);
     let other = model.clone();

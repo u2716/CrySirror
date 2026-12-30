@@ -1,4 +1,4 @@
-// Pinned arc_unpacker DDS uses truncated 565 expansion, componentwise DXT1
+// This DDS profile uses truncated 565 expansion, componentwise DXT1
 // transparency, high-nibble-first DXT3 alpha, and padded block dimensions.
 use super::util::*;
 use anyhow::{ensure, Result};

@@ -24,7 +24,7 @@ fn alias(vm: &mut Runtime, e: &Shared, new: Call, known: Call, arrange: impl Fn(
     if vm.has_any_binding(new.0, new.1, new.2, new.3) {
         return;
     }
-    let Some(shared) = vm.named_callback(known.0, known.1, known.2, known.3) else { return };
+    let Some(shared) = super::generated_wrappers::shared(vm, e, known.0, known.1, known.2, known.3) else { return };
     on(vm, e, new.0, &[new.1], new.2, new.3, move |_, vm, a| shared(vm, &arrange(a)?));
 }
 
@@ -33,6 +33,10 @@ fn same(a: &[Value]) -> R<Vec<Value>> {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    // Late 2019.4 patches already carry the marker calls.
+    if e.since(2019, 4) {
+        profiler(vm, e);
+    }
     if release(&e.unity_version) < 2020 {
         return;
     }
@@ -45,21 +49,26 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     components(vm, e);
     device(vm, e);
     renamed(vm, e);
-    profiler(vm, e);
 }
 
 /// The marker catalogue without a recorder: samples have no consumer, as in
 /// a player whose profiler is not connected.
 fn profiler(vm: &mut Runtime, e: &Shared) {
-    use super::instrument::{find_marker, marker, marker_name};
+    use super::instrument::{find_marker, marker, marker_handle, marker_name, marker_pointer};
     const U: &str = "Unity.Profiling.LowLevel.Unsafe.ProfilerUnsafeUtility";
-    on(vm, e, U, &["CreateMarker"], 4, STATIC, |_, vm, a| Ok(Some(Value::NativeInt(marker(&text(vm, &a[0])?)))));
-    on(vm, e, U, &["GetMarker"], 1, STATIC, |_, vm, a| Ok(Some(Value::NativeInt(find_marker(&text(vm, &a[0])?).unwrap_or(0)))));
+    on(vm, e, U, &["CreateMarker"], 4, STATIC, |e, vm, a| {
+        let handle = marker(&text(vm, &a[0])?);
+        Ok(Some(Value::NativeInt(marker_pointer(e, vm, handle)?)))
+    });
+    on(vm, e, U, &["GetMarker"], 1, STATIC, |e, vm, a| {
+        let handle = find_marker(&text(vm, &a[0])?).unwrap_or(0);
+        Ok(Some(Value::NativeInt(marker_pointer(e, vm, handle)?)))
+    });
     // (char* or UTF-8 name, length, ...).
     for (name, wide) in [("CreateMarker_Unsafe", true), ("CreateMarker__Unmanaged", false)] {
-        on(vm, e, U, &[name], 5, STATIC, move |_, vm, a| {
+        on(vm, e, U, &[name], 5, STATIC, move |e, vm, a| {
             let name = native_name(vm, &a[0], &a[1], wide)?;
-            Ok(Some(Value::NativeInt(marker(&name))))
+            Ok(Some(Value::NativeInt(marker_pointer(e, vm, marker(&name))?)))
         });
     }
     for (name, arity) in [
@@ -68,28 +77,29 @@ fn profiler(vm: &mut Runtime, e: &Shared) {
     ] {
         on(vm, e, U, &[name], arity, STATIC, |_, _, _| Ok(None));
     }
-    on(vm, e, U, &["Internal_GetName"], 1, STATIC, |e, vm, a| e.string(vm, &marker_name(a[0].as_native_int()?)));
+    on(vm, e, U, &["Internal_GetName"], 1, STATIC, |e, vm, a| e.string(vm, &marker_name(marker_handle(e, a[0].as_native_int()?))));
     // A counter is storage the managed side writes through the result.
-    let counter = |vm: &mut Runtime, out: &Value, name: &str, size: &Value| -> R<Option<Value>> {
+    let counter = |e: &Engine, vm: &mut Runtime, out: &Value, name: &str, size: &Value| -> R<Option<Value>> {
         let size = usize::try_from(size.as_i32()?).ok().filter(|n| (1..=4096).contains(n)).ok_or_else(|| host("profiler counter size"))?;
         let at = vm.allocate_domain_storage(size, 16)?;
         vm.write_native(at, &vec![0; size])?;
-        crate::native::math::put(vm, out, Value::NativeInt(marker(name)))?;
+        let pointer = marker_pointer(e, vm, marker(name))?;
+        crate::native::math::put(vm, out, Value::NativeInt(pointer))?;
         Ok(Some(Value::NativeInt(at as isize)))
     };
-    on(vm, e, U, &["CreateCounterValue"], 8, STATIC, move |_, vm, a| {
+    on(vm, e, U, &["CreateCounterValue"], 8, STATIC, move |e, vm, a| {
         let name = text(vm, &a[1])?;
-        counter(vm, &a[0], &name, &a[6])
+        counter(e, vm, &a[0], &name, &a[6])
     });
     for (name, wide) in [("CreateCounterValue_Unsafe", true), ("CreateCounterValue__Unmanaged", false)] {
-        on(vm, e, U, &[name], 9, STATIC, move |_, vm, a| {
+        on(vm, e, U, &[name], 9, STATIC, move |e, vm, a| {
             let name = native_name(vm, &a[1], &a[2], wide)?;
-            counter(vm, &a[0], &name, &a[7])
+            counter(e, vm, &a[0], &name, &a[7])
         });
     }
 }
 
-fn native_name(vm: &mut Runtime, at: &Value, len: &Value, wide: bool) -> R<String> {
+pub(super) fn native_name(vm: &mut Runtime, at: &Value, len: &Value, wide: bool) -> R<String> {
     let len = usize::try_from(len.as_i32()?).ok().filter(|n| *n <= 4096).ok_or_else(|| host("profiler name length"))?;
     let bytes = vm.read_native(at.as_native_int()? as usize, if wide { len * 2 } else { len })?;
     if wide {
@@ -158,6 +168,11 @@ fn scenes(vm: &mut Runtime, e: &Shared) {
 }
 
 fn memory(vm: &mut Runtime, e: &Shared) {
+    // Do not preempt the typed allocator (including its ownership and
+    // label checks) with an untracked alias on a mismatched player.
+    if props::mono6::conflicting_core_target(vm, e) {
+        return;
+    }
     // The tracked forms add the caller's stack depth for leak reports.
     const U: &str = "Unity.Collections.LowLevel.Unsafe.UnsafeUtility";
     alias(vm, e, (U, "MallocTracked", 4, STATIC), (U, "Malloc", 3, STATIC), |a| Ok(a[..3].to_vec()));
@@ -170,7 +185,7 @@ fn transforms(vm: &mut Runtime, e: &Shared) {
         ("GetLocalPositionAndRotation", "get_localPosition_Injected", "get_localRotation_Injected"),
         ("SetLocalPositionAndRotation_Injected", "set_localPosition_Injected", "set_localRotation_Injected"),
     ] {
-        let (Some(p), Some(q)) = (vm.named_callback(T, position, 1, INSTANCE), vm.named_callback(T, rotation, 1, INSTANCE)) else { continue };
+        let (Some(p), Some(q)) = (super::generated_wrappers::shared(vm, e, T, position, 1, INSTANCE), super::generated_wrappers::shared(vm, e, T, rotation, 1, INSTANCE)) else { continue };
         on(vm, e, T, &[name], 2, INSTANCE, move |_, vm, a| {
             p(vm, &[a[0].clone(), a[1].clone()])?;
             q(vm, &[a[0].clone(), a[2].clone()])
@@ -271,22 +286,15 @@ fn textures(vm: &mut Runtime, e: &Shared) {
     }
     on(vm, e, T2, &["GetPixelImpl_Injected"], 5, INSTANCE, |e, vm, a| {
         only_image(&a[1])?;
-        let id = e.world()?.id(&a[0])?;
-        let c = material::read_block(e, id, a[2].as_i32()?, a[3].as_i32()?, a[4].as_i32()?, 1, 1)?;
-        let c = c.first().ok_or_else(|| host("empty texel block"))?.map(|v| f32::from(v) / 255.0);
-        e.layouts.put_color(vm, &a[5], c)?;
-        Ok(None)
+        material::sample_image(e, vm, a, false)
     });
     alias(vm, e, (T2, "SetPixelImpl_Injected", 5, INSTANCE), (T2, "SetPixelImpl_Injected", 4, INSTANCE), |a| {
         only_image(&a[1])?;
         Ok(vec![a[0].clone(), a[2].clone(), a[3].clone(), a[4].clone(), a[5].clone()])
     });
-    alias(vm, e, (T2, "GetPixelBilinearImpl_Injected", 5, INSTANCE), (T2, "GetPixelBilinearImpl_Injected", 4, INSTANCE), |a| {
+    on(vm, e, T2, &["GetPixelBilinearImpl_Injected"], 5, INSTANCE, |e, vm, a| {
         only_image(&a[1])?;
-        if a[2].as_i32()? != 0 {
-            return Err(host("bilinear reads below mip 0 are not implemented"));
-        }
-        Ok(vec![a[0].clone(), a[1].clone(), a[3].clone(), a[4].clone(), a[5].clone()])
+        material::sample_image(e, vm, a, true)
     });
     const CUBE: &str = "UnityEngine.Cubemap";
     alias(vm, e, (CUBE, "GetPixelImpl_Injected", 5, INSTANCE), (CUBE, "GetPixelImpl_Injected", 4, INSTANCE), |a| {
@@ -311,12 +319,19 @@ fn textures(vm: &mut Runtime, e: &Shared) {
 
     // 2021.3 passes the colour space beside the format. The format already
     // names its transfer function, so the two must agree where it has one.
-    let Some(create) = vm.named_callback(T2, "Internal_CreateImpl", 7, STATIC) else { return };
+    let Some(create) = super::generated_wrappers::shared(vm, e, T2, "Internal_CreateImpl", 7, STATIC) else { return };
     // 2022.3 appends the mipmap limit group; Unity 6 puts the flag which
     // ignores that limit before it.
     for arity in 8usize..=10 {
         let create = create.clone();
         on(vm, e, T2, &["Internal_CreateImpl"], arity, STATIC, move |e, vm, a| {
+            // 2022.2 has the group but not the colour space.
+            if arity == 8 && !matches!(a[7], Value::NativeInt(_)) {
+                if !a[7].is_null() && !text(vm, &a[7])?.is_empty() {
+                    e.warn("Texture2D mipmap limit groups are not applied");
+                }
+                return create(vm, &a[..7]);
+            }
             let limited = match arity {
                 9 => Some(&a[8]),
                 10 if !bool_arg(&a[8])? => Some(&a[9]),
@@ -335,12 +350,6 @@ fn textures(vm: &mut Runtime, e: &Shared) {
     // The other shapes take (…, mipCount, format, colour space, flags, …).
     const T3: &str = "UnityEngine.Texture3D";
     const CREATE: &str = "Internal_CreateImpl";
-    alias(vm, e, (T3, CREATE, 8, STATIC), (T3, CREATE, 7, STATIC), |a| {
-        if a[7].as_native_int()? != 0 {
-            return Err(host("Texture3D over an external native texture"));
-        }
-        Ok(a[..7].to_vec())
-    });
     for (ty, new, space, known) in [
         ("UnityEngine.Cubemap", 7usize, 4usize, 6usize),
         ("UnityEngine.CubemapArray", 7, 5, 6),
@@ -356,7 +365,7 @@ fn textures(vm: &mut Runtime, e: &Shared) {
     }
     // Unity 6 appends (ignoreMipmapLimit, mipmapLimitGroupName).
     const ARRAY: &str = "UnityEngine.Texture2DArray";
-    if let Some(create) = vm.named_callback(ARRAY, CREATE, 8, STATIC) {
+    if let Some(create) = super::generated_wrappers::shared(vm, e, ARRAY, CREATE, 8, STATIC) {
         on(vm, e, ARRAY, &[CREATE], 10, STATIC, move |e, vm, a| {
             if !bool_arg(&a[8])? && !a[9].is_null() && !text(vm, &a[9])?.is_empty() {
                 e.warn("Texture2DArray mipmap limit groups are not applied");
@@ -403,8 +412,9 @@ fn materials(vm: &mut Runtime, e: &Shared) {
     }
 }
 
-/// `m_Name` of a `LocalKeyword` or `GlobalKeyword`, by value or by reference.
-fn keyword_name(vm: &mut Runtime, keyword: &Value) -> R<String> {
+/// The name of a `LocalKeyword` or `GlobalKeyword`, by value or by
+/// reference. From 6000.2 a global keyword holds only its index.
+pub(super) fn keyword_name(e: &Engine, vm: &mut Runtime, keyword: &Value) -> R<String> {
     let v = crate::native::math::deref(vm, keyword)?;
     let Value::Struct(s) = &v else { return Err(host("a shader keyword is a struct")) };
     for (field, value) in &s.fields {
@@ -412,10 +422,11 @@ fn keyword_name(vm: &mut Runtime, keyword: &Value) -> R<String> {
             return text(vm, value);
         }
     }
-    Err(host("shader keyword without a name"))
+    let index = usize::try_from(super::physics::member(vm, &v, "m_Index")?.as_i32()?).map_err(|_| host("shader keyword index"))?;
+    e.gfx()?.keyword_names.name(index).map(Into::into).ok_or_else(|| host("shader keyword without a name"))
 }
 
-fn set_material_keyword(e: &Engine, vm: &mut Runtime, this: &Value, name: String, enable: bool) -> R<()> {
+pub(super) fn set_material_keyword(e: &Engine, vm: &mut Runtime, this: &Value, name: String, enable: bool) -> R<()> {
     let id = e.world()?.id(this)?;
     material::update_material(e, vm, id, |m| {
         m.keywords.retain(|k| *k != name);
@@ -427,6 +438,7 @@ fn set_material_keyword(e: &Engine, vm: &mut Runtime, this: &Value, name: String
 
 fn set_global_keyword(e: &Engine, name: String, enable: bool) -> R<()> {
     let mut g = e.gfx()?;
+    g.record_global_keyword(&name);
     g.global_keywords.retain(|k| *k != name);
     if enable {
         g.global_keywords.push(name);
@@ -437,25 +449,25 @@ fn set_global_keyword(e: &Engine, name: String, enable: bool) -> R<()> {
 fn keywords(vm: &mut Runtime, e: &Shared) {
     for (name, enable) in [("EnableLocalKeyword_Injected", true), ("DisableLocalKeyword_Injected", false)] {
         on(vm, e, MA, &[name], 1, INSTANCE, move |e, vm, a| {
-            let k = keyword_name(vm, &a[1])?;
+            let k = keyword_name(e, vm, &a[1])?;
             set_material_keyword(e, vm, &a[0], k, enable)?;
             Ok(None)
         });
     }
     on(vm, e, MA, &["SetLocalKeyword_Injected"], 2, INSTANCE, |e, vm, a| {
-        let k = keyword_name(vm, &a[1])?;
+        let k = keyword_name(e, vm, &a[1])?;
         set_material_keyword(e, vm, &a[0], k, bool_arg(&a[2])?)?;
         Ok(None)
     });
     on(vm, e, MA, &["IsLocalKeywordEnabled_Injected"], 1, INSTANCE, |e, vm, a| {
-        let k = keyword_name(vm, &a[1])?;
+        let k = keyword_name(e, vm, &a[1])?;
         let id = e.world()?.id(&a[0])?;
         Ok(boolean(material::material(e, vm, id)?.keywords.contains(&k)))
     });
     on(vm, e, MA, &["SetEnabledKeywords"], 1, INSTANCE, |e, vm, a| {
         let mut names = Vec::new();
         for k in crate::native::serial::array_items(vm, &a[1])? {
-            names.push(keyword_name(vm, &k)?);
+            names.push(keyword_name(e, vm, &k)?);
         }
         let id = e.world()?.id(&a[0])?;
         material::update_material(e, vm, id, |m| m.keywords = names)?;
@@ -464,18 +476,18 @@ fn keywords(vm: &mut Runtime, e: &Shared) {
     const SH: &str = "UnityEngine.Shader";
     for (name, enable) in [("EnableKeywordFast_Injected", true), ("DisableKeywordFast_Injected", false)] {
         on(vm, e, SH, &[name], 1, STATIC, move |e, vm, a| {
-            let k = keyword_name(vm, &a[0])?;
+            let k = keyword_name(e, vm, &a[0])?;
             set_global_keyword(e, k, enable)?;
             Ok(None)
         });
     }
     on(vm, e, SH, &["SetKeywordFast_Injected"], 2, STATIC, |e, vm, a| {
-        let k = keyword_name(vm, &a[0])?;
+        let k = keyword_name(e, vm, &a[0])?;
         set_global_keyword(e, k, bool_arg(&a[1])?)?;
         Ok(None)
     });
     on(vm, e, SH, &["IsKeywordEnabledFast_Injected"], 1, STATIC, |e, vm, a| {
-        let k = keyword_name(vm, &a[0])?;
+        let k = keyword_name(e, vm, &a[0])?;
         Ok(boolean(e.gfx()?.global_keywords.contains(&k)))
     });
 }
@@ -494,20 +506,12 @@ fn components(vm: &mut Runtime, e: &Shared) {
         ("anamorphism", "m_Anamorphism", P::Float(0.0)),
     ]);
     const RB: &str = "UnityEngine.Rigidbody";
-    if let (Some(p), Some(q)) = (vm.named_callback(RB, "MovePosition_Injected", 1, INSTANCE), vm.named_callback(RB, "MoveRotation_Injected", 1, INSTANCE)) {
+    if let (Some(p), Some(q)) = (super::generated_wrappers::shared(vm, e, RB, "MovePosition_Injected", 1, INSTANCE), super::generated_wrappers::shared(vm, e, RB, "MoveRotation_Injected", 1, INSTANCE)) {
         on(vm, e, RB, &["Move_Injected"], 2, INSTANCE, move |_, vm, a| {
             p(vm, &[a[0].clone(), a[1].clone()])?;
             q(vm, &[a[0].clone(), a[2].clone()])
         });
     }
-    // Unscaled is the older single-operand bake.
-    const SM: &str = "UnityEngine.SkinnedMeshRenderer";
-    alias(vm, e, (SM, "BakeMesh", 2, INSTANCE), (SM, "BakeMesh", 1, INSTANCE), |a| {
-        if bool_arg(&a[2])? {
-            return Err(host("SkinnedMeshRenderer.BakeMesh with useScale is not implemented"));
-        }
-        Ok(a[..2].to_vec())
-    });
     alias(vm, e, ("UnityEngine.Mesh", "get_bindposeCount", 0, INSTANCE), ("UnityEngine.Mesh", "GetBindposeCount", 0, INSTANCE), same);
     const TA: &str = "UnityEngine.TextAsset";
     alias(vm, e, (TA, "GetDataSize", 0, INSTANCE), (TA, "get_dataSize", 0, INSTANCE), same);
@@ -517,7 +521,7 @@ fn components(vm: &mut Runtime, e: &Shared) {
     }
     alias(vm, e, (GUI, "Internal_GetControlID_Injected", 3, STATIC), (GUI, "GetControlID_Injected", 3, STATIC), same);
     const EC: &str = "UnityEngine.EdgeCollider2D";
-    if let Some(get) = vm.named_callback(EC, "get_points", 0, INSTANCE) {
+    if let Some(get) = super::generated_wrappers::shared(vm, e, EC, "get_points", 0, INSTANCE) {
         on(vm, e, EC, &["GetPoints"], 1, INSTANCE, move |_, vm, a| {
             let points = get(vm, &a[..1])?.unwrap_or(Value::Null);
             let points = crate::native::serial::array_items(vm, &points)?;
@@ -527,8 +531,8 @@ fn components(vm: &mut Runtime, e: &Shared) {
         });
     }
     for ty in ["UnityEngine.LineRenderer", "UnityEngine.TrailRenderer"] {
-        let count = vm.named_callback(ty, "get_positionCount", 0, INSTANCE);
-        let get = vm.named_callback(ty, "GetPosition_Injected", 2, INSTANCE);
+        let count = super::generated_wrappers::shared(vm, e, ty, "get_positionCount", 0, INSTANCE);
+        let get = super::generated_wrappers::shared(vm, e, ty, "GetPosition_Injected", 2, INSTANCE);
         if count.is_none() || get.is_none() {
             continue;
         }
@@ -563,10 +567,4 @@ fn device(vm: &mut Runtime, e: &Shared) {
     for name in ["GetFoveatedRenderingCaps", "GetHDRDisplaySupportFlags"] {
         on(vm, e, "UnityEngine.SystemInfo", &[name], 0, STATIC, |_, _, _| Ok(Some(Value::I32(0))));
     }
-    // Raycast padding shrinks the rectangle from each side.
-    const RU: &str = "UnityEngine.RectTransformUtility";
-    on(vm, e, RU, &["PointInRectangle_Injected"], 4, STATIC, |e, vm, a| {
-        let pad = e.layouts.vec4(vm, &a[3])?;
-        Ok(boolean(super::ui::contains(e, vm, &a[1], &a[0], &a[2], pad.to_array())?))
-    });
 }

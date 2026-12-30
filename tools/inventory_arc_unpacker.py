@@ -321,10 +321,10 @@ def inventory(source: Path, *, rust_root: Path = ROOT):
     source = source.expanduser().resolve()
     head = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     if head != PIN:
-        raise ValueError("arc_unpacker source HEAD differs from audited pin")
+        raise ValueError("Format source HEAD differs from audited pin")
     dirty = subprocess.check_output(["git", "-C", str(source), "status", "--porcelain", "--untracked-files=no"], text=True).strip()
     if dirty:
-        raise ValueError("arc_unpacker tracked source has local changes")
+        raise ValueError("Tracked format source has local changes")
     validate_image_registration(PORTS, rust_root)
     validate_resource_registration(PORTS, rust_root)
     # Work only from tracked objects at HEAD, not generated/untracked decoder

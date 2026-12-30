@@ -1,0 +1,13 @@
+{
+  "profile": "yuka-win32-yks001",
+  "references": [
+    {"repository":"https://github.com/AtomCrafty/yukatool2","commit":"fd8f445dfe685f5d0b724cfecbcbc91963a87376","scope":"YKS001 records, word indices, YKG000 planes and frame fields. Format reference only."},
+    {"repository":"https://github.com/AtomCrafty/yukatool","commit":"db06e24fa29045c897676199de6dfb217b1c65cc","scope":"doc/YksNotes.txt, doc/Functions.txt, doc/Documentation.ykd. Command names and operand examples."},
+    {"repository":"https://github.com/morkt/GARbro","commit":"b09ee4570ccb1daf6ac56710ee8934dc0b8baeb0","scope":"ArcFormats/Yuka archive revisions and image payload formats."},
+    {"repository":"https://github.com/vn-tools/arc_unpacker","commit":"456834ecf2e5686813802c37efd829310485c57d","scope":"External YKC and YKG test vectors."}
+  ],
+  "script_profiles": [
+    {"game":"あかね色に染まる坂 (2007)","executable_sha256":"2297cf89bb66f68f839b5610620618fbfb0adb4f92d2aa8df689d9bae21a0a16"},
+    {"game":"星空へ架かる橋 AA (2012)","executable_sha256":"bb0d3d2297a0326b87ed1f82723b4b77936c769e91a7ec43b0b2009c58c122ef"}
+  ]
+}

@@ -65,6 +65,8 @@ pub struct Binding {
     pub class_id: i32,
     pub script: PPtr,
     pub pptr: bool,
+    /// Unity's `customType`: how `attribute` names the property.
+    pub custom: u8,
     /// Curves this binding consumes (3/4 for transform vectors/quaternions).
     pub curves: usize,
 }
@@ -120,6 +122,76 @@ struct StreamedKey {
     coeff: [f32; 4],
 }
 
+/// Transpose frame-major stream data into contiguous curve ranges. A
+/// repeated end offset encodes a channel with no stored keys.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StreamedCurves {
+    ends: Vec<u32>,
+    keys: Vec<StreamedKey>,
+    unordered: bool,
+}
+
+impl StreamedCurves {
+    fn len(&self) -> usize { self.ends.len() }
+
+    fn channels(&self) -> impl Iterator<Item = &[StreamedKey]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let channel = &self.keys[start..end as usize];
+            start = end as usize;
+            channel
+        })
+    }
+
+    fn key_at<'a>(&self, keys: &'a [StreamedKey], time: f32) -> Option<&'a StreamedKey> {
+        if keys.len() < 16 || self.unordered {
+            keys.iter().rev().find(|key| key.time <= time).or(keys.first())
+        } else {
+            keys.get(keys.partition_point(|key| key.time <= time).saturating_sub(1))
+        }
+    }
+
+    fn decode(words: &[u32], count: usize) -> Result<Self> {
+        let mut ends = vec![0u32; count];
+        let mut rest = words;
+        // Validate the complete stream before indexing it in the scatter pass.
+        while let [_, n, payload @ ..] = rest {
+            let size = (*n as usize).checked_mul(5).context("streamed clip frame overflow")?;
+            let (frame, tail) = payload.split_at_checked(size).context("streamed clip key past end")?;
+            for key in frame.chunks_exact(5) {
+                let n = ends.get_mut(key[0] as usize).context("invalid streamed clip curve index")?;
+                *n = n.checked_add(1).context("streamed clip curve too long")?;
+            }
+            rest = tail;
+        }
+        let mut total = 0u32;
+        for cursor in &mut ends {
+            let len = std::mem::replace(cursor, total);
+            total = total.checked_add(len).context("streamed clip key count overflow")?;
+        }
+        let mut keys = vec![StreamedKey::default(); total as usize];
+        let mut previous = f32::NEG_INFINITY;
+        let mut unordered = false;
+        rest = words;
+        while let [bits, n, payload @ ..] = rest {
+            let time = f32::from_bits(*bits);
+            unordered |= time.is_nan() || time < previous;
+            previous = time;
+            let (frame, tail) = payload.split_at(*n as usize * 5);
+            for key in frame.chunks_exact(5) {
+                let cursor = &mut ends[key[0] as usize];
+                keys[*cursor as usize] = StreamedKey {
+                    time,
+                    coeff: [key[1], key[2], key[3], key[4]].map(f32::from_bits),
+                };
+                *cursor += 1;
+            }
+            rest = tail;
+        }
+        Ok(Self { ends, keys, unordered })
+    }
+}
+
 /// A decoded `AnimationClip`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clip {
@@ -127,19 +199,117 @@ pub struct Clip {
     pub start: f32,
     pub stop: f32,
     pub looping: bool,
+    /// Baking vertical motion into the pose drives Animator.gravityWeight.
+    pub(crate) bake_height: bool,
+    /// Root axes projected out of a generic pose and the position to
+    /// leave in the skeleton when there is no separate Motion track.
+    pub(crate) root_position: Option<([bool; 3], [f32; 3])>,
     pub bindings: Vec<Binding>,
-    /// Streamed curves: keys per curve in time order.
-    streamed: Vec<Vec<StreamedKey>>,
+    streamed: StreamedCurves,
     dense_frames: usize,
     dense_curves: usize,
     dense_rate: f32,
     dense_begin: f32,
     dense: Vec<f32>,
     constant: Vec<f32>,
+    /// Objects the reference curves select by index.
+    pub(crate) objects: Vec<PPtr>,
+    /// The sampled value of each entry of `objects`.
+    pub(crate) object_values: Vec<f32>,
+    /// Positions of the reference curves among the stored curves.
+    reference_curves: Vec<usize>,
+    /// First stored curve of each rotation kept as Euler angles.
+    euler_curves: Vec<usize>,
+}
+
+/// UnityPlayer ClipMuscleConstant (2019.4 x64 D0FFA0, D0FFF0,
+/// D0FF70). The signed -1 sentinel means absent. Slot zero is valid.
+/// The human range includes IK targets and translation DOFs, not just
+/// muscle keys. Runtime-created clips without an index use their bindings.
+pub(crate) const INDEX_FLAGS: &str = "crysirror:motionIndexFlags";
+
+pub(crate) fn index_flags(index: &Value) -> Option<i64> {
+    let Value::Array(slots) = index else { return None };
+    if slots.len() < 14 { return None; }
+    let mut flags = 0;
+    for (i, slot) in slots.iter().enumerate() {
+        let Value::Int(offset) = slot else { return None };
+        if *offset != -1 {
+            flags |= match i { 0..=6 => 1, 7..=13 => 2, _ => 4 };
+        }
+    }
+    Some(flags)
+}
+
+pub(crate) fn motion_flags(fields: &Fields) -> Option<i64> {
+    let motion = fields.fields("m_MuscleClip")?;
+    motion.int(INDEX_FLAGS).or_else(|| index_flags(motion.get("m_IndexArray")?))
+}
+
+#[test]
+fn cold_motion_flags_include_feet_and_translation_dofs() {
+    let mut slots = vec![Value::Int(-1); 200];
+    assert_eq!(index_flags(&Value::Array(slots.clone())), Some(0));
+    for (i, expected) in [(0,1),(6,1),(7,2),(13,2),(14,4),(41,4),(42,4),(199,4)] {
+        slots[i] = Value::Int(0);
+        assert_eq!(index_flags(&Value::Array(slots.clone())), Some(expected));
+        slots[i] = Value::Int(-1);
+    }
+    assert_eq!(index_flags(&Value::Array(vec![Value::Int(0);13])),None);
+    slots[10] = Value::Bool(true);
+    assert_eq!(index_flags(&Value::Array(slots)),None);
+}
+
+/// Immutable curve and retargeting data in Unity's ClipMuscleConstant.
+/// The wrapper exposes scalar motion properties and average speed directly;
+/// sampling and descriptor queries read the rest from the serialized source.
+pub(crate) fn curve_payload(name: &str) -> bool {
+    matches!(name,
+        "m_Clip" | "m_IndexArray" | "m_ValueArrayDelta" | "m_ValueArrayReferencePose"
+        | "m_DeltaPose" | "m_StartX" | "m_StopX" | "m_LeftFootStartX" | "m_RightFootStartX")
+}
+
+// ClipMuscleConstant (2019.4 Win64 D0A8AB..D0ABAB, D11290).
+// KeepOriginal subtracts the authored start from the motion trajectory.
+// Projection runs on the body in Animator space, before converting to TRS.
+// Rotation extraction and foot-based projection require different frames.
+fn root_position(m: &Fields) -> Option<([bool; 3], [f32; 3])> {
+    let xz = !m.bool("m_LoopBlendPositionXZ")?;
+    let y = !m.bool("m_LoopBlendPositionY")?;
+    if !(xz || y)
+        || !m.bool("m_LoopBlendOrientation")?
+        || m.bool("m_HeightFromFeet") == Some(true)
+        || m.bool("m_Mirror") == Some(true)
+        || !m.bool("m_StartAtOrigin")?
+        || m.bool("m_KeepOriginalOrientation") != Some(true)
+        || m.float("m_OrientationOffsetY").unwrap_or(0.) != 0.
+    {
+        return None;
+    }
+    let start = m.fields("m_StartX")?.components("t")?;
+    let mut neutral = [0.; 3];
+    if xz && m.bool("m_KeepOriginalPositionXZ")? {
+        neutral[0] = *start.first()?;
+        neutral[2] = *start.get(2)?;
+    }
+    if y {
+        if m.bool("m_KeepOriginalPositionY")? {
+            neutral[1] = *start.get(1)?;
+        }
+        neutral[1] -= m.float("m_Level").unwrap_or(0.) as f32;
+    }
+    neutral
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(([xz, y, xz], neutral))
 }
 
 impl Clip {
     pub fn decode(f: &Fields) -> Result<Self> {
+        Self::decode_motion(f, None)
+    }
+
+    pub(crate) fn decode_motion(f: &Fields, packed_words: Option<Vec<u32>>) -> Result<Self> {
         let muscle = f.fields("m_MuscleClip").context("m_MuscleClip")?;
         let clip = muscle.fields("m_Clip").and_then(|c| c.fields("data").or(Some(c))).context("m_Clip")?;
         let mut out = Clip {
@@ -147,10 +317,12 @@ impl Clip {
             start: muscle.float("m_StartTime").unwrap_or(0.) as f32,
             stop: muscle.float("m_StopTime").unwrap_or(0.) as f32,
             looping: muscle.bool("m_LoopTime").unwrap_or(false),
+            bake_height: muscle.bool("m_LoopBlendPositionY").unwrap_or(false),
+            root_position: root_position(muscle),
             ..Default::default()
         };
         if let Some(s) = clip.fields("m_StreamedClip") {
-            let words = u32s(s, "data");
+            let words = packed_words.unwrap_or_else(|| u32s(s, "data"));
             let continuous = usize::try_from(s.int("curveCount").unwrap_or(0))?;
             let discrete = usize::try_from(s.int("discreteCurveCount").unwrap_or(0))?;
             let count = continuous.checked_add(discrete).context("clip curve count overflow")?;
@@ -158,21 +330,7 @@ impl Clip {
                 .and_then(|b| b.array("genericBindings")).map_or(0, |bindings| bindings.len());
             anyhow::ensure!(count <= crate::MAX_OBJECTS && count <= binding_count.saturating_mul(4),
                 "streamed clip curve count exceeds its binding table");
-            out.streamed = vec![Vec::new(); count];
-            let mut i = 0;
-            while i + 2 <= words.len() {
-                let time = f32::from_bits(words[i]);
-                let keys = words[i + 1] as usize;
-                i += 2;
-                for _ in 0..keys {
-                    anyhow::ensure!(i + 5 <= words.len(), "streamed clip key past end");
-                    let idx = words[i] as usize;
-                    let coeff = [words[i + 1], words[i + 2], words[i + 3], words[i + 4]].map(f32::from_bits);
-                    i += 5;
-                    let channel = out.streamed.get_mut(idx).context("invalid streamed clip curve index")?;
-                    channel.push(StreamedKey { time, coeff });
-                }
-            }
+            out.streamed = StreamedCurves::decode(&words, count)?;
         }
         if let Some(d) = clip.fields("m_DenseClip") {
             out.dense_frames = usize::try_from(d.int("m_FrameCount").unwrap_or(0))?;
@@ -180,6 +338,8 @@ impl Clip {
             out.dense_rate = d.float("m_SampleRate").unwrap_or(60.) as f32;
             out.dense_begin = d.float("m_BeginTime").unwrap_or(0.) as f32;
             out.dense = f32s(d, "m_SampleArray");
+            anyhow::ensure!(out.dense_frames != 0 || out.dense_curves == 0,
+                "dense clip declares channels without a frame");
             anyhow::ensure!(out.dense_curves <= crate::MAX_OBJECTS &&
                 out.dense_frames.checked_mul(out.dense_curves) == Some(out.dense.len()),
                 "dense clip dimensions do not match its sample array");
@@ -192,8 +352,16 @@ impl Clip {
         if let Some(b) = f.fields("m_ClipBindingConstant") {
             for g in b.array("genericBindings").unwrap_or(&[]) {
                 let Value::Struct(g) = g else { continue };
-                let class_id = g.int("typeID").unwrap_or(0) as i32;
-                let attribute = g.int("attribute").unwrap_or(0) as u32;
+                let mut class_id = g.int("typeID").unwrap_or(0) as i32;
+                let mut attribute = g.int("attribute").unwrap_or(0) as u32;
+                // A RectTransform's position, rotation and scale.
+                if class_id == 224 && matches!(attribute, 1..=4) {
+                    class_id = 4;
+                }
+                let pptr = g.int("isPPtrCurve").unwrap_or(0) != 0;
+                if pptr {
+                    out.reference_curves.push(used);
+                }
                 let curves = if class_id == 4 {
                     match attribute {
                         2 => 4,
@@ -203,16 +371,28 @@ impl Clip {
                 } else {
                     1
                 };
-                used += curves;
+                let mut curves = curves;
+                let stored = curves;
+                if class_id == 4 && attribute == 4 {
+                    // Sampled as the quaternion of the same rotation.
+                    out.euler_curves.push(used);
+                    (attribute, curves) = (2, 4);
+                }
+                used += stored;
                 out.bindings.push(Binding {
                     path: g.int("path").unwrap_or(0) as u32,
                     attribute,
                     class_id,
                     script: g.pptr("script").unwrap_or_default(),
-                    pptr: g.int("isPPtrCurve").unwrap_or(0) != 0,
+                    pptr,
+                    custom: g.int("customType").unwrap_or(0) as u8,
                     curves,
                 });
             }
+        }
+        if let Some(b) = f.fields("m_ClipBindingConstant") {
+            out.objects = b.array("pptrCurveMapping").unwrap_or(&[]).iter()
+                .map(|v| if let Value::PPtr(p) = v { *p } else { PPtr::default() }).collect();
         }
         anyhow::ensure!(used == total, "clip {}: bindings cover {used} curves of {total}", out.name);
         Ok(out)
@@ -223,13 +403,32 @@ impl Clip {
     }
 
     pub(crate) fn bound_pose(&self, time: f32) -> Vec<(Binding, usize, f32)> {
+        self.bound_pose_with_loop(time, self.looping)
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize { v.capacity() * size_of::<T>() }
+        self.name.capacity() + bytes(&self.bindings) + bytes(&self.streamed.ends)
+            + bytes(&self.streamed.keys) + bytes(&self.dense) + bytes(&self.constant)
+            + bytes(&self.objects) + bytes(&self.object_values)
+            + bytes(&self.reference_curves) + bytes(&self.euler_curves)
+    }
+
+    pub(crate) fn bound_pose_with_loop(&self, time: f32, looping: bool) -> Vec<(Binding, usize, f32)> {
+        self.bind_samples(self.sample_with_loop(time, looping))
+    }
+
+    pub(crate) fn sample_with_loop(&self, time: f32, looping: bool) -> Vec<f32> {
         let d = self.duration();
-        let t = if self.looping && d > 0. {
+        let t = if looping && d > 0. {
             time.rem_euclid(d)
         } else {
             time.clamp(0., d)
         };
-        let values = self.sample(t);
+        self.sample(t)
+    }
+
+    pub(crate) fn bind_samples(&self, values: Vec<f32>) -> Vec<(Binding, usize, f32)> {
         self.bindings
             .iter()
             .flat_map(|b| (0..b.curves).map(move |k| (b.clone(), k)))
@@ -238,12 +437,49 @@ impl Clip {
             .collect()
     }
 
+    /// Independent frame-major reference used by the installed clip test.
+    #[cfg(test)]
+    pub(crate) fn verify_stream(&self, fields: &Fields) -> (usize, usize, usize) {
+        let Some(data) = fields.fields("m_MuscleClip").and_then(|m| m.fields("m_Clip")) else {
+            panic!("missing clip");
+        };
+        let Some(stream) = data.fields("data").unwrap_or(data).fields("m_StreamedClip") else {
+            assert_eq!(self.streamed.len(), 0);
+            return (0, 0, 0);
+        };
+        let mut channels = vec![Vec::new(); self.streamed.len()];
+        let words = u32s(stream, "data");
+        let mut i = 0;
+        while i + 2 <= words.len() {
+            let time = f32::from_bits(words[i]);
+            let count = words[i+1];
+            i += 2;
+            for _ in 0..count {
+                let coeff = [words[i+1], words[i+2], words[i+3], words[i+4]].map(f32::from_bits);
+                channels[words[i] as usize].push(StreamedKey { time, coeff });
+                i += 5;
+            }
+        }
+        for (actual, expected) in self.streamed.channels().zip(&channels) {
+            assert_eq!(actual, expected);
+            for t in [self.start, (self.start + self.stop) * 0.5, self.stop] {
+                let k = expected.iter().rev().find(|k| k.time <= t).or(expected.first());
+                assert_eq!(self.streamed.key_at(actual, t), k);
+            }
+        }
+        let old = channels.capacity() * size_of::<Vec<StreamedKey>>()
+            + channels.iter().map(|v| v.capacity() * size_of::<StreamedKey>()).sum::<usize>();
+        let new = self.streamed.ends.capacity() * size_of::<u32>()
+            + self.streamed.keys.capacity() * size_of::<StreamedKey>();
+        (self.streamed.keys.len(), old, new)
+    }
+
     /// Every curve's value at clip time `t` (seconds from the clip start).
     pub fn sample(&self, t: f32) -> Vec<f32> {
         let t = self.start + t;
         let mut out = Vec::with_capacity(self.streamed.len() + self.dense_curves + self.constant.len());
-        for keys in &self.streamed {
-            let k = keys.iter().rev().find(|k| k.time <= t).or(keys.first());
+        for keys in self.streamed.channels() {
+            let k = self.streamed.key_at(keys, t);
             out.push(k.map_or(0., |k| {
                 let dt = if k.time.is_finite() { t - k.time } else { 0. };
                 ((k.coeff[0] * dt + k.coeff[1]) * dt + k.coeff[2]) * dt + k.coeff[3]
@@ -260,12 +496,29 @@ impl Clip {
             }
         }
         out.extend_from_slice(&self.constant);
+        for &i in &self.reference_curves {
+            if let Some(v) = out.get_mut(i) {
+                *v = self.object_values.get(*v as usize).copied().filter(|_| *v >= 0.).unwrap_or(-1.);
+            }
+        }
+        for &i in self.euler_curves.iter().rev() {
+            if let Some(&[x, y, z]) = out.get(i..i + 3) {
+                let [x, y, z] = [x, y, z].map(f32::to_radians);
+                out.splice(i..i + 3, glam::Quat::from_euler(glam::EulerRot::YXZ, y, x, z).to_array());
+            }
+        }
         out
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transition {
+    pub full_path_id: u32,
+    pub user_id: u32,
+    pub id: u32,
+    pub can_transition_to_self: bool,
+    pub interruption_source: i32,
+    pub ordered_interruption: bool,
     /// Destination state index in the same state machine; out of range
     /// for exits (back to the default state).
     pub destination: u32,
@@ -279,6 +532,26 @@ pub struct Transition {
     pub conditions: usize,
 }
 
+impl Transition {
+    fn decode(t: &Fields) -> Self {
+        Self {
+            destination: t.int("m_DestinationState").unwrap_or(-1) as u32,
+            duration: t.float("m_TransitionDuration").unwrap_or(0.) as f32,
+            offset: t.float("m_TransitionOffset").unwrap_or(0.) as f32,
+            exit_time: t.float("m_ExitTime").unwrap_or(1.) as f32,
+            has_exit_time: t.bool("m_HasExitTime").unwrap_or(false),
+            fixed_duration: t.bool("m_HasFixedDuration").unwrap_or(true),
+            conditions: t.array("m_ConditionConstantArray").map_or(0, |a| a.len()),
+            full_path_id: t.int("m_FullPathID").unwrap_or(0) as u32,
+            user_id: t.int("m_UserID").unwrap_or(0) as u32,
+            id: t.int("m_ID").unwrap_or(0) as u32,
+            can_transition_to_self: t.bool("m_CanTransitionToSelf").unwrap_or(true),
+            interruption_source: t.int("m_InterruptionSource").unwrap_or(0) as i32,
+            ordered_interruption: t.bool("m_OrderedInterruption").unwrap_or(false),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub name_id: u32,
@@ -287,11 +560,15 @@ pub struct State {
     /// Index into [`Controller::clips`] of the state's single motion.
     pub clip: Option<usize>,
     pub speed: f32,
+    /// Properties this state's motion does not animate return to their
+    /// values from before the Animator ran.
+    pub write_defaults: bool,
     pub transitions: Vec<Transition>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
+    pub any_state: Vec<Transition>,
     pub states: Vec<State>,
     pub default_state: usize,
     pub weight: f32,
@@ -349,27 +626,19 @@ impl Controller {
                     .flat_map(|t| items(t, "m_NodeArray").map(|n| n.int("m_ClipID").unwrap_or(-1)).collect::<Vec<_>>())
                     .find(|&id| id >= 0 && id != u32::MAX as i64)
                     .map(|id| id as usize);
-                let transitions = items(s, "m_TransitionConstantArray")
-                    .map(|t| Transition {
-                        destination: t.int("m_DestinationState").unwrap_or(-1) as u32,
-                        duration: t.float("m_TransitionDuration").unwrap_or(0.) as f32,
-                        offset: t.float("m_TransitionOffset").unwrap_or(0.) as f32,
-                        exit_time: t.float("m_ExitTime").unwrap_or(1.) as f32,
-                        has_exit_time: t.bool("m_HasExitTime").unwrap_or(false),
-                        fixed_duration: t.bool("m_HasFixedDuration").unwrap_or(true),
-                        conditions: t.array("m_ConditionConstantArray").map_or(0, |a| a.len()),
-                    })
-                    .collect();
+                let transitions = items(s, "m_TransitionConstantArray").map(Transition::decode).collect();
                 states.push(State {
                     name_id: s.int("m_NameID").unwrap_or(0) as u32,
                     path_id: s.int("m_PathID").unwrap_or(0) as u32,
                     full_path_id: s.int("m_FullPathID").unwrap_or(0) as u32,
                     clip,
                     speed: s.float("m_Speed").unwrap_or(1.) as f32,
+                    write_defaults: s.bool("m_WriteDefaultValues").unwrap_or(true),
                     transitions,
                 });
             }
             out.layers.push(Layer {
+                any_state: items(machine, "m_AnyStateTransitionConstantArray").map(Transition::decode).collect(),
                 states,
                 default_state: machine.int("m_DefaultState").unwrap_or(0) as usize,
                 weight: if i == 0 { 1. } else { layer.float("m_DefaultWeight").unwrap_or(0.) as f32 },
@@ -391,10 +660,12 @@ impl Controller {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct Cursor {
-    state: usize,
-    time: f32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cursor {
+    pub(crate) state: usize,
+    pub(crate) time: f32,
+    // A self-transition has the same state hash, but a distinct lifetime.
+    pub(crate) entry: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -402,6 +673,34 @@ struct LayerPlayback {
     current: Cursor,
     /// Cross-fade source and (elapsed, duration) in seconds.
     fading: Option<(Cursor, f32, f32)>,
+    active: Option<ActiveTransition>,
+    // Continues receiving state messages, not sampled into the frozen pose.
+    interrupted: Option<Cursor>,
+}
+
+type PoseValues = Vec<(Binding, usize, f32)>;
+type PoseSampler<'a> = dyn Fn(usize, usize, Option<usize>, f32) -> PoseValues + 'a;
+
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveTransition {
+    state: Option<usize>,
+    slot: Option<usize>,
+    edge: Transition,
+    // Interruptions blend from one frozen pose, never a growing tree of clocks.
+    frozen: Option<std::sync::Arc<PoseValues>>,
+}
+
+impl LayerPlayback {
+    fn sample(&self, layer: &Layer, pose: &dyn Fn(usize, Option<usize>, f32) -> PoseValues) -> PoseValues {
+        let eval = |c: &Cursor| layer.states.get(c.state)
+            .map(|s| pose(c.state, s.clip, c.time)).unwrap_or_default();
+        let current = eval(&self.current);
+        let Some((src, time, duration)) = &self.fading else { return current };
+        let w = (time / duration).clamp(0., 1.);
+        let source = self.active.as_ref().and_then(|a| a.frozen.as_deref())
+            .cloned().unwrap_or_else(|| eval(src));
+        mix_poses(source, current, &|_| w)
+    }
 }
 
 pub(crate) struct StateChange {
@@ -428,7 +727,10 @@ impl Playback {
     /// `OnEnable`).
     pub fn new(ctl: &Controller) -> Self {
         Self {
-            layers: ctl.layers.iter().map(|l| LayerPlayback { current: Cursor { state: l.default_state.min(l.states.len().saturating_sub(1)), time: 0. }, fading: None }).collect(),
+            layers: ctl.layers.iter().map(|l| LayerPlayback {
+                current: Cursor { state: l.default_state.min(l.states.len().saturating_sub(1)), time: 0., entry: 0 },
+                fading: None, active: None, interrupted: None,
+            }).collect(),
         }
     }
 
@@ -437,8 +739,10 @@ impl Playback {
     pub fn play(&mut self, ctl: &Controller, name: &str) -> bool {
         for (li, lp) in self.layers.iter_mut().enumerate() {
             if let Some(s) = ctl.find_state(li, name) {
-                lp.current = Cursor { state: s, time: 0. };
+                lp.current = Cursor { state: s, time: 0., entry: lp.current.entry.wrapping_add(1) };
+                lp.interrupted = None;
                 lp.fading = None;
+                lp.active = None;
                 return true;
             }
         }
@@ -454,6 +758,16 @@ impl Playback {
         lengths: &dyn Fn(usize) -> Option<f32>,
         change: StateChange,
     ) -> Result<bool> {
+        self.change_state_sampled(ctl, lengths, change, None)
+    }
+
+    pub(crate) fn change_state_sampled(
+        &mut self,
+        ctl: &Controller,
+        lengths: &dyn Fn(usize) -> Option<f32>,
+        change: StateChange,
+        sampler: Option<&PoseSampler<'_>>,
+    ) -> Result<bool> {
         let StateChange {
             hash,
             layer,
@@ -465,9 +779,10 @@ impl Playback {
             if layer != -1 && usize::try_from(layer) != Ok(i) {
                 continue;
             }
+            let source = cursor.fading.as_ref().map_or(&cursor.current, |(out, _, _)| out);
             let states = &ctl.layers[i].states;
             let state = if hash == 0 {
-                states.get(cursor.current.state).map(|_| cursor.current.state)
+                states.get(source.state).map(|_| source.state)
             } else {
                 states
                     .iter()
@@ -475,8 +790,8 @@ impl Playback {
             };
             let Some(state) = state else { continue };
             let seconds = if time == f32::NEG_INFINITY {
-                if state == cursor.current.state {
-                    cursor.current.time
+                if state == source.state {
+                    source.time
                 } else {
                     0.0
                 }
@@ -490,21 +805,31 @@ impl Playback {
                     duration.is_finite() && fraction.is_finite(),
                     "invalid Animator transition time"
                 );
-                anyhow::ensure!(
-                    cursor.fading.is_none(),
-                    "interrupted Animator crossfade requires a captured source pose"
-                );
                 let length = if fixed_time {
                     duration
                 } else {
-                    duration * state_length(ctl, lengths, i, cursor.current.state)
+                    duration * state_length(ctl, lengths, i, source.state)
                 };
                 let elapsed = length * fraction.clamp(0., 1.);
-                (length > elapsed).then(|| (cursor.current.clone(), elapsed, length))
+                (length > elapsed).then(|| (source.clone(), elapsed, length))
             } else {
                 None
             };
-            cursor.current = Cursor { state, time: seconds };
+            let frozen = if cursor.fading.is_some() && fading.is_some() {
+                let sample = sampler.context("Animator crossfade interruption needs a pose sampler")?;
+                Some(std::sync::Arc::new(cursor.sample(&ctl.layers[i], &|s, clip, t| sample(i, s, clip, t))))
+            } else { None };
+            let entry = if hash == 0 && fading.is_none() {
+                source.entry
+            } else {
+                cursor.current.entry.wrapping_add(1)
+            };
+            cursor.interrupted = (cursor.fading.is_some() && fading.is_some()).then_some(cursor.current);
+            cursor.current = Cursor { state, time: seconds, entry };
+            cursor.active = fading.as_ref().and_then(|_| fade.map(|(duration, _)| ActiveTransition {
+                state: None, slot: None, frozen,
+                edge: Transition { duration, fixed_duration: fixed_time, ..Default::default() },
+            }));
             cursor.fading = fading;
             return Ok(true);
         }
@@ -535,6 +860,9 @@ impl Playback {
                 }
             };
             update(&mut l.current);
+            if let Some(c) = &mut l.interrupted {
+                update(c);
+            }
             if let Some((src, _, _)) = &mut l.fading {
                 update(src)
             }
@@ -559,6 +887,22 @@ impl Playback {
     /// The active cross-fade of `layer`: (elapsed, duration) in seconds.
     pub(crate) fn fade(&self, layer: usize) -> Option<(f32, f32)> {
         self.layers.get(layer)?.fading.as_ref().map(|f| (f.1, f.2))
+    }
+
+    pub(crate) fn transition(&self, layer: usize) -> Option<(&Transition, bool)> {
+        let a = self.layers.get(layer)?.active.as_ref()?;
+        Some((&a.edge, a.state.is_none()))
+    }
+
+    /// Unity sends state messages in current, interrupted, next order.
+    pub(crate) fn visits(&self, layer: usize) -> [Option<Cursor>; 3] {
+        match self.layers.get(layer) {
+            Some(l) => match &l.fading {
+                Some((from, _, _)) => [Some(*from), l.interrupted, Some(l.current)],
+                None => [Some(l.current), None, None],
+            },
+            None => [None; 3],
+        }
     }
 
     pub(crate) fn state_cursor(&self, layer: usize, next: bool) -> Option<(usize, f32)> {
@@ -587,9 +931,9 @@ impl Playback {
         ctl: &Controller,
         clips: &dyn Fn(usize) -> Option<f32>,
         dt: f32,
-        condition: &mut dyn FnMut(usize, usize, usize) -> bool,
+        condition: &mut dyn FnMut(usize, Option<usize>, usize) -> bool,
     ) {
-        self.advance_without_conditions_on(ctl, clips, dt, &[], condition);
+        self.advance_without_conditions_on(ctl, clips, dt, &[], None, condition);
     }
 
     /// A forced state command is the decision for that layer on this
@@ -600,66 +944,117 @@ impl Playback {
         clips: &dyn Fn(usize) -> Option<f32>,
         dt: f32,
         commanded: &[usize],
-        condition: &mut dyn FnMut(usize, usize, usize) -> bool,
+        sampler: Option<&PoseSampler<'_>>,
+        condition: &mut dyn FnMut(usize, Option<usize>, usize) -> bool,
     ) {
         for (li, lp) in self.layers.iter_mut().enumerate() {
             let layer = &ctl.layers[li];
             if layer.states.is_empty() {
                 continue;
             }
-            let st = &layer.states[lp.current.state];
-            let len = state_length(ctl, clips, li, lp.current.state);
-            let before = lp.current.time / len;
-            lp.current.time += dt * st.speed;
+            let before = lp.current.clone();
+            lp.current.time += dt * layer.states[before.state].speed;
+            if let Some(c) = &mut lp.interrupted {
+                c.time += dt * layer.states[c.state].speed;
+            }
+            let mut outgoing = None;
             if let Some((from, elapsed, duration)) = &mut lp.fading {
+                outgoing = Some(from.clone());
                 from.time += dt * layer.states[from.state].speed;
+                if let Some(active) = &lp.active && !active.edge.fixed_duration {
+                    // Preserve phase if a blend-tree parameter changes the
+                    // source duration. Fixed-time transitions keep seconds.
+                    let length = active.edge.duration * state_length(ctl, clips, li, from.state);
+                    if length != *duration {
+                        *elapsed = *elapsed / *duration * length;
+                        *duration = length;
+                    }
+                }
                 *elapsed += dt;
                 if *elapsed >= *duration {
                     lp.fading = None;
+                    lp.active = None;
+                    lp.interrupted = None;
+                    outgoing = None;
                 }
             }
-            if lp.fading.is_some() || commanded.contains(&li) {
+            if commanded.contains(&li) || (lp.fading.is_some() && sampler.is_none()) {
                 continue;
             }
-            let after = lp.current.time / len;
-            let fire = st.transitions.iter().enumerate().find_map(|(i, t)| {
-                let exit = t.exit_time.max(1e-6);
-                let crossing = if t.has_exit_time {
-                    let at = if exit < 1. {
-                        exit + (before - exit).floor() + 1.
+            let current = outgoing.as_ref().unwrap_or(&before);
+            let active = lp.active.as_ref();
+            // AnyState is queued first, even when the interruption source
+            // excludes both the source and destination state's own edges.
+            let order: &[bool] = match active.map(|a| a.edge.interruption_source) {
+                None | Some(1) => &[false],
+                Some(2) => &[true],
+                Some(3) => &[false, true],
+                Some(4) => &[true, false],
+                _ => &[],
+            };
+            let mut selected = None;
+            'queue: for (state, src, edges) in std::iter::once((None, current, &layer.any_state))
+                .chain(order.iter().map(|&next| {
+                    let src = if next { &before } else { current };
+                    (Some(src.state), src, &layer.states[src.state].transitions)
+                }))
+            {
+                if edges.is_empty() { continue; }
+                let len = state_length(ctl, clips, li, src.state);
+                let start = src.time / len;
+                let end = (src.time + dt * layer.states[src.state].speed) / len;
+                for (i, t) in edges.iter().enumerate() {
+                    if let Some(a) = active && a.state == state && a.slot == Some(i) {
+                        if a.edge.ordered_interruption { break 'queue; }
+                        if state.is_some() { continue; }
+                    }
+                    let dest = if (t.destination as usize) < layer.states.len() {
+                        t.destination as usize
                     } else {
-                        exit
+                        layer.default_state
                     };
-                    if !(before < at && after >= at) {
-                        return None;
+                    if state.is_none() && !t.can_transition_to_self && dest == src.state {
+                        continue;
                     }
-                    at
-                } else {
-                    if t.conditions == 0 {
-                        return None;
-                    }
-                    after
+                    let overflow = if t.has_exit_time {
+                        let exit = t.exit_time.max(1e-6);
+                        let at = if exit < 1. { exit + (start - exit).floor() + 1. } else { exit };
+                        if !(start < at && end >= at) { continue; }
+                        // Carry elapsed wall time into the destination,
+                        // not the outgoing clip's scaled time.
+                        (end - at) * len / layer.states[src.state].speed
+                    } else {
+                        if t.conditions == 0 { continue; }
+                        0.
+                    };
+                    // Evaluate conditions last: the winning edge consumes its triggers.
+                    if t.conditions > 0 && !condition(li, state, i) { continue; }
+                    let duration = if t.fixed_duration { t.duration } else { t.duration * len };
+                    selected = Some((state, i, t, dest, duration, overflow));
+                    break 'queue;
+                }
+            }
+            if let Some((state, i, t, dest, duration, overflow)) = selected {
+                let frozen = if lp.fading.is_some() && duration > overflow {
+                    sampler.map(|sample| std::sync::Arc::new(
+                        lp.sample(layer, &|s, clip, time| sample(li, s, clip, time))
+                    ))
+                } else { None };
+                let from = match &lp.fading {
+                    // A -> B interrupted by B -> C retains A as current.
+                    Some((out, _, _)) => out.clone(),
+                    _ => lp.current.clone(),
                 };
-                (t.conditions == 0 || condition(li, lp.current.state, i)).then_some((t, crossing))
-            });
-            if let Some((t, crossing)) = fire {
-                let dest = if (t.destination as usize) < layer.states.len() {
-                    t.destination as usize
-                } else {
-                    layer.default_state
-                };
-                let dest_len = state_length(ctl, clips, li, dest);
-                let duration = if t.fixed_duration {
-                    t.duration
-                } else {
-                    t.duration * len
-                };
-                let from = lp.current.clone();
+                lp.interrupted = (lp.fading.is_some() && duration > overflow).then_some(lp.current);
                 lp.current = Cursor {
                     state: dest,
-                    time: t.offset * dest_len + (after - crossing) * len,
+                    entry: lp.current.entry.wrapping_add(1),
+                    time: t.offset * state_length(ctl, clips, li, dest) + overflow * layer.states[dest].speed,
                 };
-                lp.fading = (duration > 0.).then_some((from, 0., duration));
+                lp.fading = (duration > overflow).then_some((from, overflow, duration));
+                lp.active = (duration > overflow).then(|| ActiveTransition {
+                    state, slot: Some(i), edge: t.clone(), frozen,
+                });
             }
         }
     }
@@ -671,14 +1066,8 @@ impl Playback {
         self.sample_motions(ctl,&|id,t|clip(id).map(|c|c.bound_pose(t)).unwrap_or_default())
     }
 
-    pub(crate) fn sample_layer(&self,ctl:&Controller,li:usize,pose:&dyn Fn(usize,f32)->Vec<(Binding,usize,f32)>)->Vec<(Binding,usize,f32)> {
-        let eval=|c:&Cursor| ctl.layers[li].states.get(c.state).and_then(|s|s.clip).map(|slot|pose(slot,c.time)).unwrap_or_default();
-        let Some(lp)=self.layers.get(li) else{return Vec::new()};
-        let current=eval(&lp.current);
-        if let Some((src,time,duration))=&lp.fading {
-            let w=(time/duration).clamp(0.,1.);
-            mix_poses(eval(src),current,&|_|w)
-        }else{ current }
+    pub(crate) fn sample_layer(&self,ctl:&Controller,li:usize,pose:&dyn Fn(usize,Option<usize>,f32)->Vec<(Binding,usize,f32)>)->Vec<(Binding,usize,f32)> {
+        self.layers.get(li).map(|lp| lp.sample(&ctl.layers[li], pose)).unwrap_or_default()
     }
 
     pub(crate) fn sample_motions(
@@ -689,7 +1078,7 @@ impl Playback {
         let mut out: Vec<(Binding, usize, f32)> = Vec::new();
         for li in 0..self.layers.len() {
             if ctl.layers[li].weight<=0. {continue}
-            let cur=self.sample_layer(ctl,li,pose);
+            let cur=self.sample_layer(ctl,li,&|_,slot,t|slot.map(|s|pose(s,t)).unwrap_or_default());
             for e in cur {
                 match out.iter_mut().find(|(b, k, _)| b == &e.0 && *k == e.1) {
                     Some(o) => *o = e,
@@ -781,6 +1170,11 @@ pub(crate) fn mix_poses(mut a: Vec<(Binding,usize,f32)>, b: Vec<(Binding,usize,f
                 let q = rotations.entry(binding).or_insert(([0.; 4], [0.; 4]));
                 q.0[k] = left;
                 q.1[k] = right;
+            } else if binding.pptr {
+                // References do not blend: the heavier side shows.
+                if w >= 0.5 {
+                    a[i].2 = right;
+                }
             } else {
                 a[i].2 = left + (right - left) * w;
             }
@@ -816,6 +1210,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dense_channels_without_any_frames_cannot_supply_a_bound_pose() {
+        let dense = Value::Struct(Fields(vec![
+            ("m_CurveCount".into(), Value::Int(3)),
+            ("m_FrameCount".into(), Value::Int(0)),
+        ]));
+        let clip = Value::Struct(Fields(vec![("m_DenseClip".into(), dense)]));
+        let muscle = Value::Struct(Fields(vec![("m_Clip".into(), clip)]));
+        let f = Fields(vec![("m_MuscleClip".into(), muscle)]);
+        assert!(Clip::decode(&f).unwrap_err().to_string().contains("without a frame"));
+    }
+
+    #[test]
     fn unity_hashes() {
         // Values from the title controller's m_TOS table.
         assert_eq!(crc32("Base Layer"), 756_556_552);
@@ -830,11 +1236,12 @@ mod tests {
             path_id: name,
             full_path_id: name,
             clip: Some(clip),
-            speed: 1.,
+            write_defaults: true, speed: 1.,
             transitions: Vec::new(),
         };
         let controller = Controller {
             layers: vec![Layer {
+                any_state: Vec::new(),
                 states: vec![state(4, 0), state(7, 1)],
                 default_state: 0,
                 weight: 1.,
@@ -868,6 +1275,36 @@ mod tests {
         player.advance(&controller, &len, 0.5);
         assert_eq!(player.state_cursor(0, false), Some((1, 2.)));
         assert_eq!(player.state_cursor(0, true), None);
+    }
+
+    #[test]
+    fn streamed_channel_lookup_preserves_empty_repeated_and_unordered_keys() {
+        let mut words = Vec::new();
+        for index in 0..48u32 {
+            let time = (index / 2) as f32 * 0.25;
+            words.extend([time.to_bits(), 2, 2, 0, 0, 0, index, 0, 0, 0, 0, 100 + index]);
+        }
+        for ordered in [true, false] {
+            if !ordered { words[36] = 0f32.to_bits(); }
+            let stream = StreamedCurves::decode(&words, 4).unwrap();
+            assert_eq!(stream.ends, [48, 48, 96, 96]);
+            assert_eq!(stream.unordered, !ordered);
+            for (i, keys) in stream.channels().enumerate() {
+                if i == 1 || i == 3 {
+                    assert!(stream.key_at(keys, 0.).is_none());
+                    continue;
+                }
+                for (j, key) in keys.iter().enumerate() {
+                    assert_eq!(key.coeff[3].to_bits(), j as u32 + if i == 0 { 100 } else { 0 });
+                }
+                for time in [-1., 0., 0.25, 0.3, 2.5, f32::INFINITY, f32::NAN] {
+                    let expected = keys.iter().rev().find(|k| k.time <= time).or(keys.first());
+                    assert_eq!(stream.key_at(keys, time), expected);
+                }
+            }
+        }
+        assert!(StreamedCurves::decode(&[0, 1, 2, 3], 3).is_err());
+        assert!(StreamedCurves::decode(&words, 2).is_err());
     }
 
     #[test]

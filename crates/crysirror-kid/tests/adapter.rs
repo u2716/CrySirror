@@ -384,8 +384,7 @@ fn game() -> Computer {
         &sound(b"rainL", 0),
         &sound(b"bell", 1),
         &[0x10, 0x19, 0xff, 0, 0],
-        &[0x10, 0x26],
-        &n(1), // of unknown meaning
+        &[0x10, 0x29], // extras overlay disabled by default
         &[0x10, 0x39],
         b"OPMOV\0",
         &[0x10, 0x0c],
@@ -521,8 +520,8 @@ fn a_game_runs_from_title_to_title() {
     let channels: Vec<_> = desk.host.audio.keys().copied().collect();
     assert_eq!(channels, [1], "music, voice and a missing sound are silent");
     let problems: Vec<_> = desk.vm.problems().collect();
-    assert_eq!(problems.len(), 3, "{problems:?}");
-    assert!(problems[0].contains("OPMOV") && problems[2].contains("1026"));
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].contains("OPMOV"));
 
     // A new session finds the save.
     let host = Computer {

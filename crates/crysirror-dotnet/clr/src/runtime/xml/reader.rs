@@ -346,7 +346,7 @@ fn more_value(vm: &mut Runtime, r: &Value, minimum: Option<usize>, discard: bool
         && saved.is_ok()
         && reset.is_ok()
         && (vm.config.gc_stress
-            || vm.config.gc_threshold > 0 && vm.heap.stats().live_objects >= vm.config.gc_threshold)
+            || vm.config.gc_threshold > 0 && vm.heap.live_object_count() >= vm.config.gc_threshold)
     {
         vm.collect_garbage_automatic()
     } else {
@@ -573,7 +573,7 @@ pub(super) fn read(vm: &mut Runtime, r: &Value) -> VmResult<bool> {
         && saved.is_ok()
         && reset.is_ok()
         && (vm.config.gc_stress
-            || vm.config.gc_threshold > 0 && vm.heap.stats().live_objects >= vm.config.gc_threshold)
+            || vm.config.gc_threshold > 0 && vm.heap.live_object_count() >= vm.config.gc_threshold)
     {
         vm.collect_garbage_automatic()
     } else {
@@ -1008,7 +1008,7 @@ pub(super) fn call(
         if e.name == "get_ValueType" {
             let ty = vm.builtin_type("System.String");
             return Ok(Some(Value::Object(
-                vm.reflection_object(RuntimeToken::Type(ty))?,
+                vm.reflection_object(RuntimeToken::Type(ty.into()))?,
             )));
         }
     }

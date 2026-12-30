@@ -6,7 +6,6 @@ use super::{CLASS_MESH, SubMesh, buffers, mesh, update};
 use crate::native::{R, Shared, bind::props::mono6, host};
 use crysirror_dotnet::clr::{Runtime, Value, metadata::TypeSig, runtime::MethodKey};
 
-const CORE: &str = "UnityEngine.CoreModule";
 const MESH: &str = "UnityEngine.Mesh";
 const TOPOLOGY: &str = "UnityEngine.MeshTopology";
 const MAX_SUBMESHES: usize = 65_536;
@@ -31,10 +30,7 @@ const CALLS: &[(&str, Op)] = &[
 ];
 
 pub(super) fn install(vm: &mut Runtime, engine: &Shared) {
-    let Some((asm, _)) = vm
-        .assemblies()
-        .find(|(_, a)| a.name == CORE && mono6::verified_linux_core(engine, a.module_version_id))
-    else {
+    let Some(asm) = super::modern_mono::core(vm, engine) else {
         return;
     };
     let lod_version = match engine.unity_version.as_str() {
@@ -88,13 +84,13 @@ pub(super) fn install(vm: &mut Runtime, engine: &Shared) {
                 };
                 let object = mono6::asset_receiver(&engine, vm, &owner, CLASS_MESH, raw)?;
                 let id = engine.world()?.id(&object)?;
-                let data = mesh(&engine, id)?;
                 if let (Op::Count, []) = (op, rest) {
                     return Ok(Some(Value::I32(
-                        i32::try_from(data.submeshes.len())
+                        i32::try_from(super::submesh_count(&engine, id)?)
                             .map_err(|_| host("too many Mesh submeshes"))?,
                     )));
                 }
+                let data = mesh(&engine, id)?;
                 if let (Op::Resize, [value]) = (op, rest) {
                     let n = usize::try_from(value.as_i32()?)
                         .map_err(|_| host("negative Mesh submesh count"))?;
@@ -112,8 +108,9 @@ pub(super) fn install(vm: &mut Runtime, engine: &Shared) {
                     }
                     return Ok(None);
                 }
-                let arg = match (lod_arg, rest) {
-                    (false, [s]) | (true, [s, Value::I32(0)]) => s,
+                let (arg, level) = match (lod_arg, rest) {
+                    (false, [s]) => (s, 0),
+                    (true, [s, Value::I32(level)]) => (s, *level),
                     _ => return Err(host("unsupported Mesh submesh or LOD route")),
                 };
                 let index = usize::try_from(arg.as_i32()?)
@@ -122,11 +119,19 @@ pub(super) fn install(vm: &mut Runtime, engine: &Shared) {
                     .submeshes
                     .get(index)
                     .ok_or_else(|| host("Mesh submesh index out of range"))?;
+                let [offset, count] = if level < 0 {
+                    [
+                        0,
+                        u32::try_from(submesh.indices.len())
+                            .map_err(|_| host("index count overflow"))?,
+                    ]
+                } else {
+                    data.lod_range(index, level as usize)
+                        .ok_or_else(|| host("invalid Mesh LOD index"))?
+                };
                 let value = match op {
-                    Op::IndexCount => u32::try_from(submesh.indices.len())
-                        .map_err(|_| host("Mesh index count overflow"))?
-                        as i32,
-                    Op::IndexStart => data.index_start(index) as i32,
+                    Op::IndexCount => count as i32,
+                    Op::IndexStart => data.index_start(index).wrapping_add(offset) as i32,
                     Op::BaseVertex => submesh.base_vertex as i32,
                     Op::Topology => submesh.topology,
                     _ => return Err(host("wrong Mesh submesh signature")),
@@ -163,7 +168,7 @@ mod tests {
                 vm.load_assembly(&fs::read(scripting)?)?;
             }
         }
-        let engine = session::empty_engine_for_target(&v, [320, 180], Some(24));
+        let engine = session::empty_engine_for_target(&v, [320, 180], Some(super::super::modern_mono::test_target()?));
         bind::install(&mut vm, &engine);
         let owner = vm.find_type(asm, MESH)?;
         let vector = vm.find_type(asm, "UnityEngine.Vector3")?;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "settings.h"
 #include <gtk/gtk.h>
-static GtkWidget *window, *launcher, *devices, *slots, *actions, *live, *status, *meters[8],
+static GtkWidget *window, *devices, *slots, *actions, *live, *status, *meters[8],
     *labels[8];
 static char *deviceText, *actionText;
 static int updating, capturing;
@@ -153,16 +153,6 @@ int cs_init(void) {
     gtk_box_pack_start(GTK_BOX(row), b, FALSE, FALSE, 0);
   }
   gtk_grid_attach(GTK_GRID(grid), row, 0, 14, 2, 1);
-  // A persistent native host entry independent of the guest's menu tree.
-  launcher = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(launcher), "CrySirror Host");
-  gtk_window_set_resizable(GTK_WINDOW(launcher), FALSE);
-  GtkWidget *b = gtk_button_new_with_label("Settings…");
-  gtk_container_set_border_width(GTK_CONTAINER(launcher), 12);
-  gtk_container_add(GTK_CONTAINER(launcher), b);
-  g_signal_connect(b, "clicked", G_CALLBACK(show_clicked), NULL);
-  g_signal_connect(launcher, "delete-event", G_CALLBACK(gtk_true), NULL);
-  gtk_widget_show_all(launcher);
   return 1;
 }
 void cs_show(void) {
@@ -213,9 +203,7 @@ void cs_update(const char *d, int selected, int slot, const char *a, const char 
 void cs_destroy(void) {
   if (window)
     gtk_widget_destroy(window);
-  if (launcher)
-    gtk_widget_destroy(launcher);
-  window = launcher = NULL;
+  window = NULL;
   g_clear_pointer(&deviceText, g_free);
   g_clear_pointer(&actionText, g_free);
   qr = qw = 0;

@@ -148,7 +148,7 @@ fn constructor(rt: &mut Rt, g: ObjectHandle, name: &str, f: impl Fn(&mut Rt, Opt
     rt.add_object_class_info(c, name);
     rt.set_object_member(g, name, Variant::Object(c));
 }
-fn budget(len: usize, what: &str) -> Result<()> {
+pub(super) fn budget(len: usize, what: &str) -> Result<()> {
     if len >= MAX_OBJECTS { Err(err(format!("{what} object budget"))) } else { Ok(()) }
 }
 
@@ -272,7 +272,7 @@ fn img(rt: &mut Rt, t: Option<ObjectHandle>, what: &str) -> Result<(ObjectHandle
     let i = rt.host().draws.images.get(&h.0).ok_or_else(|| err("Image is not constructed"))?.clone();
     Ok((h, i))
 }
-fn new_image(rt: &mut Rt, h: ObjectHandle, value: Option<super::Img>, flavor: Flavor) {
+pub(super) fn new_image(rt: &mut Rt, h: ObjectHandle, value: Option<super::Img>, flavor: Flavor) {
     rt.host_mut().draws.images.insert(h.0, value);
     rt.add_object_class_info(h, "Image");
     install_image(rt, h, flavor);
@@ -320,11 +320,33 @@ fn install_image(rt: &mut Rt, h: ObjectHandle, flavor: Flavor) {
                 ("GetHeight", |rt, t, _| Ok(Variant::Integer(img(rt, t, "Image.GetHeight")?.1.map_or(0, |i| i64::from(i.size[1]))))),
                 ("GetType", |rt, t, _| Ok(Variant::Integer(i64::from(img(rt, t, "Image.GetType")?.1.is_some())))),
                 ("GetLastStatus", |rt, t, _| Ok(Variant::Integer(if img(rt, t, "Image.GetLastStatus")?.1.is_some() { 0 } else { 2 }))),
-                ("GetFlags", |_, _, _| Err(unsupported("Image.GetFlags", "GDI+ image flag metadata"))),
-                ("GetPixelFormat", |_, _, _| Err(unsupported("Image.GetPixelFormat", "GDI+ pixel format metadata"))),
-                ("GetHorizontalResolution", |_, _, _| Err(unsupported("Image.GetHorizontalResolution", "image DPI metadata"))),
-                ("GetVerticalResolution", |_, _, _| Err(unsupported("Image.GetVerticalResolution", "image DPI metadata"))),
-                ("RotateFlip", |_, _, _| Err(unsupported("Image.RotateFlip", "oriented image sources"))),
+                // Report the shared straight RGBA surface. K2's Blend2D adapter
+                // uses 96 dpi where the image carries no physical dimensions.
+                ("GetFlags", |rt,t,_| {
+                    let flags = img(rt,t,"Image.GetFlags")?.1.map_or(0, |i|
+                        0x0002 | 0x0010 | if i.dpi.is_some() { 0x1000 } else { 0 });
+                    Ok(Variant::Integer(flags))
+                }),
+                ("GetPixelFormat", |rt,t,_| Ok(Variant::Integer(
+                    if img(rt,t,"Image.GetPixelFormat")?.1.is_some() { 0x0026200a } else { 0 }
+                ))),
+                ("GetHorizontalResolution", |rt,t,_| Ok(real(img(rt,t,"Image.GetHorizontalResolution")?.1
+                    .map_or(0., |i| i.dpi.unwrap_or([96.;2])[0])))),
+                ("GetVerticalResolution", |rt,t,_| Ok(real(img(rt,t,"Image.GetVerticalResolution")?.1
+                    .map_or(0., |i| i.dpi.unwrap_or([96.;2])[1])))),
+                ("RotateFlip", |rt, t, a| {
+                    argc(&a, 1)?;
+                    let (h, Some(mut image)) = img(rt, t, "Image.RotateFlip")? else { return Ok(Variant::Integer(2)); };
+                    let Ok(code @ 0..=7) = u8::try_from(a[0].to_integer()?) else { return Ok(Variant::Integer(2)); };
+                    let (transform, size) = vector::rotate_flip(image.size, code).map_err(err)?;
+                    image.orientation = vector::append_affine(image.orientation, transform).map_err(err)?;
+                    image.size = size;
+                    if code & 1 != 0 {
+                        image.dpi = image.dpi.map(|[x,y]| [y,x]);
+                    }
+                    rt.host_mut().draws.images.insert(h.0, Some(image));
+                    Ok(Variant::Integer(0))
+                }),
             ],
         );
     } else {
@@ -355,21 +377,12 @@ fn edit(rt: &mut Rt, t: Option<ObjectHandle>, what: &str, f: impl FnOnce(&mut Fo
 fn real_of(v: &Variant) -> Result<f32> {
     finite(v.to_real()?)
 }
-/// FontInfo metrics come from the shaped face header (pixels, rounded like
-/// OUTLINETEXTMETRIC integers).
-fn metrics(rt: &mut Rt, t: Option<ObjectHandle>, what: &str) -> Result<crysirror_core::service::OutlineText> {
+/// FontInfo::createFontMetric uses a negative integral LOGFONT height.
+fn metrics(rt: &mut Rt, t: Option<ObjectHandle>, what: &str) -> Result<crysirror_core::service::OutlineEmMetrics> {
     let (_, f) = font(rt, t, what)?;
     let alias = super::family_alias(rt, &f.family)?;
     let lib = rt.host().fonts.library.clone().ok_or_else(|| err("engine font library absent"))?;
-    lib.outline_text(&crysirror_core::service::ShapeRequest {
-        font: alias,
-        size: f.em.clamp(1., 512.),
-        text: String::new(),
-        direction: crysirror_core::service::ShapeDirection::LeftToRight,
-        variations: vec![],
-        features: vec![],
-    })
-    .map_err(err)
+    lib.outline_em_metrics(&alias, f.em.trunc().clamp(1., 512.)).map_err(err)
 }
 fn install_font(rt: &mut Rt, h: ObjectHandle, flavor: Flavor) {
     methods(
@@ -402,14 +415,20 @@ fn install_font(rt: &mut Rt, h: ObjectHandle, flavor: Flavor) {
                     let b = v.is_truthy();
                     edit(rt, t, "Font.forceSelfPathDraw", |f| f.force_self = b)
                 }),
-                ("ascent", |rt, t| Ok(real(metrics(rt, t, "Font.ascent")?.ascent.round())), read_only),
-                ("descent", |rt, t| Ok(real(metrics(rt, t, "Font.descent")?.descent.round())), read_only),
+                ("ascent", |rt, t| Ok(real(metrics(rt, t, "Font.ascent")?.cell_ascent.round())), read_only),
+                ("descent", |rt, t| Ok(real(metrics(rt, t, "Font.descent")?.cell_descent.round())), read_only),
                 ("lineSpacing", |rt, t| {
                     let m = metrics(rt, t, "Font.lineSpacing")?;
-                    Ok(real(m.ascent.round() + m.descent.round()))
+                    Ok(real(m.cell_ascent.round() + m.cell_descent.round()))
                 }, read_only),
-                ("ascentLeading", |_, _| Err(unsupported("Font.ascentLeading", "OS/2 typographic metrics through the font library")), read_only),
-                ("descentLeading", |_, _| Err(unsupported("Font.descentLeading", "OS/2 typographic metrics through the font library")), read_only),
+                ("ascentLeading", |rt,t| {
+                    let m = metrics(rt,t,"Font.ascentLeading")?;
+                    Ok(real(m.cell_ascent.round() - m.typographic_ascent.round()))
+                }, read_only),
+                ("descentLeading", |rt,t| {
+                    let m = metrics(rt,t,"Font.descentLeading")?;
+                    Ok(real(m.cell_descent.round() - m.typographic_descent.round()))
+                }, read_only),
             ],
         );
     } else {
@@ -431,9 +450,7 @@ fn install_font(rt: &mut Rt, h: ObjectHandle, flavor: Flavor) {
                 }),
                 ("letterSpacing", |rt, t| Ok(real(font(rt, t, "Font.letterSpacing")?.1.letter)), |rt, t, v| {
                     let e = real_of(&v)?;
-                    if e != 1. {
-                        return Err(unsupported("Font.letterSpacing other than 1.0", "per-glyph advance scaling in outline text"));
-                    }
+                    if e < 0. { return Err(err("negative letter spacing")); }
                     edit(rt, t, "Font.letterSpacing", |f| f.letter = e)
                 }),
                 ("lineSpacing", |rt, t| Ok(real(font(rt, t, "Font.lineSpacing")?.1.line)), |rt, t, v| {

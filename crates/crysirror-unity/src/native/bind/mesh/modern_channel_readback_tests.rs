@@ -9,7 +9,7 @@ fn words(x: &[f32]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires exact original recent Linux Mono Unity framework"]
+#[ignore = "requires an original recent Linux or Windows Mono Unity framework"]
 fn original_mesh_channel_lists_copy_typed_values_into_the_same_array() -> anyhow::Result<()> {
     let v = env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = PathBuf::from(env::var_os("UNITY_FRAMEWORK_DIR").context("UNITY_FRAMEWORK_DIR")?);
@@ -25,10 +25,12 @@ fn original_mesh_channel_lists_copy_typed_values_into_the_same_array() -> anyhow
         }
     }
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let mismatched = session::empty_engine_for_target(&v, [320, 180], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let mismatched = session::empty_engine_for_target(&v, [320, 180], Some(wrong_target));
     bind::install(&mut vm, &mismatched);
     assert!(!vm.has_any_binding(MESH, GET, 5, true));
-    let e = session::empty_engine_for_target(&v, [320, 180], Some(24));
+    let e = session::empty_engine_for_target(&v, [320, 180], Some(target));
     bind::install(&mut vm, &e);
     assert!(vm.has_any_binding(MESH, GET, 5, true));
     let ty = vm.find_type(asm, MESH)?;

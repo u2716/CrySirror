@@ -101,7 +101,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             }
         },
     );
-    if e.unity_version.starts_with("2019.") {
+    // LocalizationAsset is already in the 2018.2 class database. Some
+    // standalone players strip the optional module entirely.
+    if e.since(2018, 2) && vm.assemblies().any(|(_, module)| {
+        module.name == "UnityEngine.LocalizationModule" && module.type_def_by_name(LOCAL).is_some()
+    }) {
         localization(vm, e);
     }
 }
@@ -236,6 +240,45 @@ mod tests {
         let mut all = vec![instance.clone()];
         all.extend_from_slice(args);
         Ok(vm.invoke(method, &all)?.unwrap_or(Value::Null))
+    }
+
+    #[test]
+    #[ignore = "requires the original CoreModule and LocalizationModule"]
+    fn original_localization_table_is_owned_by_each_asset() -> anyhow::Result<()> {
+        let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+        let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+        let mut vm = Runtime::with_game_config(Default::default());
+        vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+        let module = vm.load_assembly(&fs::read(dir.join("UnityEngine.LocalizationModule.dll"))?)?;
+        let e = session::empty_engine_for_target(&version, [640, 480], Some(19));
+        bind::install(&mut vm, &e);
+        let ty = vm.find_type(module, LOCAL)?;
+        let first = vm.new_object(&ty)?;
+        let _first = vm.root(first)?;
+        let second = vm.new_object(&ty)?;
+        let _second = vm.root(second)?;
+        let (a, b) = (Value::Object(first), Value::Object(second));
+        let locale = Value::Object(vm.string("ja-JP")?);
+        let key = Value::Object(vm.string("title")?);
+        let value = Value::Object(vm.string("見出し")?);
+        let mut call = |this: &Value, name: &str, args: &[Value]| {
+            invoke(&mut vm, module, LOCAL, this, name, args)
+        };
+        call(&a, ".ctor", &[])?;
+        call(&b, ".ctor", &[])?;
+        call(&a, "set_localeIsoCode", &[locale])?;
+        call(&a, "set_isEditorAsset", &[Value::I32(1)])?;
+        assert_eq!(call(&a, "get_isEditorAsset", &[])?.as_i32()?, 1);
+        assert_eq!(call(&b, "get_isEditorAsset", &[])?.as_i32()?, 0);
+        call(&a, "SetLocalizedString", &[key.clone(), key.clone()])?;
+        call(&a, "SetLocalizedString", &[key.clone(), value])?;
+        let code = call(&a, "get_localeIsoCode", &[])?;
+        let translated = call(&a, "GetLocalizedString", std::slice::from_ref(&key))?;
+        let missing = call(&b, "GetLocalizedString", &[key])?;
+        assert_eq!(text(&vm, &code)?, "ja-JP");
+        assert_eq!(text(&vm, &translated)?, "見出し");
+        assert_eq!(text(&vm, &missing)?, "title");
+        Ok(())
     }
 
     #[test]

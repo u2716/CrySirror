@@ -1,0 +1,21 @@
+[package]
+name = "crysirror-director"
+description = "Macromedia Director Score and Lingo interpreter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+cfb = "0.14"
+anyhow.workspace = true
+crysirror-core.workspace = true
+crysirror-image.workspace = true
+crysirror-runtime.workspace = true
+crysirror-resource.workspace = true
+crysirror-tasks.workspace = true
+encoding_rs = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true

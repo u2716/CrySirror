@@ -76,6 +76,82 @@ fn original_rigidbody2d_point_velocity_uses_live_center_of_mass() -> anyhow::Res
             assert!(ret.distance(reference) < 2e-5, "{version} {what} {ret:?} != {reference:?}");
         }
     }
+    // Read through the original property and point wrappers before a
+    // simulation step. The final fixture rotation is -90 degrees.
+    let linear = Vec2::new(-4., 3.);
+    let v = e.layouts.new_vec2(&mut vm, linear)?;
+    let setter = vm.find_method(asm, RB, "set_velocity", 1)?;
+    vm.invoke(setter, &[obj.clone(), v])?;
+    let getter = vm.find_method(asm, RB, "get_velocity", 0)?;
+    let actual = vm.invoke(getter, &[obj.clone()])?.context("linear velocity")?;
+    assert_eq!(e.layouts.vec2(&mut vm, &actual)?, linear);
+    let center = with_body(&e, body, |s, h| {
+        s.world.center_of_mass(h.ok_or_else(|| host("missing body"))?).map(Vec3::truncate).map_err(anyhow_err)
+    })?;
+    for (write, degrees) in [(false, 90.0_f32), (true, -180.), (true, 0.)] {
+        if write {
+            let setter = vm.find_method(asm, RB, "set_angularVelocity", 1)?;
+            vm.invoke(setter, &[obj.clone(), Value::F32(degrees)])?;
+        }
+        let getter = vm.find_method(asm, RB, "get_angularVelocity", 0)?;
+        let w = vm.invoke(getter, &[obj.clone()])?.context("angular velocity")?;
+        assert!((f32_arg(&w)? - degrees).abs() < 1e-4);
+        let sample = center + Vec2::X;
+        for (name, point) in [
+            ("GetPointVelocity", sample),
+            ("GetRelativePointVelocity", Vec2::new(0.75, 0.75)),
+        ] {
+            let arg = e.layouts.new_vec2(&mut vm, point)?;
+            let method = vm.find_method(asm, RB, name, 1)?;
+            let result = vm.invoke(method, &[obj.clone(), arg])?.context("point velocity")?;
+            let expected = linear + Vec2::Y * degrees.to_radians();
+            assert!(e.layouts.vec2(&mut vm, &result)?.distance(expected) < 2e-5);
+        }
+    }
+    // Property assignments change the physics pose immediately. Movement
+    // targets stay pending until the fixed step and replace earlier targets.
+    let set_vec = |vm: &mut Runtime, name, p| -> anyhow::Result<()> {
+        let method = vm.find_method(asm, RB, name, 1)?;
+        let arg = e.layouts.new_vec2(vm, p)?;
+        vm.invoke(method, &[obj.clone(), arg])?;
+        Ok(())
+    };
+    let read_vec = |vm: &mut Runtime, name, arg: Option<Vec2>| -> anyhow::Result<Vec2> {
+        let method = vm.find_method(asm, RB, name, usize::from(arg.is_some()))?;
+        let mut args = vec![obj.clone()];
+        if let Some(point) = arg { args.push(e.layouts.new_vec2(vm, point)?); }
+        let value = vm.invoke(method, &args)?.context("Rigidbody2D Vector2")?;
+        Ok(e.layouts.vec2(vm, &value)?)
+    };
+    let origin = Vec2::new(2., 3.);
+    let local_center = Vec2::new(-0.5, 0.25);
+    let world_center = origin + Vec2::new(-0.25, -0.5);
+    let published = e.world()?.world_position(tr)?;
+    set_vec(&mut vm, "set_position", origin)?;
+    let set_angle = vm.find_method(asm, RB, "set_rotation", 1)?;
+    vm.invoke(set_angle, &[obj.clone(), Value::F32(90.)])?;
+    set_vec(&mut vm, "set_centerOfMass", local_center)?;
+    assert!(read_vec(&mut vm, "get_centerOfMass", None)?.distance(local_center) < 1e-5);
+    assert!(read_vec(&mut vm, "get_worldCenterOfMass", None)?.distance(world_center) < 1e-5);
+    assert!(read_vec(&mut vm, "GetRelativePoint", Some(local_center))?.distance(world_center) < 1e-5);
+    assert!(read_vec(&mut vm, "GetRelativeVector", Some(Vec2::X))?.distance(Vec2::Y) < 1e-5);
+    assert_eq!(e.world()?.world_position(tr)?, published);
+    bind::props::update_fields(&e, body, |f| {
+        bind::props::set_field(f, "m_BodyType", managed::Value::Int(1));
+        bind::props::set_field(f, "m_IsKinematic", managed::Value::Bool(true));
+    })?;
+    set_vec(&mut vm, "MovePosition", origin + Vec2::Y)?;
+    let target = origin + Vec2::X;
+    set_vec(&mut vm, "MovePosition", target)?;
+    let single = vm.builtin("System.Single");
+    let move_angle = vm.find_method_by_signature(&rbt, "MoveRotation", &[single])?;
+    vm.invoke(move_angle, &[obj.clone(), Value::F32(0.)])?;
+    assert!(read_vec(&mut vm, "get_position", None)?.distance(origin) < 1e-5);
+    assert!(read_vec(&mut vm, "get_worldCenterOfMass", None)?.distance(world_center) < 1e-5);
+    simulate(&e, &mut vm, 0.02)?;
+    assert!(read_vec(&mut vm, "get_position", None)?.distance(target) < 1e-5);
+    assert!(read_vec(&mut vm, "get_worldCenterOfMass", None)?.distance(target + local_center) < 1e-5);
+    assert!(e.world()?.world_position(tr)?.truncate().distance(target) < 1e-5);
     println!("{version}: eight original managed point-velocity comparisons match the native COM reference");
     Ok(())
 }

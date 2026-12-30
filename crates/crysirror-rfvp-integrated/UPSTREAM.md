@@ -1,6 +1,8 @@
 # RFVP upstream integration
 
-Mode: `integrated`.
+Mode: `integrated`. The desktop Git revision for `rfvp` is pinned in
+[Cargo.lock](../../Cargo.lock). The import records below document the
+retained workspace port. See [desktop updates](../../docs/INTEGRATED_ENGINES.md).
 
 | Item | Recorded value |
 | --- | --- |

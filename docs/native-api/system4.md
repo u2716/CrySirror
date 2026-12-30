@@ -6,7 +6,8 @@ Mode: `adopt`.
 
 ## ABI and host contract
 
-AIN **v5** is the admitted execution format. Instructions are a little-endian
+AIN **v0 to v10** are the admitted execution formats; v5 is the one that original games were
+run with, and the others were only tested with constructed programs. Instructions are a little-endian
 16-bit opcode followed by layout-defined 32-bit words. The layout catalogue has
 273 entries; the generated rows distinguish executable routes from decode-only
 entries. `CALLSYS` uses a numeric system ID; `CALLHLL` uses an AIN library/function
@@ -22,7 +23,7 @@ establish parameter or version compatibility.
 | Music / sample queries | Shared Audio and scoped resource workers | Source-format sampling does not replace or advance playback cursors. |
 | Global/resume slots | Native serializers over scoped Storage | Original ownership and save-safe boundaries are validated before restore. |
 
-Known domains: AIN versions other than v5 are rejected. Source sample inspection
+Known domains: AIN versions after 10 are rejected (see [Libraries](#libraries)). Source sample inspection
 accepts RIFF integer PCM8/16 mono/stereo; unsupported compression/depth/layout and
 positions beyond EOF fail. RDFT accepts finite power-of-two lengths 2..65536;
 Bezier accepts at most 13 control points. Portable floating point is not x87
@@ -33,6 +34,88 @@ Source: [SOURCE.json](../../crates/crysirror-system4/SOURCE.json),
 [native semantic findings](../../crates/crysirror-system4/NATIVE_SEMANTICS.md),
 [external-call ABI](../../crates/crysirror-system4/src/vm/external.rs).
 Behavior: focused validation.
+
+### Libraries
+
+Libraries that need no engine actor of their own are in `src/library`, and the generated
+tables below do not list them. A function there is straight code over a `Desk`: arguments by
+number, files, decoding, glyphs, clock and sound as calls that may not be ready. When one is
+not, the function ends with `Stop::Wait` and starts again from its first line in a later
+step, where the results it already had are handed out in the same order. So a function changes
+nothing before the last thing that can wait.
+
+| File | Libraries |
+| --- | --- |
+| `calc.rs`, `register.rs`, `small.rs`, `extras.rs` | CalcTable, Bitarray, PassRegister, ACXLoader, ACXLoaderP2, CommonSystemData, ReplaceText, Timer, MenuMsg, InputDevice, IbisInputEngine, ADVSYS, CGManager, AFAFactory, CrayfishLogViewer, and others of a few functions each |
+| `datafile.rs`, `exfile.rs`, `files.rs` | Data, DataFile, MainEXFile, File2, VSFile, FileOperation |
+| `gpx.rs`, `planes.rs`, `particles.rs`, `film.rs` | Gpx2Plus, FillAngle, P3MapSprite, P3SquareSprite, DrawEffect, DrawRain, DrawSnow, DrawRipple, DrawNumeral, DrawMovie to DrawMovie3 |
+| `fonts.rs`, `text.rs` | SengokuRanceFont, DrawSimpleText, NewFont, with the games' own bitmap fonts |
+| `loaders.rs` | MADLoader, ChrLoader, MapLoader |
+| `sound.rs` | BanMisc, SoundFilePlayer, vmMusic, vmSound, and the sounds by name and identifier of KiwiSoundEngine |
+| `stoat.rs`, `views.rs`, `layers.rs` | What the later sprite engines added to SACT2 |
+| `parts/` | PartsEngine, GUIEngine and GoatGUIEngine as one implementation: states, texts, numbers, gauges, buttons, scroll bars, layout boxes, motions, construction steps, activities, SWF and FLAT films |
+| `dungeon/` | DrawDungeon, DrawDungeon2, DrawDungeon14, DrawField, PastelChime2 |
+| `reign/`, `parts/solid.rs` | ReignEngine, TapirEngine, SealEngine, MarmotModelEngine, and the scenes that PartsEngine shows as a part |
+| `gaiden/` | The `vm` libraries of DALK Gaiden, DALKDemo and DALKEDemo |
+| `battle.rs`, `aar.rs`, `solid.rs` | MonsterInfo, Toushin3Loader, the AAR archive, and the triangle painter that dungeons and models share |
+
+`names.rs` gives SACTDX, StoatSpriteEngine, ChipmunkSpriteEngine, KiwiSoundEngine and LoadCG
+the name SACT2 before the program starts, since they carry on its interface.
+The bridge retains the Stoat and Chipmunk library identities across VM resets.
+Their method 1 adds and method 3 screens, while classic SACT2 uses 1 for screen.
+Both use 2 for multiply.
+
+Chipmunk accepts `Init(IMainSystem)` and `Init(IMainSystem, cache_size)`.
+CrySirror manages the image cache. Chipmunk's `void VIEW_SetOffsetPos(int x, int y)`
+moves the final frame right and down in logical pixels on the next presentation.
+The exposed area uses the current opaque clear colour. Setting both coordinates
+to zero restores the normal view on the next presentation. The offset leaves
+the raw window surface (sprite −1), scene coordinates and input unchanged.
+Stoat's export warns once per session and leaves the view unchanged, following
+the stub in xsystem4. The inspector reports this stub and unrecognized declarations
+as missing under their original library names.
+
+Later games keep pictures and sounds in one AFA archive for each class. A file there has a
+number and a name, and `CG_IsExist`, `CG_GetMetrics` and `SP_SetCG` take either.
+
+Dungeons and models are drawn in memory, by up to four workers, and become the picture of a
+sprite or a part. A frame waits for its picture; a scene in which nothing changed is kept.
+
+AFA archives of version 1 to 3 are read. Programs, names and texts of the Chinese releases are
+GBK; `code_page.rs` tells from the program which of the two it is.
+
+**Programs that are not run.** AIN 11 to 14 (*Rance 03*, *Rance X*, *Beat Valkyrie Ixseal*,
+*Tsumamigui 3*, *Heartful Maman* and later games) have generic types, typed arrays and other
+calling rules. libsys4 describes the file, but no published player runs them, so the player
+names the version and stops. xsystem4 also lists *Drapeko!* and *ZERO* (Alice no Yakata 7) as
+unsupported.
+
+**Functions that are not there.** A call ends the game with its name:
+
+- Interface: list, combo, text and multi-line text boxes, highlighted text, and most of what
+  only GUIEngine has for its widgets. Ruby in part texts is read and not shown.
+- Dungeons: SetEvMag, SetSkyTextureSet, LoadEventTexture, CalcNumofFloor, CalcNumofWalk and
+  CalcNumofWalk2; in DrawField also SetTexStair, SetShadowTexDoorE, W, N and S, SetCharaZBias,
+  SetBuilBoard, SetPolyObjRotateP and SetPolyObjRotateB, SetHideDrawMapWall, GetNumofTexSound.
+- 3D: the functions that edit effect files and bone shapes, which only the maker's tools need.
+- vmGraph: the blends that xsystem4 lacks. vmDialog, web pages and the URL menu are logged.
+- `S_REFREF`, and the original disc checks.
+
+**Calls that go on and do nothing.** The logo films (AliceLogo, AliceLogo3 to 5, MamanyoDemo),
+network and shop services (HTTPDownloader, SteamAdapter, Discord), Stoat's `VIEW_SetOffsetPos`,
+`SetLapFilter`, screen shake of vmGraphQuake, and in 3D scenes bloom, glare, ambient occlusion,
+soft fog edges, depth of field and high dynamic range.
+
+**Inferred from names and neighbouring functions**, since no reference shows them: FillGradationHorizon's
+argument order and the Add and Mul filters of construction steps; setters and getters of Button,
+CheckBox and scroll bars; the transposing and polygon-object functions of DrawField; And, Min and
+Max of vmArray; Float, Short and Struct of vmData and vmFile. PartsFunc's numbers are not known;
+a call is logged and gives 0.
+
+`cargo run -p crysirror-system4 --example system4_inspect -- GAME_DIR` lists the archives of an
+owned copy and every native function that its program calls and the player does not have,
+going by the list in `src/survey/known.rs`. It
+prints no text of the game and writes nothing.
 
 <!-- BEGIN GENERATED DISPATCH TABLES -->
 

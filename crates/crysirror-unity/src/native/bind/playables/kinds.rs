@@ -10,8 +10,8 @@
 //! is absolute; a script playable processes inputs; an audio clip playable
 //! has volume 1, pan and spatial blend 0. Layer-mixer layer flags follow the
 //! input count; reads past it return false and writes past it are ignored.
-//! The settings are stored only: these playables are not evaluated into
-//! animation, audio or video output here (see the module notes).
+//! The graph stores the playable settings here. The animation evaluator
+//! reads them through NodeView, including immutable layer-mask snapshots.
 use super::{Playable, handle, put_handle, tables};
 use crate::native::bind::on;
 use crate::native::math::{bool_arg, boolean, f32_arg};
@@ -29,6 +29,7 @@ pub(super) enum Prop {
     Ptr(isize),
     Obj(Option<Arc<RootedObject>>),
     Floats(Vec<f32>),
+    Mask(Arc<super::super::animation::stream::mask::AvatarMask>),
 }
 
 fn argument(message: &str) -> Error {
@@ -90,15 +91,15 @@ fn create(vm: &mut Runtime, graph: &Value, out: &Value, kind: &'static str, prop
         p.kind = Some(kind);
         p.props = props.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
     }
-    put_handle(vm, out, h)?;
+    if let Err(err) = put_handle(vm, out, h) {
+        tables()?.remove_nodes(g, h, false)?;
+        return Err(err);
+    }
     Ok(h)
 }
 
 fn set_inputs(h: isize, n: i32) -> R<()> {
-    if let Some(p) = tables()?.playables.get_mut(&h) {
-        p.inputs.resize(n.max(0) as usize, (0, 0.0));
-    }
-    Ok(())
+    tables()?.resize_ports(h, n, true)
 }
 
 /// The managed type of a typed playable.
@@ -213,6 +214,12 @@ fn animation(vm: &mut Runtime, e: &Shared) {
         Ok(boolean(true))
     });
 
+    // Weights are not normalized once the option is gone.
+    on(vm, e, MIXER, &["CreateHandleInternal_Injected"], 2, true, |_, vm, a| {
+        create(vm, &a[0], &a[1], MIXER, vec![("normalize", Prop::Bool(false))])?;
+        Ok(boolean(true))
+    });
+
     const LAYER: &str = "UnityEngine.Animations.AnimationLayerMixerPlayable";
     on(vm, e, LAYER, &["CreateHandleInternal_Injected"], 2, true, |_, vm, a| {
         create(vm, &a[0], &a[1], LAYER, Vec::new())?;
@@ -227,10 +234,11 @@ fn animation(vm: &mut Runtime, e: &Shared) {
         with(vm, &a[0], |p| if i < p.inputs.len() { p.props.insert(format!("additive:{i}"), Prop::Bool(b)); })?;
         Ok(None)
     });
-    on(vm, e, LAYER, &["SetLayerMaskFromAvatarMaskInternal"], 3, true, |_, vm, a| {
+    on(vm, e, LAYER, &["SetLayerMaskFromAvatarMaskInternal"], 3, true, |e, vm, a| {
         let i = a[1].as_i32()? as u32 as usize;
-        let mask = root(vm, &a[2])?;
-        with(vm, &a[0], |p| if i < p.inputs.len() { p.props.insert(format!("mask:{i}"), Prop::Obj(mask)); })?;
+        let id = e.world()?.id(&a[2])?;
+        let mask = super::super::animation::stream::mask::AvatarMask::capture(e, id)?;
+        with(vm, &a[0], |p| if i < p.inputs.len() { p.props.insert(format!("mask:{i}"), Prop::Mask(mask)); })?;
         Ok(None)
     });
 
@@ -282,15 +290,14 @@ fn animation(vm: &mut Runtime, e: &Shared) {
 
     for script in ["UnityEngine.Animations.AnimationScriptPlayable", "UnityEngine.Experimental.Animations.AnimationScriptPlayable"] {
         on(vm, e, script, &["CreateHandleInternal_Injected"], 3, true, move |e, vm, a| {
-            let job = a[2].as_native_int().unwrap_or(0);
-            // The playable owns zeroed storage for its job struct.
-            let size = match super::super::jobs::reflection_type(e, job) {
-                Ok(ty) => vm.unmanaged_size(&ty)?.unwrap_or(0),
-                Err(_) => 0,
-            };
-            let data = vm.allocate_domain_storage(size.max(1), 16)?;
-            vm.fill_guest_memory(data, 0, size.max(1))?;
-            create(vm, &a[0], &a[1], script, vec![("processInputs", Prop::Bool(true)), ("job", Prop::Ptr(job)), ("jobData", Prop::Ptr(data as isize))])?;
+            let job = a[2].as_native_int()?;
+            let ty = super::super::jobs::reflection_type(e, job)?;
+            let size = vm.unmanaged_size(&ty)?.ok_or_else(|| host("unknown animation job layout"))?;
+            let h = create(vm, &a[0], &a[1], script, vec![("processInputs", Prop::Bool(true)), ("job", Prop::Ptr(job))])?;
+            if let Err(err) = super::super::animation::stream::allocate_job(e, vm, h, size) {
+                tables()?.remove_nodes(handle(vm, &a[0])?, h, false)?;
+                return Err(err);
+            }
             Ok(boolean(true))
         });
         flag(vm, e, script, "GetProcessInputsInternal_Injected", "SetProcessInputsInternal_Injected", "processInputs", true);
@@ -305,10 +312,12 @@ fn animation(vm: &mut Runtime, e: &Shared) {
 
 fn audio(vm: &mut Runtime, e: &Shared) {
     const CLIP: &str = "UnityEngine.Audio.AudioClipPlayable";
-    on(vm, e, CLIP, &["InternalCreateAudioClipPlayable"], 4, true, |_, vm, a| {
+    let domain = super::audio_clip::domain(vm, e);
+    on(vm, e, CLIP, &["InternalCreateAudioClipPlayable"], 4, true, move |_, vm, a| {
         let clip = root(vm, &a[1])?;
         let looped = bool_arg(&a[2])?;
-        create(vm, &a[0], &a[3], CLIP, vec![("clip", Prop::Obj(clip)), ("looped", Prop::Bool(looped))])?;
+        let h = create(vm, &a[0], &a[3], CLIP, vec![("clip", Prop::Obj(clip)), ("looped", Prop::Bool(looped))])?;
+        if let Some(p) = tables()?.playables.get_mut(&h) { p.audio = domain.clone(); }
         Ok(boolean(true))
     });
     validate(vm, e, CLIP);
@@ -319,11 +328,7 @@ fn audio(vm: &mut Runtime, e: &Shared) {
     float(vm, e, CLIP, "GetSpatialBlendInternal", "SetSpatialBlendInternal", "spatialBlend", 0.0);
     double(vm, e, CLIP, "GetStartDelayInternal", "SetStartDelayInternal", "startDelay");
     double(vm, e, CLIP, "GetPauseDelayInternal", "SetPauseDelayInternal", "pauseDelay");
-    // No sound channel is opened for the playable.
-    on(vm, e, CLIP, &["GetIsChannelPlayingInternal"], 1, true, |_, vm, a| {
-        with(vm, &a[0], |_| ())?;
-        Ok(boolean(false))
-    });
+    super::audio_clip::install(vm, e);
 
     const MIXER: &str = "UnityEngine.Audio.AudioMixerPlayable";
     on(vm, e, MIXER, &["CreateAudioMixerPlayableInternal"], 3, true, |_, vm, a| {

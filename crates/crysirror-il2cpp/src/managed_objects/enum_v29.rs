@@ -388,28 +388,7 @@ fn installed_system_enum_publishes_original_utf16_separator_vector() -> Result<(
     Ok(())
 }
 
-/// Exact signed default representation of the installed v29 enum reader. The
-/// host rejects invalid markers and truncated values before reading past data.
-fn compressed_enum_word(bytes: &[u8]) -> Result<u32> {
-    let lead = *bytes.first().context("truncated enum constant")?;
-    let read = |n: usize| {
-        bytes
-            .get(1..1 + n)
-            .context("truncated enum constant payload")
-    };
-    Ok(match lead {
-        0..=0x7f => u32::from(lead),
-        0x80..=0xbf => u32::from(lead & 0x3f) << 8 | u32::from(read(1)?[0]),
-        0xc0..=0xdf => {
-            let tail = read(3)?;
-            u32::from_be_bytes([lead & 0x1f, tail[0], tail[1], tail[2]])
-        }
-        0xf0 => u32::from_le_bytes(read(4)?.try_into()?),
-        0xfe => u32::MAX - 1,
-        0xff => u32::MAX,
-        _ => bail!("invalid v29 enum constant marker {lead:#x}"),
-    })
-}
+use crate::metadata::compressed_enum_word;
 
 /// Retrieve declared integer enum values from original metadata, not from the
 /// visible names or a known asset's list. Sorting/array boxing are callers'

@@ -5,12 +5,7 @@ use std::sync::Arc;
 const MAX_LINES: usize = 256;
 const MAX_BYTES: usize = 8 << 20;
 
-struct RoomLine {
-    speaker: String,
-    text: String,
-    voice: Option<String>,
-    checkpoint: Arc<[u8]>,
-}
+type RoomLine = crate::history::Line<Arc<[u8]>>;
 
 #[derive(Default)]
 pub(super) struct RoomHistory {
@@ -29,12 +24,12 @@ impl RoomHistory {
             self.bytes -= first.checkpoint.len();
         }
         self.bytes += checkpoint.len();
-        self.lines.push_back(RoomLine {
-            speaker: page.speaker.clone().unwrap_or_default(),
-            text: page.text.clone(),
-            voice: page.voice.clone(),
-            checkpoint: checkpoint.into(),
-        });
+        self.lines.push_back(RoomLine::new(
+            page.speaker.as_deref().unwrap_or(""),
+            &page.text,
+            page.voice.as_deref(),
+            checkpoint.into(),
+        ));
         Ok(())
     }
 

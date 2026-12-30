@@ -7,6 +7,8 @@
 //! Colour is straight (not premultiplied); the alpha channel is the mask
 //! that `Mask` operations respect.
 
+pub mod raster_op;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,

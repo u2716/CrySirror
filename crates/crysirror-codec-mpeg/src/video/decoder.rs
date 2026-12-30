@@ -1732,22 +1732,16 @@ impl Decoder {
         self.load_default_inter_matrix();
     }
 
+    // The default tables are in raster order; only matrices in the stream
+    // come in zigzag order.
     fn load_default_intra_matrix(&mut self) {
-        for i in 0..64 {
-            let j = FF_ZIGZAG_DIRECT[i] as usize;
-            let v = FF_MPEG1_DEFAULT_INTRA_MATRIX[i];
-            self.intra_matrix[j] = v;
-            self.chroma_intra_matrix[j] = v;
-        }
+        self.intra_matrix = FF_MPEG1_DEFAULT_INTRA_MATRIX;
+        self.chroma_intra_matrix = FF_MPEG1_DEFAULT_INTRA_MATRIX;
     }
 
     fn load_default_inter_matrix(&mut self) {
-        for i in 0..64 {
-            let j = FF_ZIGZAG_DIRECT[i] as usize;
-            let v = FF_MPEG1_DEFAULT_NON_INTRA_MATRIX[i];
-            self.inter_matrix[j] = v;
-            self.chroma_inter_matrix[j] = v;
-        }
+        self.inter_matrix = FF_MPEG1_DEFAULT_NON_INTRA_MATRIX;
+        self.chroma_inter_matrix = FF_MPEG1_DEFAULT_NON_INTRA_MATRIX;
     }
 
     fn load_matrix_from_stream(&mut self, gb: &mut GetBits<'_>, intra: bool) -> Result<()> {

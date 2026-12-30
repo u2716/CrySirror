@@ -1,6 +1,8 @@
 mod alice;
+pub mod alice_planes;
 pub(crate) mod common;
 mod eri;
+pub use eri::{Metadata as EriMetadata, hot_spot as eri_hot_spot, metadata as eri_metadata};
 pub(crate) mod eri_entropy;
 mod extra;
 mod jbp1;
@@ -13,6 +15,7 @@ mod pdt;
 mod spb;
 mod tlg;
 use anyhow::Result;
+pub use tlg::decode_sheet as tlg_sheet;
 use crysirror_image::{ImageDecodeContext, ImageSurface};
 pub(crate) use alice::{ajp_encoding_info, qnt_encoding_info};
 pub const FORMATS: &[&str] = &[

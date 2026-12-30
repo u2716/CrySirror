@@ -4,13 +4,51 @@ use crate::exec::{Ins, Loc, R};
 
 type X = [u8; 16];
 
-fn lanes(v: &[u8], w: usize) -> Vec<u64> {
-    v.chunks_exact(w).map(|c| { let mut b = [0u8; 8]; b[..w].copy_from_slice(c); u64::from_le_bytes(b) }).collect()
+/// The lanes of a register, 16 at most.
+#[derive(Clone, Copy)]
+struct Lanes {
+    v: [u64; 16],
+    n: usize,
+}
+impl std::ops::Deref for Lanes {
+    type Target = [u64];
+    fn deref(&self) -> &[u64] {
+        &self.v[..self.n]
+    }
+}
+impl std::ops::DerefMut for Lanes {
+    fn deref_mut(&mut self) -> &mut [u64] {
+        &mut self.v[..self.n]
+    }
+}
+impl FromIterator<u64> for Lanes {
+    fn from_iter<I: IntoIterator<Item = u64>>(it: I) -> Self {
+        let mut o = Self { v: [0; 16], n: 0 };
+        for v in it {
+            o.v[o.n] = v;
+            o.n += 1;
+        }
+        o
+    }
+}
+#[inline]
+fn lanes(v: &[u8], w: usize) -> Lanes {
+    let mut o = Lanes { v: [0; 16], n: v.len() / w };
+    match w {
+        1 => v.iter().zip(&mut o.v).for_each(|(b, o)| *o = u64::from(*b)),
+        2 => v.as_chunks().0.iter().zip(&mut o.v).for_each(|(b, o)| *o = u64::from(u16::from_le_bytes(*b))),
+        4 => v.as_chunks().0.iter().zip(&mut o.v).for_each(|(b, o)| *o = u64::from(u32::from_le_bytes(*b))),
+        _ => v.as_chunks().0.iter().zip(&mut o.v).for_each(|(b, o)| *o = u64::from_le_bytes(*b)),
+    }
+    o
 }
 pub(crate) fn from_lanes(l: &[u64], w: usize) -> X {
     let mut o = [0u8; 16];
-    for (i, v) in l.iter().enumerate() {
-        o[i * w..i * w + w].copy_from_slice(&v.to_le_bytes()[..w]);
+    match w {
+        1 => o.iter_mut().zip(l).for_each(|(o, v)| *o = *v as u8),
+        2 => o.as_chunks_mut().0.iter_mut().zip(l).for_each(|(o, v)| *o = (*v as u16).to_le_bytes()),
+        4 => o.as_chunks_mut().0.iter_mut().zip(l).for_each(|(o, v)| *o = (*v as u32).to_le_bytes()),
+        _ => o.as_chunks_mut().0.iter_mut().zip(l).for_each(|(o, v)| *o = v.to_le_bytes()),
     }
     o
 }
@@ -137,11 +175,7 @@ pub(crate) fn execute(x: &mut Ins, op: u32) -> R<()> {
             let (dl, sl) = (lanes(&d, w), lanes(&s, w));
             let half = dl.len() / 2;
             let base = if op == 0x15 { half } else { 0 };
-            let mut out = Vec::new();
-            for i in 0..half {
-                out.push(dl[base + i]);
-                out.push(sl[base + i]);
-            }
+            let out: Lanes = (0..half).flat_map(|i| [dl[base + i], sl[base + i]]).collect();
             x.cpu.xmm[usize::from(reg)] = from_lanes(&out, w);
         }
         0x28 | 0x29 | 0x6f | 0x7f if op < 0x30 || p == 0x66 || p == 0xf3 => {
@@ -218,12 +252,12 @@ pub(crate) fn execute(x: &mut Ins, op: u32) -> R<()> {
             x.cpu.xmm[r] = match p {
                 0x66 => {
                     let d = lanes(&s, 4);
-                    from_lanes(&(0..4).map(|i| d[sel(i)]).collect::<Vec<_>>(), 4)
+                    from_lanes(&[0, 1, 2, 3].map(|i| d[sel(i)]), 4)
                 }
                 0xf2 | 0xf3 => {
                     let w = lanes(&s, 2);
                     let base = if p == 0xf3 { 4 } else { 0 };
-                    let mut o = w.clone();
+                    let mut o = w;
                     for i in 0..4 {
                         o[base + i as usize] = w[base + sel(i)];
                     }
@@ -317,7 +351,7 @@ pub(crate) fn shift_lanes(v: &X, w: usize, sub: u8, n: u64) -> X {
     let bits = (w * 8) as u64;
     let l = lanes(v, w);
     let m = if w == 8 { u64::MAX } else { (1u64 << bits) - 1 };
-    let out: Vec<u64> = l.iter().map(|&a| match sub {
+    let out: Lanes = l.iter().map(|&a| match sub {
         2 => if n >= bits { 0 } else { a >> n },
         4 => (sx(a, w) >> n.min(bits - 1)) as u64 & m,
         _ => if n >= bits { 0 } else { a << n & m },
@@ -325,30 +359,30 @@ pub(crate) fn shift_lanes(v: &X, w: usize, sub: u8, n: u64) -> X {
     from_lanes(&out, w)
 }
 
+#[inline(always)]
+fn lane_op(d: &[u8], s: &[u8], w: usize, f: impl Fn(u64, u64) -> u64) -> X {
+    let (mut a, b) = (lanes(d, w), lanes(s, w));
+    for (x, y) in a.v.iter_mut().zip(&b.v).take(a.n) {
+        *x = f(*x, *y);
+    }
+    // The bytes that a lane does not have are cut off here.
+    from_lanes(&a, w)
+}
+
 /// An integer SIMD operation over the low `n` bytes (16 for XMM, 8 for MMX);
 /// bytes from `n` up are zero.
 pub(crate) fn int_op(op: u8, d: &X, s: &X, n: usize) -> X {
     let (d, s) = (&d[..n], &s[..n]);
-    let lane_op = |w: usize, f: &dyn Fn(u64, u64) -> u64| {
-        let (a, b) = (lanes(d, w), lanes(s, w));
-        let m = if w == 8 { u64::MAX } else { (1u64 << (w * 8)) - 1 };
-        from_lanes(&a.iter().zip(&b).map(|(&x, &y)| f(x, y) & m).collect::<Vec<_>>(), w)
-    };
     let interleave = |w: usize, high: bool| {
         let (a, b) = (lanes(d, w), lanes(s, w));
         let half = a.len() / 2;
         let base = if high { half } else { 0 };
-        let mut o = Vec::new();
-        for i in 0..half {
-            o.push(a[base + i]);
-            o.push(b[base + i]);
-        }
-        from_lanes(&o, w)
+        from_lanes(&(0..half).flat_map(|i| [a[base + i], b[base + i]]).collect::<Lanes>(), w)
     };
     let pack = |w: usize, signed: bool| {
         let (a, b) = (lanes(d, w), lanes(s, w));
         let h = w / 2;
-        let o: Vec<u64> = a.iter().chain(&b).map(|&v| if signed { sat_s(sx(v, w), h) } else { sat_u(sx(v, w), h) }).collect();
+        let o: Lanes = a.iter().chain(b.iter()).map(|&v| if signed { sat_s(sx(v, w), h) } else { sat_u(sx(v, w), h) }).collect();
         from_lanes(&o, h)
     };
     match op {
@@ -365,54 +399,54 @@ pub(crate) fn int_op(op: u8, d: &X, s: &X, n: usize) -> X {
         0x67 => pack(2, false),
         0x64..=0x66 => {
             let w = 1 << (op - 0x64);
-            lane_op(w, &|a, b| if sx(a, w) > sx(b, w) { u64::MAX } else { 0 })
+            lane_op(d, s, w, |a, b| if sx(a, w) > sx(b, w) { u64::MAX } else { 0 })
         }
         0x74..=0x76 => {
             let w = 1 << (op - 0x74);
-            lane_op(w, &|a, b| if a == b { u64::MAX } else { 0 })
+            lane_op(d, s, w, |a, b| if a == b { u64::MAX } else { 0 })
         }
-        0xdb => lane_op(8, &|a, b| a & b),
-        0xdf => lane_op(8, &|a, b| !a & b),
-        0xeb => lane_op(8, &|a, b| a | b),
-        0xef => lane_op(8, &|a, b| a ^ b),
-        0xfc => lane_op(1, &|a, b| a.wrapping_add(b)),
-        0xfd => lane_op(2, &|a, b| a.wrapping_add(b)),
-        0xfe => lane_op(4, &|a, b| a.wrapping_add(b)),
-        0xd4 => lane_op(8, &|a, b| a.wrapping_add(b)),
-        0xf8 => lane_op(1, &|a, b| a.wrapping_sub(b)),
-        0xf9 => lane_op(2, &|a, b| a.wrapping_sub(b)),
-        0xfa => lane_op(4, &|a, b| a.wrapping_sub(b)),
-        0xfb => lane_op(8, &|a, b| a.wrapping_sub(b)),
-        0xec => lane_op(1, &|a, b| sat_s(sx(a, 1) + sx(b, 1), 1)),
-        0xed => lane_op(2, &|a, b| sat_s(sx(a, 2) + sx(b, 2), 2)),
-        0xe8 => lane_op(1, &|a, b| sat_s(sx(a, 1) - sx(b, 1), 1)),
-        0xe9 => lane_op(2, &|a, b| sat_s(sx(a, 2) - sx(b, 2), 2)),
-        0xdc => lane_op(1, &|a, b| sat_u(a as i64 + b as i64, 1)),
-        0xdd => lane_op(2, &|a, b| sat_u(a as i64 + b as i64, 2)),
-        0xd8 => lane_op(1, &|a, b| sat_u(a as i64 - b as i64, 1)),
-        0xd9 => lane_op(2, &|a, b| sat_u(a as i64 - b as i64, 2)),
-        0xda => lane_op(1, &|a, b| a.min(b)),
-        0xde => lane_op(1, &|a, b| a.max(b)),
-        0xea => lane_op(2, &|a, b| if sx(a, 2) < sx(b, 2) { a } else { b }),
-        0xee => lane_op(2, &|a, b| if sx(a, 2) > sx(b, 2) { a } else { b }),
-        0xe0 => lane_op(1, &|a, b| (a + b + 1) >> 1),
-        0xe3 => lane_op(2, &|a, b| (a + b + 1) >> 1),
-        0xd5 => lane_op(2, &|a, b| (sx(a, 2) * sx(b, 2)) as u64),
-        0xe5 => lane_op(2, &|a, b| ((sx(a, 2) * sx(b, 2)) >> 16) as u64),
-        0xe4 => lane_op(2, &|a, b| (a * b) >> 16),
+        0xdb => lane_op(d, s, 8, |a, b| a & b),
+        0xdf => lane_op(d, s, 8, |a, b| !a & b),
+        0xeb => lane_op(d, s, 8, |a, b| a | b),
+        0xef => lane_op(d, s, 8, |a, b| a ^ b),
+        0xfc => lane_op(d, s, 1, |a, b| a.wrapping_add(b)),
+        0xfd => lane_op(d, s, 2, |a, b| a.wrapping_add(b)),
+        0xfe => lane_op(d, s, 4, |a, b| a.wrapping_add(b)),
+        0xd4 => lane_op(d, s, 8, |a, b| a.wrapping_add(b)),
+        0xf8 => lane_op(d, s, 1, |a, b| a.wrapping_sub(b)),
+        0xf9 => lane_op(d, s, 2, |a, b| a.wrapping_sub(b)),
+        0xfa => lane_op(d, s, 4, |a, b| a.wrapping_sub(b)),
+        0xfb => lane_op(d, s, 8, |a, b| a.wrapping_sub(b)),
+        0xec => lane_op(d, s, 1, |a, b| sat_s(sx(a, 1) + sx(b, 1), 1)),
+        0xed => lane_op(d, s, 2, |a, b| sat_s(sx(a, 2) + sx(b, 2), 2)),
+        0xe8 => lane_op(d, s, 1, |a, b| sat_s(sx(a, 1) - sx(b, 1), 1)),
+        0xe9 => lane_op(d, s, 2, |a, b| sat_s(sx(a, 2) - sx(b, 2), 2)),
+        0xdc => lane_op(d, s, 1, |a, b| sat_u(a as i64 + b as i64, 1)),
+        0xdd => lane_op(d, s, 2, |a, b| sat_u(a as i64 + b as i64, 2)),
+        0xd8 => lane_op(d, s, 1, |a, b| sat_u(a as i64 - b as i64, 1)),
+        0xd9 => lane_op(d, s, 2, |a, b| sat_u(a as i64 - b as i64, 2)),
+        0xda => lane_op(d, s, 1, |a, b| a.min(b)),
+        0xde => lane_op(d, s, 1, |a, b| a.max(b)),
+        0xea => lane_op(d, s, 2, |a, b| if sx(a, 2) < sx(b, 2) { a } else { b }),
+        0xee => lane_op(d, s, 2, |a, b| if sx(a, 2) > sx(b, 2) { a } else { b }),
+        0xe0 => lane_op(d, s, 1, |a, b| (a + b + 1) >> 1),
+        0xe3 => lane_op(d, s, 2, |a, b| (a + b + 1) >> 1),
+        0xd5 => lane_op(d, s, 2, |a, b| (sx(a, 2) * sx(b, 2)) as u64),
+        0xe5 => lane_op(d, s, 2, |a, b| ((sx(a, 2) * sx(b, 2)) >> 16) as u64),
+        0xe4 => lane_op(d, s, 2, |a, b| (a * b) >> 16),
         0xf4 => {
             let (a, b) = (lanes(d, 4), lanes(s, 4));
-            from_lanes(&(0..n / 8).map(|i| a[i * 2] * b[i * 2]).collect::<Vec<_>>(), 8)
+            from_lanes(&(0..n / 8).map(|i| a[i * 2] * b[i * 2]).collect::<Lanes>(), 8)
         }
         0xf5 => {
             let (a, b) = (lanes(d, 2), lanes(s, 2));
-            let o: Vec<u64> = (0..n / 4).map(|i| (sx(a[i * 2], 2) * sx(b[i * 2], 2) + sx(a[i * 2 + 1], 2) * sx(b[i * 2 + 1], 2)) as u64 & 0xffff_ffff).collect();
+            let o: Lanes = (0..n / 4).map(|i| (sx(a[i * 2], 2) * sx(b[i * 2], 2) + sx(a[i * 2 + 1], 2) * sx(b[i * 2 + 1], 2)) as u64 & 0xffff_ffff).collect();
             from_lanes(&o, 4)
         }
         _ => {
             // 0xf6 PSADBW
             let sum = |r: std::ops::Range<usize>| r.map(|i| u64::from(d[i].abs_diff(s[i]))).sum::<u64>();
-            from_lanes(&(0..n / 8).map(|i| sum(i * 8..i * 8 + 8)).collect::<Vec<_>>(), 8)
+            from_lanes(&(0..n / 8).map(|i| sum(i * 8..i * 8 + 8)).collect::<Lanes>(), 8)
         }
     }
 }

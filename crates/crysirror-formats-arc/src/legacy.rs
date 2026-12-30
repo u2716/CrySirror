@@ -9,15 +9,18 @@ use crysirror_resource::{
 use std::{io::Read, sync::Arc};
 
 mod a;
+mod afa3;
 mod b;
 mod c;
 mod d;
 mod e;
+pub use e::decode_cotopha_context;
 mod f;
 mod g;
 mod h;
 mod i;
 mod j;
+mod tmrhiro;
 
 /// How a parsed entry's stored bytes become its logical bytes.
 pub(crate) enum Plan {
@@ -25,6 +28,8 @@ pub(crate) enum Plan {
     Zlib,
     Lzss(serde_json::Value),
     Decode(DecodeFn),
+    /// Decodes ranges as they are read; not bounded by the entry limit.
+    View(ViewFn),
     /// Caller-selected decrypt/decompress chain produces the logical bytes.
     Profile,
     Unsupported(&'static str),
@@ -109,8 +114,8 @@ impl ArchiveFormat for Legacy {
         let archive = finish(self.id, source, context, rows)?;
         Ok(if encrypted_malie {
             e::malie::wrap(archive, context)
-        } else if matches!(self.id, "yuris/ypf" | "yuris/ypf-exe") {
-            b::ypf_names(archive)
+        } else if matches!(self.id, "yuris/ypf" | "yuris/ypf-exe" | "yuka-script/ykc" | "azsystem/arc" | "azsystem/arc2" | "tmrhiro/pac" | "tmrhiro/mus" | "comicmaker/icm95" | "comicmaker/cm3") {
+            b::folded_names(archive)
         } else {
             archive
         })
@@ -131,7 +136,7 @@ fn finish(
         // Raw rows are zero-copy source ranges; only decoded entries are
         // bounded by the decoded-entry limit (see issue #5).
         ensure!(
-            matches!(row.plan, Plan::Raw) || row.size <= context.limits.max_entry_size,
+            matches!(row.plan, Plan::Raw | Plan::View(_)) || row.size <= context.limits.max_entry_size,
             "{format} entry byte limit"
         );
         let mut metadata = serde_json::json!({"format": format, "offset": row.offset});
@@ -161,6 +166,7 @@ fn finish(
                 offset: row.offset,
                 decode,
             },
+            Plan::View(view) => EntryPlan::View { offset: row.offset, view },
             Plan::Profile => EntryPlan::Profile { offset: row.offset },
             Plan::Unsupported(reason) => EntryPlan::Unsupported(reason),
         });
@@ -183,6 +189,9 @@ pub(crate) fn formats() -> impl Iterator<Item = &'static Legacy> {
     a::FORMATS
         .iter()
         .chain(b::FORMATS)
+        .chain(tmrhiro::FORMATS)
+        .chain(crate::azsystem::FORMATS)
+        .chain(crate::comicmaker::FORMATS)
         .chain(c::FORMATS)
         .chain(d::FORMATS)
         .chain(e::FORMATS)

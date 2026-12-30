@@ -6,96 +6,112 @@
 //! depth). Contacts are classified Below/Sides/Above against `slopeLimit`.
 #[path = "character_mono.rs"]
 mod modern;
+mod movement;
+#[cfg(test)]
+mod tests;
 
 use super::*;
-use crate::native::{bind::props, world::CharacterMotion};
+use crate::native::world::CharacterMotion;
 
 const CC: &str = "UnityEngine.CharacterController";
 const SIDES: i32 = 1;
 const ABOVE: i32 = 2;
 const BELOW: i32 = 4;
-const LEGACY_EPSILON: f32 = 1e-5;
 
 fn motion(e: &Engine, id: i32) -> R<CharacterMotion> {
     Ok(e.world()?.character_motion.get(&id).copied().unwrap_or_default())
 }
 
-fn capsule_at(e: &Engine, id: i32, position: Vec3) -> R<(ShapeQuery, f32, f32)> {
-    let (f, _) = props::component_fields(e, id)?;
-    let num = |path: &str, d: f64| props::num(props::field(&f, path)).unwrap_or(d) as f32;
-    let height = num("m_Height", 2.0);
-    let radius = num("m_Radius", 0.5);
-    let skin = num("m_SkinWidth", 0.08);
-    let slope = num("m_SlopeLimit", 45.0);
-    let center = props::floats(props::field(&f, "m_Center"), 3).map_or(Vec3::ZERO, |c| Vec3::new(c[0], c[1], c[2]));
-    let tr = { let w = e.world()?; w.transform_of(w.owner(id)?)? };
-    let (scale, rotation) = { let w = e.world()?; let m = w.world_matrix(tr)?; let (s, r, _) = m.to_scale_rotation_translation(); (s, r) };
-    let r = radius * scale.x.abs().max(scale.z.abs());
-    let half = (height * scale.y.abs() * 0.5 - r).max(0.0);
-    let c = position + rotation * (center * scale);
-    let axis = Vec3::Y * half;
-    Ok((geometry::capsule(c - axis, c + axis, r)?, skin, slope))
+// CharacterController.SimpleMove integrates speed and gravity over the
+// same delta exposed by Time.deltaTime, including inside FixedUpdate.
+fn delta(e: &Engine) -> R<f32> {
+    let clock = e.clock()?;
+    Ok(if clock.in_fixed { clock.fixed_delta } else { clock.delta })
 }
 
 fn move_controller(e: &Engine, vm: &mut Runtime, id: i32, motion: Vec3, minimum: Option<f32>) -> R<i32> {
-    let tr = { let w = e.world()?; w.transform_of(w.owner(id)?)? };
-    let start = e.world()?.world_position(tr)?;
-    let own = e.world()?.owner(id)?;
-    let mut position = start;
-    let mut remaining = motion;
-    let mut flags = 0;
-    let colliders: Vec<i32> = geometry::eligible(e, -1, false)?
-        .into_iter()
-        .filter(|&c| e.world().ok().and_then(|w| w.owner(c).ok()) != Some(own))
-        .collect();
-    let (_, skin, slope) = capsule_at(e, id, position)?;
-    let cos_slope = slope.to_radians().cos();
-    for _ in 0..3 {
-        let distance = remaining.length();
-        if minimum.map_or(distance < LEGACY_EPSILON, |min| distance <= min) {
-            break;
-        }
-        let (moving, _, _) = capsule_at(e, id, position)?;
-        let mut first: Option<SurfaceHit> = None;
-        for &c in &colliders {
-            let Some(target) = geometry::placed(e, vm, c)? else { continue };
-            if let Some(hit) = moving.sweep(remaining, distance + skin, &target).map_err(anyhow_err)?
-                && first.as_ref().is_none_or(|f| hit.distance < f.distance)
-            {
-                first = Some(hit);
+    let minimum = match minimum {
+        Some(min) => min,
+        None => {
+            let (enabled, min) = modern::control_settings(e, id)?;
+            if !enabled {
+                return Ok(0);
             }
+            if !min.is_finite() {
+                return Err(host("invalid CharacterController minMoveDistance"));
+            }
+            min.max(0.)
         }
-        let Some(hit) = first else {
-            position += remaining;
-            break;
-        };
-        let travel = (hit.distance - skin).max(0.0).min(distance);
-        position += remaining.normalize() * travel;
-        let normal = hit.normal.try_normalize().unwrap_or(Vec3::Y);
-        flags |= if normal.y >= cos_slope { BELOW } else if normal.y <= -cos_slope { ABOVE } else { SIDES };
-        let left = remaining - remaining.normalize() * travel;
-        let slide = left - normal * left.dot(normal).min(0.0);
-        // For the scoped modern controller, an uphill collision with a
-        // steep face must not turn horizontal input into a climb. Keep
-        // the tangential ground-plane motion (e.g. along the wall).
-        remaining = if minimum.is_some()
-            && 0.0 < normal.y && normal.y < cos_slope && slide.y > left.y.max(0.0)
-        {
-            let horizontal = Vec3::new(normal.x, 0.0, normal.z).normalize_or_zero();
-            left - horizontal * left.dot(horizontal).min(0.0)
-        } else {
-            slide
-        };
-    }
-    let dt = e.clock()?.delta.max(1e-6);
+    };
+    let (own, tr, start) = {
+        let w = e.world()?;
+        let own = w.owner(id)?;
+        let tr = w.transform_of(own)?;
+        (own, tr, w.world_position(tr)?)
+    };
+    let (position, flags, touched) =
+        movement::traverse(e, vm, id, own, tr, start, motion, minimum)?;
+    let dt = delta(e)?.max(1e-6);
     let mut w = e.world()?;
-    w.set_world_position(tr, position)?;
+    if position != start {
+        w.set_world_position(tr, position)?;
+    }
     w.character_motion.insert(id, CharacterMotion { flags, velocity: (position - start) / dt });
+    drop(w);
+    report_hits(e, vm, id, own, &touched)?;
     Ok(flags)
 }
 
+struct ControllerHit {
+    collider: i32,
+    point: Vec3,
+    normal: Vec3,
+    direction: Vec3,
+    length: f32,
+}
+
+/// `OnControllerColliderHit` for the surfaces this move ran into.
+fn report_hits(e: &Engine, vm: &mut Runtime, id: i32, go: i32, hits: &[ControllerHit]) -> R<()> {
+    use crate::native::bind::contacts;
+    const NAME: &str = "OnControllerColliderHit";
+    if hits.is_empty() || !contacts::wanted(e, vm, go, NAME)? {
+        return Ok(());
+    }
+    for hit in hits {
+        if let Some(object) = hit_object(e, vm, id, hit)? {
+            contacts::deliver(e, vm, go, NAME, &Value::Object(object.object()))?;
+        }
+    }
+    Ok(())
+}
+
+fn hit_object(
+    e: &Engine, vm: &mut Runtime, id: i32, hit: &ControllerHit,
+) -> R<Option<crysirror_dotnet::clr::heap::RootedObject>> {
+    // An earlier callback can remove either end of a later hit. Resolve
+    // the wrappers at delivery and keep the new payload rooted throughout.
+    let (controller, collider) = {
+        let w = e.world()?;
+        if !w.physics_colliders.contains(&id) || !w.physics_colliders.contains(&hit.collider) {
+            return Ok(None);
+        }
+        (w.wrapper(id)?, w.wrapper(hit.collider)?)
+    };
+    let ty = e.managed_type(vm, "UnityEngine.ControllerColliderHit")?;
+    let object = vm.new_object(&ty)?;
+    let object = vm.root(object)?;
+    vm.set_field(object.object(), "m_Controller", controller)?;
+    vm.set_field(object.object(), "m_Collider", collider)?;
+    for (name, v) in [("m_Point", hit.point), ("m_Normal", hit.normal), ("m_MoveDirection", hit.direction)] {
+        let v = e.layouts.new_vec3(vm, v)?;
+        vm.set_field(object.object(), name, v)?;
+    }
+    vm.set_field(object.object(), "m_MoveLength", Value::F32(hit.length))?;
+    Ok(Some(object))
+}
+
 fn simple_move(e: &Engine, vm: &mut Runtime, id: i32, speed: Vec3, minimum: Option<f32>) -> R<bool> {
-    let dt = e.clock()?.delta;
+    let dt = delta(e)?;
     let previous = motion(e,id)?;
     let gravity = auto::physics_vec3(e, vm, "m_Gravity", Vec3::new(0.0, -9.81, 0.0))?;
     let vy = if previous.flags & BELOW != 0 { 0.0 } else { previous.velocity.y } + gravity.y * dt;

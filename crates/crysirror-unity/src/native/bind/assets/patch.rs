@@ -21,7 +21,7 @@ pub(super) fn compatible(e: &Engine, v: &Value) -> R<bool> {
         .iter()
         .all(|&i| compatible_platform(player.file.platform, files.files[i].file.platform)))
 }
-fn replace(e: &Engine, vm: &mut Runtime, args: &[Value]) -> R<Option<Value>> {
+pub(super) fn replace(e: &Engine, vm: &mut Runtime, args: &[Value]) -> R<Option<Value>> {
     let live = vm.array_values(&args[0])?;
     let names = vm.array_values(&args[1])?;
     if live.len() != names.len() {
@@ -88,7 +88,7 @@ fn replace(e: &Engine, vm: &mut Runtime, args: &[Value]) -> R<Option<Value>> {
 }
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // 2019.4 keeps the request flag (+312, 3ACFA0) and patch entry (3ADBF0).
-    if !e.unity_version.starts_with("2018.2.") && e.unity_version != "2019.4.9f1" {
+    if !e.since(2018, 1) {
         return;
     }
     on(

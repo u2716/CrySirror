@@ -20,6 +20,14 @@ class LightSchemaTests(unittest.TestCase):
         e.command({'op':'set_light','id':1,'light':None})
         e.entity(base|{'reflection_probe':{'extent':[4,3,4],'blend_distance':1}})
         e.command({'op':'set_reflection_probe','id':1,'probe':{'extent':[1,1,1],'revision':2}})
+        volume = dict(rotation=[0,0,0,1], capture_offset=[-1,0,2], blend_positive=[0,1,1],
+                      blend_negative=[2,1,1], weight=0.5, rendering_mask=0x80000001, sphere=False)
+        probe = dict(extent=[2,3,4], influence=volume)
+        e.entity(base | {'reflection_probe':probe})
+        for change in [dict(weight=1.01), dict(rotation=[0]*4), dict(sphere=True),
+                       dict(rendering_mask=-1), dict(blend_positive=[1,-1,1])]:
+            with self.assertRaises(ValueError):
+                e.reflection_probe(probe | {'influence':volume | change})
         for bad in [{'extent':[0,1,1]},{'extent':[1,1]},{'extent':[1,1,1],'intensity':-1},{'extent':[1,1,1],'typo':1}]:
             with self.assertRaises(Exception):e.entity(base|{'reflection_probe':bad})
         e.entity(base|{'light':{'shape':{'kind':'directional'},'falloff':{'kind':'exponent','exponent':2}}})

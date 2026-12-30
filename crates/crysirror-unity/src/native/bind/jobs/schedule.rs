@@ -21,8 +21,12 @@ const ACCESS: &str = "UnityEngine.Jobs.TransformAccess";
 #[derive(Clone)]
 struct Reflection {
     job_ty: TypeHandle,
-    producer: Arc<RootedObject>,
-    kind: i32,
+    /// Absent for batches which native code executes (physics queries).
+    producer: Option<Arc<RootedObject>>,
+    // Experimental IAnimationJob has separate, ordered producer delegates.
+    animation_pose: Option<Arc<RootedObject>>,
+    /// JobType before 2020.2; the schedule call alone decides since.
+    kind: Option<i32>,
 }
 struct Job {
     reflection: Reflection,
@@ -46,8 +50,11 @@ pub(super) struct Scheduler {
     reflections: Vec<Reflection>,
     next: isize,
     pending: BTreeMap<isize, Job>,
+    external: std::collections::BTreeSet<isize>,
     errors: BTreeMap<isize, Error>,
     active: Option<Active>,
+    /// Guest cell behind GetSystemIdCellPtr; 0 before its first use.
+    system_id: usize,
 }
 
 pub(super) fn field(vm: &Runtime, value: &Value, name: &str) -> R<Value> {
@@ -76,22 +83,39 @@ fn record(e: &Engine, vm: &mut Runtime, name: &str, fields: &[(&str, Value)]) ->
                     .and_then(|a| a.field(f.token))
                     .is_ok_and(|d| d.name == *n)
             })
-            .ok_or_else(|| host(format!("missing managed field {name}.{n}")))?;
+            .ok_or_else(|| host(format!("missing managed field {name}.{n}")));
+        // Phases went away in 2022.2.
+        if f.is_err() && *n == "NumPhases" {
+            continue;
+        }
+        let f = f?;
         s.fields.insert(f.clone(), v.clone());
     }
     Ok(Value::Struct(s))
 }
 
-fn handle(e: &Engine, vm: &mut Runtime, id: isize) -> R<Value> {
-    record(
-        e,
-        vm,
-        HANDLE,
-        &[
-            ("jobGroup", Value::NativeInt(id)),
-            ("version", Value::I32(0)),
-        ],
-    )
+/// `JobHandle.jobGroup` became a `ulong` in 2022.2.
+fn group_id(value: &Value) -> R<isize> {
+    Ok(match value {
+        Value::I64(id) => *id as isize,
+        other => other.as_native_int()?,
+    })
+}
+
+pub(in crate::native::bind) fn handle(e: &Engine, vm: &mut Runtime, id: isize) -> R<Value> {
+    let blank = record(e, vm, HANDLE, &[])?;
+    let group = match field(vm, &blank, "jobGroup")? {
+        Value::I64(_) => Value::I64(id as i64),
+        _ => Value::NativeInt(id),
+    };
+    record(e, vm, HANDLE, &[("jobGroup", group), ("version", Value::I32(0))])
+}
+
+/// Complete the job behind a caller's `JobHandle`.
+pub(in crate::native::bind) fn wait(e: &Engine, vm: &mut Runtime, handle: &Value) -> R<()> {
+    let value = deref(vm, handle)?;
+    let group = group_id(&field(vm, &value, "jobGroup")?)?;
+    complete(e, vm, group)
 }
 
 pub(super) fn transform_id(e: &Engine, vm: &mut Runtime, v: &Value) -> R<i32> {
@@ -113,7 +137,7 @@ fn store(vm: &mut Runtime, address: usize, element: &TypeHandle, v: Value) -> R<
     vm.write_byref(
         &ManagedByRef::Native {
             address,
-            element: element.clone(),
+            element: element.clone().into(),
             read_only: false,
         },
         v,
@@ -128,12 +152,19 @@ fn boxed_ref(vm: &mut Runtime, ty: &TypeHandle, v: Value) -> R<(RootedObject, Va
     ))
 }
 
+impl Reflection {
+    fn delegate(&self) -> R<Value> {
+        let producer = self.producer.as_ref().ok_or_else(|| host("job type without a managed producer"))?;
+        Ok(Value::Object(producer.object()))
+    }
+}
+
 fn producer_invoke(vm: &mut Runtime, reflection: &Reflection) -> R<(Value, MethodHandle)> {
     producer_invoke_arity(vm, reflection, 5)
 }
 
 fn producer_invoke_arity(vm: &mut Runtime, reflection: &Reflection, arity: usize) -> R<(Value, MethodHandle)> {
-    let delegate = Value::Object(reflection.producer.object());
+    let delegate = reflection.delegate()?;
     let ty = vm.runtime_type(&delegate)?;
     let asm = vm.assembly(ty.assembly)?;
     let token = asm
@@ -246,7 +277,7 @@ fn execute(e: &Engine, vm: &mut Runtime, group: isize, job: Job) -> R<()> {
         )?;
         let (_job_root, data) = boxed_ref(vm, &job.reflection.job_ty, job.data)?;
         let (_range_root, range) = boxed_ref(vm, &range_ty, ranges)?;
-        let delegate = Value::Object(job.reflection.producer.object());
+        let delegate = job.reflection.delegate()?;
         let ty = vm.runtime_type(&delegate)?;
         let asm = vm.assembly(ty.assembly)?;
         let token = asm
@@ -291,6 +322,21 @@ fn execute(e: &Engine, vm: &mut Runtime, group: isize, job: Job) -> R<()> {
     result
 }
 
+// DSP request jobs are run by the graph mixer, not by flushing ordinary jobs.
+pub(in crate::native::bind) fn external_fence(e: &Engine) -> R<isize> {
+    let mut arrays = lock(&e.transform_arrays, "transform arrays")?;
+    let s = &mut arrays.scheduler;
+    s.next = s.next.checked_add(1).ok_or_else(|| host("job handle limit"))?;
+    s.external.insert(s.next);
+    Ok(s.next)
+}
+pub(in crate::native::bind) fn signal_fence(e: &Engine, group: isize) -> R<()> {
+    if group != 0 {
+        lock(&e.transform_arrays, "transform arrays")?.scheduler.external.remove(&group);
+    }
+    Ok(())
+}
+
 fn complete(e: &Engine, vm: &mut Runtime, group: isize) -> R<()> {
     let mut chain = Vec::new();
     {
@@ -301,6 +347,9 @@ fn complete(e: &Engine, vm: &mut Runtime, group: isize) -> R<()> {
         }
         let mut id = group;
         while id != 0 {
+            if s.external.contains(&id) {
+                return Err(host("job is waiting for the DSP mixer"));
+            }
             if let Some(error) = s.errors.get(&id) {
                 return Err(error.clone());
             }
@@ -339,11 +388,24 @@ pub(super) fn reflection_type(e: &Engine, handle: isize) -> R<TypeHandle> {
 /// `address` with the two pointer arguments its ExecuteJobFunction takes
 /// (animation jobs: the AnimationStream address and the method index).
 pub(super) fn run_producer(e: &Engine, vm: &mut Runtime, handle: isize, address: usize, arg0: isize, arg1: isize) -> R<()> {
-    let reflection = {
+    invoke_producer(e, vm, handle, address, arg0, arg1, false)
+}
+
+pub(super) fn run_animation(e: &Engine, vm: &mut Runtime, handle: isize, address: usize, stream: isize, pose: bool) -> R<()> {
+    invoke_producer(e, vm, handle, address, stream, pose as isize, true)
+}
+
+fn invoke_producer(e: &Engine, vm: &mut Runtime, handle: isize, address: usize, arg0: isize, mut arg1: isize, animation: bool) -> R<()> {
+    let mut reflection = {
         let arrays = lock(&e.transform_arrays, "transform arrays")?;
         let i = usize::try_from(handle - 1).map_err(|_| host("invalid job reflection data"))?;
         arrays.scheduler.reflections.get(i).cloned().ok_or_else(|| host("invalid job reflection data"))?
     };
+    if let Some(pose) = reflection.animation_pose.take() {
+        if !animation { return Err(host("animation job on an ordinary producer queue")); }
+        if arg1 == 1 { reflection.producer = Some(pose); }
+        arg1 = 0; // Both split producers declare an unused pointer.
+    }
     let range_ty = e.managed_type(vm, RANGES)?;
     let ranges = record(e, vm, RANGES, &[("NumJobs", Value::I32(1)), ("NumPhases", Value::I32(1)), ("BatchSize", Value::I32(1)), ("TotalIterationCount", Value::I32(1))])?;
     let (_range_root, range) = boxed_ref(vm, &range_ty, ranges)?;
@@ -408,7 +470,7 @@ fn schedule_plain(e: &Engine, vm: &mut Runtime, parameters: &Value, length: Opti
         .get(k.wrapping_sub(1) as usize)
         .cloned()
         .ok_or_else(|| host("invalid Unity job reflection handle"))?;
-    let depends = field(vm, &field(vm, &params, "Dependency")?, "jobGroup")?.as_native_int()?;
+    let depends = group_id(&field(vm, &field(vm, &params, "Dependency")?, "jobGroup")?)?;
     let address = field(vm, &params, "JobDataPtr")?.as_native_int()? as usize;
     let data = vm.native_typed_read(address, &reflection.job_ty)?;
     let mode = field(vm, &params, "ScheduleMode")?.as_i32()?;
@@ -455,44 +517,43 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[3], Value::I32(end))?;
         Ok(Some(Value::I32(1)))
     });
-    on(
-        vm,
-        e,
-        UTILITY,
-        &["CreateJobReflectionData"],
-        6,
-        true,
-        |e, vm, a| {
-            let job_ty = vm
-                .type_of_object(&a[1])?
-                .ok_or_else(|| host("job reflection requires a concrete type"))?;
-            let producer = Arc::new(vm.root(a[3].as_object()?)?);
-            // This registration admits the standard producer ABI with one executor.
-            if !a[4].is_null() || !a[5].is_null() {
-                return Err(host(
-                    "multiple Unity job producer functions are unsupported",
-                ));
-            }
-            let kind = a[2].as_i32()?;
+    for arity in [5usize, 6] {
+        on(vm, e, UTILITY, &["CreateJobReflectionData"], arity, true, move |e, vm, a| {
+            // The producer receives the wrapper type `JobDataPtr` addresses.
+            let job_ty = vm.type_of_object(&a[0])?.ok_or_else(|| host("job reflection requires a concrete type"))?;
+            let functions = &a[arity - 3..];
+            let producer = if functions[0].is_null() { None } else { Some(Arc::new(vm.root(functions[0].as_object()?)?)) };
+            let animation_pose = if functions[1].is_null() && functions[2].is_null() {
+                None
+            } else {
+                // Validate the declaring managed delegate, not a Player version.
+                if producer.is_none() || functions[1].is_null() || !functions[2].is_null() {
+                    return Err(host("unsupported Unity job producer set"));
+                }
+                let ty = vm.runtime_type(&functions[0])?;
+                let name = vm.assembly(ty.assembly)?.type_name(ty.token)?;
+                if ty != vm.runtime_type(&functions[1])? ||
+                    name != "UnityEngine.Experimental.Animations.ProcessAnimationJobStruct`1+ExecuteJobFunction" {
+                    return Err(host(format!("unsupported multiple Unity job producers: {name}")));
+                }
+                Some(Arc::new(vm.root(functions[1].as_object()?)?))
+            };
+            let kind = if arity == 6 { Some(a[2].as_i32()?) } else { None };
             let mut arrays = lock(&e.transform_arrays, "transform arrays")?;
-            arrays.scheduler.reflections.push(Reflection {
-                job_ty,
-                producer,
-                kind,
-            });
-            Ok(Some(Value::NativeInt(
-                arrays.scheduler.reflections.len() as isize
-            )))
-        },
-    );
-    on(
+            arrays.scheduler.reflections.push(Reflection { job_ty, producer, animation_pose, kind });
+            Ok(Some(Value::NativeInt(arrays.scheduler.reflections.len() as isize)))
+        });
+    }
+    // The read-only form adds a batch size; one executor takes every index.
+    for (name, arity) in [("ScheduleParallelForTransform_Injected", 3usize), ("ScheduleParallelForTransformReadOnly_Injected", 4)] {
+      on(
         vm,
         e,
         UTILITY,
-        &["ScheduleParallelForTransform_Injected"],
-        3,
+        &[name],
+        arity,
         true,
-        |e, vm, a| {
+        move |e, vm, a| {
             let params = deref(vm, &a[0])?;
             let k = field(vm, &params, "ReflectionData")?.as_native_int()?;
             let reflection = lock(&e.transform_arrays, "transform arrays")?
@@ -501,11 +562,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 .get(k.wrapping_sub(1) as usize)
                 .cloned()
                 .ok_or_else(|| host("invalid Unity job reflection handle"))?;
-            if reflection.kind != 1 {
+            if reflection.kind.is_some_and(|kind| kind != 1) {
                 return Err(host("expected a parallel-for transform producer"));
             }
-            let depends =
-                field(vm, &field(vm, &params, "Dependency")?, "jobGroup")?.as_native_int()?;
+            let depends = group_id(&field(vm, &field(vm, &params, "Dependency")?, "jobGroup")?)?;
             let address = field(vm, &params, "JobDataPtr")?.as_native_int()? as usize;
             let data = vm.native_typed_read(address, &reflection.job_ty)?;
             let mode = field(vm, &params, "ScheduleMode")?.as_i32()?;
@@ -540,10 +600,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 complete(e, vm, id)?;
             }
             let result = handle(e, vm, id)?;
-            put(vm, &a[2], result)?;
+            put(vm, &a[arity - 1], result)?;
             Ok(None)
         },
-    );
+      );
+    }
     for (name, indices) in [
         ("GetSortedToUserIndex", true),
         ("GetSortedTransformAccess", false),
@@ -607,7 +668,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         true,
         |e, vm, a| {
             let h = deref(vm, &a[0])?;
-            complete(e, vm, field(vm, &h, "jobGroup")?.as_native_int()?)?;
+            complete(e, vm, group_id(&field(vm, &h, "jobGroup")?)?)?;
             let empty = handle(e, vm, 0)?;
             vm.write_byref(byref(&a[0])?, empty)?;
             Ok(None)
@@ -622,7 +683,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         true,
         |e, vm, a| {
             let h = deref(vm, &a[0])?;
-            complete(e, vm, field(vm, &h, "jobGroup")?.as_native_int()?)?;
+            let id = group_id(&field(vm, &h, "jobGroup")?)?;
+            if lock(&e.transform_arrays, "transform arrays")?.scheduler.external.contains(&id) {
+                return Ok(Some(Value::I32(0)));
+            }
+            complete(e, vm, id)?;
             Ok(Some(Value::I32(1)))
         },
     );
@@ -631,7 +696,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // completed or flushed, so the combined handle is already complete.
     fn group_of(vm: &mut Runtime, h: &Value) -> R<isize> {
         let h = deref(vm, h)?;
-        field(vm, &h, "jobGroup")?.as_native_int()
+        group_id(&field(vm, &h, "jobGroup")?)
     }
     for (name, n) in [("CombineDependenciesInternal2_Injected", 2usize), ("CombineDependenciesInternal3_Injected", 3)] {
         on(vm, e, HANDLE, &[name], n + 1, true, move |e, vm, a| {
@@ -686,6 +751,35 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, UTILITY, &["ResetJobWorkerCount"], 0, true, |_, _, _| Ok(None));
     on(vm, e, UTILITY, &["get_JobCompilerEnabled"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
     on(vm, e, UTILITY, &["set_JobCompilerEnabled"], 1, true, |_, _, _| Ok(None));
+    on(vm, e, UTILITY, &["get_JobDebuggerEnabled", "GetJobBatchingEnabled"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
+    on(vm, e, UTILITY, &["set_JobDebuggerEnabled"], 1, true, |_, _, _| Ok(None));
+    // The main thread is index 0, followed by the logical worker.
+    on(vm, e, UTILITY, &["get_ThreadIndex"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
+    on(vm, e, UTILITY, &["get_ThreadIndexCount"], 0, true, |_, _, _| Ok(Some(Value::I32(2))));
+    // Entities notes the executing system here for job diagnostics.
+    on(vm, e, UTILITY, &["GetSystemIdCellPtr"], 0, true, |e, vm, _| {
+        let known = lock(&e.transform_arrays, "transform arrays")?.scheduler.system_id;
+        if known != 0 {
+            return Ok(Some(Value::NativeInt(known as isize)));
+        }
+        let cell = vm.allocate_domain_storage(4, 4)?;
+        lock(&e.transform_arrays, "transform arrays")?.scheduler.system_id = cell;
+        Ok(Some(Value::NativeInt(cell as isize)))
+    });
+    on(vm, e, UTILITY, &["ClearSystemIds"], 0, true, |_, _, _| Ok(None));
+    on(vm, e, UTILITY, &["GetSystemIdMappings"], 3, true, |_, _, _| Ok(Some(Value::I32(0))));
+    on(vm, e, HANDLE, &["CheckFenceIsDependencyOrDidSyncFence_Injected"], 2, true, |e, vm, a| {
+        let (mut job, wanted) = (group_of(vm, &a[0])?, group_of(vm, &a[1])?);
+        let arrays = lock(&e.transform_arrays, "transform arrays")?;
+        let pending = &arrays.scheduler.pending;
+        // A finished job is synchronized with everyone.
+        let mut found = !pending.contains_key(&wanted);
+        while !found && let Some(next) = pending.get(&job) {
+            found = job == wanted;
+            job = next.depends;
+        }
+        Ok(Some(Value::I32(i32::from(found))))
+    });
     // Safety-system range patching only matters to the job debugger.
     on(vm, e, UTILITY, &["PatchBufferMinMaxRanges"], 4, true, |_, _, _| Ok(None));
 }

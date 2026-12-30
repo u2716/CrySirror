@@ -209,6 +209,49 @@ impl Compositor {
                 self.fill(*id, [0, 0, width, height], *color)?;
             }
             SurfaceOp::FillRect { id, rect, color } => self.fill(*id, *rect, *color)?,
+            SurfaceOp::MapLeader { id, row, index } => {
+                let line = crate::map::leader(*row, *index)?;
+                let surface = self.surfaces.get_mut(id).context("KID map background")?;
+                let Pixels::Words(out) = &mut surface.pixels else {
+                    bail!("KID map on an 8-bit surface")
+                };
+                for (y, pixels) in line
+                    .rgba
+                    .chunks_exact(3200)
+                    .take(surface.height)
+                    .enumerate()
+                {
+                    for (x, pixel) in pixels.chunks_exact(4).take(surface.width).enumerate() {
+                        if pixel[3] != 0 {
+                            out[y * surface.width + x] = 0xc8c8c8;
+                        }
+                    }
+                }
+            }
+            SurfaceOp::Sparks => {
+                // 0x425e80 draws eight rays per cell. The levels at multiples
+                // of four pixels are deliberately absent.
+                let mut words = vec![0; 128 * 32];
+                for cell in 0..4 {
+                    let range = 4 * (cell + 1);
+                    for r in 0..range {
+                        if r != 0 && r % 4 == 0 {
+                            continue;
+                        }
+                        let alpha = 255 * (range - r) / range;
+                        for dx in [-r, 0, r] {
+                            for dy in [-r, 0, r] {
+                                if r != 0 && dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let offset = (16 + dy) * 128 + 32 * cell + 16 + dx;
+                                words[offset as usize] = (alpha as u32) << 24 | 0xffffff;
+                            }
+                        }
+                    }
+                }
+                self.make(68, 128, 32).pixels = Pixels::Words(words);
+            }
             SurfaceOp::Load { id, archive, name } => {
                 let data = scripts.picture_file(*archive, name)?;
                 let words = prt::words(&data, true).with_context(|| name.clone())?;

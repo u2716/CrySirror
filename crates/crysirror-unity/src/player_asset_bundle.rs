@@ -142,7 +142,7 @@ fn load(source: Arc<dyn AssetReader>, offset: u64, expected: u32) -> Result<Opti
 
 const MANIFEST: &str = "UnityEngine.AssetBundleManifest";
 
-struct Manifest {
+pub(crate) struct Manifest {
     names: std::collections::BTreeMap<i64, String>,
     variants: Vec<i64>,
     dependencies: HashMap<i64, Vec<i64>>,
@@ -150,8 +150,11 @@ struct Manifest {
 
 impl Manifest {
     fn read(file: &SerializedFile, info: &crate::ObjectInfo) -> Result<Self> {
+        Self::from_fields(&file.decode(info)?)
+    }
+
+    pub(crate) fn from_fields(fields: &crate::managed::Fields) -> Result<Self> {
         use crate::managed::Value as Field;
-        let fields = file.decode(info)?;
         let rows = |key| {
             fields
                 .array(key)
@@ -213,6 +216,32 @@ impl Manifest {
             dependencies,
         })
     }
+    pub(crate) fn all_names(&self) -> Vec<String> {
+        self.names.values().cloned().collect()
+    }
+
+    pub(crate) fn variant_names(&self) -> Vec<String> {
+        self.names_for(&self.variants)
+    }
+
+    pub(crate) fn dependencies_of(&self, name: &str, recursive: bool) -> Vec<String> {
+        let Some((&root, _)) = self.names.iter().find(|(_, s)| s.eq_ignore_ascii_case(name))
+        else { return Vec::new() };
+        let mut seen = std::collections::HashSet::from([root]);
+        let mut pending = self.dependencies.get(&root).cloned().unwrap_or_default();
+        pending.reverse();
+        let mut found = Vec::new();
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                found.push(id);
+                if recursive && let Some(deps) = self.dependencies.get(&id) {
+                    pending.extend(deps.iter().rev());
+                }
+            }
+        }
+        self.names_for(&found)
+    }
+
     fn names_for(&self, ids: &[i64]) -> Vec<String> {
         ids.iter()
             .filter_map(|id| self.names.get(id).cloned())
@@ -408,31 +437,9 @@ pub(crate) fn install(vm: &mut Runtime, storage: Arc<dyn ClientStorage>) {
                     .get(&a[0].as_object()?)
                     .ok_or_else(|| Error::InvalidHandle(MANIFEST.into()))?;
                 let names = match method {
-                    "GetAllAssetBundles" => m.names.iter().map(|(_, s)| s.clone()).collect(),
-                    "GetAllAssetBundlesWithVariant" => m.names_for(&m.variants),
-                    _ => {
-                        let name = text(vm, &a[1])?;
-                        let mut seen = std::collections::HashSet::new();
-                        let mut found = Vec::new();
-                        if let Some((id, _)) =
-                            m.names.iter().find(|(_, s)| s.eq_ignore_ascii_case(&name))
-                        {
-                            seen.insert(*id);
-                            let mut pending = m.dependencies.get(id).cloned().unwrap_or_default();
-                            pending.reverse();
-                            while let Some(id) = pending.pop() {
-                                if seen.insert(id) {
-                                    found.push(id);
-                                    if method == "GetAllDependencies" {
-                                        if let Some(deps) = m.dependencies.get(&id) {
-                                            pending.extend(deps.iter().rev())
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        m.names_for(&found)
-                    }
+                    "GetAllAssetBundles" => m.all_names(),
+                    "GetAllAssetBundlesWithVariant" => m.variant_names(),
+                    _ => m.dependencies_of(&text(vm, &a[1])?, method == "GetAllDependencies"),
                 };
                 Ok(Some(crate::player_bindings::string_array(
                     vm,
@@ -470,6 +477,20 @@ pub(crate) fn install(vm: &mut Runtime, storage: Arc<dyn ClientStorage>) {
 mod tests {
     use super::*;
     use crysirror_core::service::MemoryAssetReader;
+    #[test]
+    fn manifest_preserves_id_and_variant_order_and_visits_each_dependency_once() {
+        let manifest = Manifest {
+            names: [(9, "parent".into()), (4, "B".into()), (5, "a".into()), (7, "shared".into())].into(),
+            variants: vec![5, 4],
+            dependencies: [(9, vec![4, 5, 4]), (4, vec![7]), (5, vec![7]), (7, vec![9])].into(),
+        };
+        assert_eq!(manifest.all_names(), ["B", "a", "shared", "parent"]);
+        assert_eq!(manifest.variant_names(), ["a", "B"]);
+        assert_eq!(manifest.dependencies_of("PARENT", false), ["B", "a"]);
+        assert_eq!(manifest.dependencies_of("parent", true), ["B", "shared", "a"]);
+        assert!(manifest.dependencies_of("absent", true).is_empty());
+    }
+
     #[test]
     fn guest_paths_require_the_game_asset_mount() {
         assert_eq!(

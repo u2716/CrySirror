@@ -100,6 +100,9 @@ pub struct WidgetKeyEvent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WidgetSpec {
+    /// Image content in the widget box, clipped along with the control.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub bitmap: Option<menu::MenuBitmap>,
     /// Optional retained key events. Only the topmost eligible binding widget
     /// receives them, within the current modal subtree and client owner.
     #[serde(default)]
@@ -188,6 +191,9 @@ pub struct WidgetSpec {
     /// Display committed text without accepting edits.
     #[serde(default)]
     pub read_only:bool,
+    /// Paint one bullet per grapheme and keep the original edit buffer.
+    #[serde(default)]
+    pub password:bool,
     /// Disable automatic line wrapping while retaining explicit newlines.
     #[serde(default)]
     pub no_wrap:bool,
@@ -329,6 +335,10 @@ pub struct UiSystem {
     pointer_override: Option<[i32; 2]>,
     #[serde(skip)]
     pub window_requests: window_requests::WindowRequests,
+    /// The platform presents this modal widget tree in a separate desktop
+    /// window or directly in the game view on handheld hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_window: Option<(WidgetId, String)>,
     #[serde(default)]
     pub title: Option<(u32, String)>,
     #[serde(default)]
@@ -346,6 +356,8 @@ pub struct UiSystem {
     pub events: Vec<UiEvent>,
     #[serde(skip)]
     ignore_held: bool,
+    #[serde(skip)]
+    unfocused_buttons: u64,
     #[serde(skip)]
     input: InputState,
     #[serde(skip)]
@@ -426,6 +438,9 @@ pub enum UiCommand {
     /// Open a modal message dialog; its choice arrives as `dialog_result`.
     OpenDialog {
         dialog: dialog::DialogSpec,
+        /// Optional non-closing button, also activated by F1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        help: Option<u32>,
     },
     /// Close an open dialog without a result.
     CloseDialog {
@@ -497,6 +512,9 @@ pub enum UiCommand {
     SetTitle {
         text: String,
     },
+    /// Request platform presentation for an owned modal root. Removing
+    /// the root ends the request without destroying the game window.
+    ShowPanelWindow { id: u32, title: String },
     /// Physical client size, applied by the host after presentation-mode changes.
     SetWindowSize {
         size: [u32; 2],
@@ -560,6 +578,7 @@ pub enum UiCommand {
         id: u32,
         value: f32,
     },
+    SetBitmap { id:u32, bitmap:Option<menu::MenuBitmap> },
     SetText {
         id: u32,
         text: String,
@@ -685,8 +704,8 @@ impl UiSystem {
                     }
                 }
                 UiCommand::SetMenu { menu } => staged.menus.put(client.0, menu.clone())?,
-                UiCommand::OpenDialog { dialog } => {
-                    staged.dialogs.open(client.0, dialog.clone())?
+                UiCommand::OpenDialog { dialog, help } => {
+                    staged.dialogs.open_with_help(client.0, dialog.clone(), *help)?
                 }
                 UiCommand::CloseDialog { id } => staged.dialogs.close(client.0, *id)?,
                 UiCommand::RemoveMenu { id } => staged.menus.remove(client.0, *id)?,
@@ -733,7 +752,7 @@ impl UiSystem {
                     } else { w.spec.text.pop(); }
                 }
                 UiCommand::Focus { id } => {
-                    ensure!(editable(owner, *id), "text field is not editable");
+                    ensure!(keyboard_target(owner, *id), "widget cannot receive focus");
                     staged.focus_suppressed.remove(&(client.0, *id));
                     staged.focus = Some(WidgetId {
                         owner: client.0,
@@ -776,7 +795,7 @@ impl UiSystem {
                 }
                 UiCommand::MovePointerStepped { motion } => {
                     ensure!(motion.start.iter().chain(motion.target.iter()).all(|n|n.unsigned_abs()<=65536),"pointer motion position range");
-                    staged.pointer_motion=Some((client.0,pointer_motion::PointerMotion::new_stepped(*motion),false));
+                    staged.pointer_motion=Some((client.0,pointer_motion::PointerMotion::new_stepped(*motion)?,false));
                 }
                 UiCommand::AdvancePointerMotion { ticks } => {
                     ensure!(*ticks<=100_000,"pointer motion tick budget");
@@ -820,6 +839,14 @@ impl UiSystem {
                 }
                 UiCommand::SetPresentationScale { mode } => {
                     staged.presentation_scale = Some((client.0, *mode))
+                }
+                UiCommand::ShowPanelWindow { id, title } => {
+                    let root = WidgetId { owner: client.0, id: *id };
+                    ensure!(owner.get(id).is_some_and(|w| w.spec.modal && w.spec.parent.is_none()
+                        && w.spec.visible && w.spec.kind == WidgetKind::Panel), "expected visible modal root");
+                    ensure!(!title.is_empty() && title.len() <= 256 && !title.chars().any(char::is_control), "panel window title");
+                    ensure!(staged.panel_window.as_ref().is_none_or(|(active,_)| *active == root), "another panel is active");
+                    staged.panel_window = Some((root, title.clone()));
                 }
                 UiCommand::SetWindowSize { size } => {
                     staged.window_requests.set_size(client.0, *size)?
@@ -893,6 +920,7 @@ impl UiSystem {
                         | UiCommand::SetVisible { id, .. }
                         | UiCommand::SetEnabled { id, .. }
                         | UiCommand::SetValue { id, .. }
+                        | UiCommand::SetBitmap { id, .. }
                         | UiCommand::SetText { id, .. } => id,
                         _ => unreachable!(),
                     };
@@ -908,6 +936,7 @@ impl UiSystem {
                             w.value = *value;
                             w.checked = *value > 0.5;
                         }
+                        UiCommand::SetBitmap { bitmap, .. } => w.spec.bitmap=bitmap.clone(),
                         UiCommand::SetText { text, font, .. } => {
                             w.spec.text = text.clone();
                             if let Some(editor) = &mut w.editor { editor.reset(text); }
@@ -930,10 +959,29 @@ impl UiSystem {
         staged.pressed = staged.pressed.filter(|id| exists(*id));
         staged.hover = staged.hover.filter(|id| exists(*id));
         staged.activated = staged.activated.filter(|id| exists(*id));
+        if let Some((root, _)) = staged.panel_window.as_ref()
+            && !staged.clients.get(&root.owner).and_then(|widgets| widgets.get(&root.id))
+                .is_some_and(|w| w.spec.visible && w.spec.modal && w.spec.parent.is_none() && w.spec.kind == WidgetKind::Panel)
+        {
+            staged.panel_window = None;
+        }
         staged.validate()?;
         staged.tooltips.clear_prepared();
         *self = staged;
         Ok(())
+    }
+    /// Route title-bar close and keyboard/controller cancel to the same owner.
+    pub fn cancel_panel_window(&mut self) {
+        if let Some((root, _)) = &self.panel_window
+            && !self.events.iter().any(|e| e.widget == *root && e.kind == "cancel")
+        {
+            if self.events.len() == 256 {
+                self.events.remove(0);
+            }
+            self.events.push(UiEvent {
+                widget: *root, kind: "cancel".into(), value: 0., menu_bar: None,
+            });
+        }
     }
     /// Inspect engine-owned state using a client-local handle.
     /// Inspect interaction only for a widget belonging to this client.
@@ -1012,6 +1060,7 @@ impl UiSystem {
     }
     pub fn focused_multiline_field(&self)->bool{self.focus.is_some_and(|id|self.get(id.owner,id.id).is_some_and(|w|w.multiline&&!w.read_only))}
     pub fn reset_input_after_restore(&mut self) {
+        self.unfocused_buttons = 0;
         self.widget_pointer=None;
         self.text_actions.clear();
         self.menus.reset_input();
@@ -1057,6 +1106,7 @@ impl UiSystem {
             .copied()
             .chain(self.cursor.map(|v| v.0))
             .chain(self.pointer_motion.as_ref().map(|v| v.0))
+            .chain(self.panel_window.as_ref().map(|v|v.0.owner))
             .chain(self.title.as_ref().map(|v| v.0))
             .chain(self.window_policy.as_ref().map(|v| v.0))
             .chain(self.fullscreen.as_ref().map(|v| v.0))
@@ -1129,6 +1179,12 @@ impl UiSystem {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(self.capture_scale.is_none_or(|(_, scale)| matches!(scale, 1 | 2 | 4)), "capture scale");
+        if let Some((root, title)) = &self.panel_window {
+            ensure!(!title.is_empty() && title.len() <= 256 && !title.chars().any(char::is_control), "panel window title");
+            let widget = self.clients.get(&root.owner).and_then(|widgets| widgets.get(&root.id));
+            ensure!(widget.is_some_and(|w| w.spec.visible && w.spec.modal && w.spec.parent.is_none()
+                && w.spec.kind == WidgetKind::Panel), "invalid panel window root");
+        }
         self.motions.validate(false, |owner, id| {
             self.clients
                 .get(&owner)
@@ -1166,6 +1222,11 @@ impl UiSystem {
             );
             for (id, widget) in owner {
                 let s = &widget.spec;
+                match &s.bitmap {
+                    Some(menu::MenuBitmap::Pixels(p))=>ensure!(p.len()==menu::MenuBitmap::SIDE.pow(2),"invalid control bitmap"),
+                    Some(menu::MenuBitmap::Asset(a))=>ensure!(!a.is_empty() && a.len()<=4096,"invalid control asset"),
+                    None=>{}
+                }
                 // A retained viewport can bind press/release/held separately
                 // for every control in the engine's 64-bit input namespace.
                 ensure!(s.key_events.len()<=3*64 && s.key_events.iter().all(|event|event.buttons!=0&&!event.event.is_empty()&&event.event.len()<=128),"invalid widget key events");
@@ -1379,6 +1440,24 @@ impl UiSystem {
             if !motion.finished() {
                 self.pointer_motion = Some((owner, motion, aspect_fit));
             }
+        }
+        if self.pointer_window_focused == Some(false) {
+            // The host can zero its button snapshot on deactivation. Drop
+            // capture before any release handler sees that snapshot, keeping
+            // the current dialog, menu branch and keyboard focus intact.
+            self.unfocused_buttons |= self.key_previous_down | frame.buttons_down;
+            self.input.clear_all();
+            self.pressed = None;
+            self.key_event_down.clear();
+            self.key_held_since.clear();
+            self.key_previous_down = 0;
+            self.dialogs.reset_input();
+            self.menus.cancel_press();
+            frame.buttons_pressed = 0;
+            frame.buttons_down = 0;
+        } else {
+            self.unfocused_buttons &= frame.buttons_down & !frame.buttons_pressed;
+            frame.buttons_down &= !self.unfocused_buttons;
         }
         if self.ignore_held {
             if frame.buttons_down == 0 {
@@ -1778,6 +1857,11 @@ impl UiSystem {
                 value: w.value,
             });
         }
+        if frame.buttons_pressed & (crysirror_core::service::buttons::ESCAPE
+            | crysirror_core::service::buttons::MOUSE_RIGHT) != 0
+        {
+            self.cancel_panel_window();
+        }
         let keyboard = (frame.buttons_pressed
             & (127
                 | crysirror_core::service::buttons::ESCAPE
@@ -1826,6 +1910,9 @@ impl UiSystem {
                     order,
                 ));
             }
+            if let Some(bitmap)=&s.bitmap {
+                bitmap.draw(&mut out,l.id.owner,l.id.id,l.rect,l.clip,order);
+            }
             if s.kind == WidgetKind::Toggle && w.checked {
                 let mut r = l.rect;
                 r[0] += 5.;
@@ -1870,7 +1957,7 @@ impl UiSystem {
                 r[2] = (r[2] - 2. * f32::from(s.text_inset[0])).max(1.);
                 r[3] = (r[3] - 2. * f32::from(s.text_inset[1])).max(1.);
                 let text = if s.kind == WidgetKind::TextField {
-                    if s.multiline{s.text.split('\n').skip(s.scroll_lines as usize).collect::<Vec<_>>().join("\n")}else{s.text.clone()}
+                    if s.password {edit::masked(&s.text)}else if s.multiline{s.text.split('\n').skip(s.scroll_lines as usize).collect::<Vec<_>>().join("\n")}else{s.text.clone()}
                 } else {
                     s.text.replace("{value}", &format!("{:.2}", w.value))
                 };
@@ -1909,7 +1996,11 @@ fn editable(owner: &BTreeMap<u32, Widget>, id: u32) -> bool {
     let Some(w) = owner.get(&id) else {
         return false;
     };
-    if w.spec.kind != WidgetKind::TextField || !w.spec.keyboard_focusable || w.spec.read_only {
+    w.spec.kind == WidgetKind::TextField && !w.spec.read_only && keyboard_target(owner,id)
+}
+fn keyboard_target(owner:&BTreeMap<u32,Widget>,id:u32)->bool {
+    if !owner.get(&id).is_some_and(|w| w.spec.keyboard_focusable && w.spec.kind!=WidgetKind::Label &&
+        !(w.spec.kind==WidgetKind::TextField && w.spec.read_only)) {
         return false;
     }
     let mut current = Some(id);
@@ -2051,6 +2142,7 @@ impl UiSystem {
         state.motions=self.motions.clone();
         state.motions.retain_checkpoint_scope(client,&ids);
         state.focus=self.focus.filter(|id|id.owner==client&&ids.contains(&id.id));
+        state.panel_window=self.panel_window.as_ref().filter(|(root,_)|root.owner==client&&ids.contains(&root.id)).cloned();
         state.activation_serial=self.activation_serial;
         state.validate()?;
         Ok(state)
@@ -2058,6 +2150,11 @@ impl UiSystem {
     pub(crate) fn restore_checkpoint_scope(&mut self,client:u32,roots:&[u32],saved:&Self)->Result<()> {
         let mut ids=self.checkpoint_widget_ids(client,roots)?;
         if let Some(owner)=saved.clients.get(&client){ids.extend(owner.keys());}
+        let owns_panel=self.panel_window.as_ref().is_some_and(|(root,_)|root.owner==client&&ids.contains(&root.id));
+        if owns_panel || saved.panel_window.is_some() {
+            ensure!(self.panel_window.is_none() || owns_panel, "another panel is active");
+            self.panel_window=saved.panel_window.clone();
+        }
         if let Some(owner)=self.clients.get_mut(&client){owner.retain(|id,_|!ids.contains(id));}
         if let Some(owner)=saved.clients.get(&client){self.clients.entry(client).or_default().extend(owner.clone());}
         self.motions.restore_checkpoint_scope(client,&ids,&saved.motions)?;
@@ -2074,5 +2171,36 @@ impl UiSystem {
         self.focus_suppressed.retain(|(owner,id)|*owner!=client||!ids.contains(id));
         self.activation_serial=self.activation_serial.max(saved.activation_serial);
         self.validate()
+    }
+}
+
+#[cfg(test)]
+mod panel_window_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn panel_window_tracks_modal_owner_and_coalesces_cancel() -> Result<()> {
+        let mut ui = UiSystem::default();
+        let batch: Vec<UiCommand> = serde_json::from_value(json!([
+            {"op":"put","widget":{"id":11,"kind":"panel","modal":true,"rect":[0,0,800,600]}},
+            {"op":"show_panel_window","id":11,"title":"Options"}
+        ]))?;
+        ui.apply_batch(ClientId(1), &batch)?;
+        assert!(ui.apply_batch(ClientId(2), &batch).is_err());
+        assert!(!ui.frame([800,600])?.is_empty());
+        ui.tick(InputFrame {
+            buttons_pressed: crysirror_core::service::buttons::ESCAPE,
+            ..Default::default()
+        }, [800,600])?;
+        ui.cancel_panel_window();
+        assert!(ui.drain_events(2, None).is_empty());
+        let events = ui.drain_events(1, None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "cancel");
+        assert_eq!(events[0].widget.id, 11);
+        ui.apply_batch(ClientId(1), &[UiCommand::Remove {id: 11}])?;
+        assert!(ui.panel_window.is_none());
+        Ok(())
     }
 }

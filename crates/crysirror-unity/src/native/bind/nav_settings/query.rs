@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `UnityEngine.Experimental.AI` NavMeshWorld and NavMeshQuery over the
 //! baked surfaces. A `PolygonId` packs the surface instance key (high 32
-//! bits; scene surfaces have the top bit) and the polygon index + 1. Path
-//! searches complete in `BeginFindPath` (A* over the polygon graph with the
-//! area costs); `UpdateFindPath` reports success and `GetPathResult` copies
-//! the polygon corridor. Locations walk the surface in XZ (Detour-style
-//! raycast through shared edges). Off-mesh links are not polygons here.
+//! bits; scene surfaces have the top bit) and the polygon index + 1.
+//! Queries own a bounded open list and advance across UpdateFindPath calls.
+//! Off-mesh links are not yet represented as polygons here.
+mod path;
+use path::Query;
 use super::{baked, on};
 use crate::native::{
     Engine, R, Shared, host,
@@ -15,7 +15,7 @@ use crate::native::{
 use crysirror_dotnet::clr::{Runtime, Value};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 const Q: &str = "UnityEngine.Experimental.AI.NavMeshQuery";
 const W: &str = "UnityEngine.Experimental.AI.NavMeshWorld";
@@ -26,18 +26,63 @@ const INVALID_PARAM: i32 = 8;
 const BUFFER_TOO_SMALL: i32 = 16;
 const PARTIAL: i32 = 64;
 
+// The process allocates distinct opaque tokens, but worlds, searches
+// and result buffers belong to a single Engine and die with that engine.
 #[derive(Default)]
-struct Query {
-    path: Vec<u64>,
-    status: i32,
+pub(super) struct Store {
+    world: Option<isize>,
+    handles: HashMap<isize, Query>,
 }
 
-static QUERIES: Mutex<Option<(isize, HashMap<isize, Query>)>> = Mutex::new(None);
+fn token() -> R<isize> {
+    static NEXT: AtomicIsize = AtomicIsize::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| host("NavMeshQuery handle space exhausted"))
+}
 
-fn queries<T>(f: impl FnOnce(&mut isize, &mut HashMap<isize, Query>) -> T) -> R<T> {
-    let mut g = QUERIES.lock().map_err(|_| host("NavMeshQuery lock"))?;
-    let (next, map) = g.get_or_insert_with(|| (0x4e51_0000, HashMap::new()));
-    Ok(f(next, map))
+impl Store {
+    fn world(&mut self) -> R<isize> {
+        if let Some(world) = self.world { return Ok(world); }
+        let world = token()?;
+        self.world = Some(world);
+        Ok(world)
+    }
+
+    fn create(&mut self, world: isize, limit: usize) -> R<isize> {
+        if self.world != Some(world) { return Err(host("foreign NavMeshWorld")); }
+        let h = token()?;
+        self.handles.insert(h, Query::new(limit));
+        Ok(h)
+    }
+
+    fn get(&mut self, h: isize) -> R<&mut Query> {
+        self.handles.get_mut(&h).ok_or_else(|| host("invalid NavMeshQuery handle"))
+    }
+}
+
+#[test]
+fn worlds_and_searches_are_owned_by_one_runtime() {
+    let mut a = Store::default();
+    let mut b = Store::default();
+    let world = a.world().unwrap();
+    assert_eq!(a.world().unwrap(), world);
+    assert_ne!(b.world().unwrap(), world);
+    assert!(b.create(world, 10).is_err());
+    let handle = a.create(world, 10).unwrap();
+    assert!(a.get(handle).is_ok());
+    assert!(b.get(handle).is_err());
+    a.handles.remove(&handle);
+    assert!(a.get(handle).is_err());
+}
+
+fn on_query(
+    vm: &mut Runtime, e: &Shared, names: &[&str], arity: usize,
+    f: impl Fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>> + Send + Sync + 'static,
+) {
+    on(vm, e, Q, names, arity, true, move |e, vm, a| {
+        super::data(e)?.queries.get(a[0].as_native_int()?)?;
+        f(e, vm, a)
+    });
 }
 
 fn poly_id(key: u32, index: usize) -> u64 {
@@ -83,112 +128,181 @@ fn location_value(e: &Engine, vm: &mut Runtime, id: u64, p: Vec3) -> R<Value> {
     super::super::text::make_struct(e, vm, "UnityEngine.Experimental.AI.NavMeshLocation", &[("<polygon>k__BackingField", poly), ("<position>k__BackingField", pos)])
 }
 
-/// The 32 area costs at `ptr` (all 1 when null).
-fn costs(vm: &mut Runtime, ptr: &Value) -> R<[f32; 32]> {
-    let p = ptr.as_native_int().unwrap_or(0);
-    let mut out = [1.0f32; 32];
-    if p != 0 {
-        let raw = vm.read_native(p as usize, 128)?;
-        for (i, c) in raw.chunks_exact(4).enumerate() {
-            out[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]).max(1.0);
+// A50970 and A5113C use the current project area costs if no array
+// was passed. Otherwise the filter receives exactly 32 native floats.
+fn costs(e: &Engine, vm: &mut Runtime, ptr: &Value) -> R<[f32; 32]> {
+    let p = if ptr.is_null() { 0 } else { ptr.as_native_int()? };
+    if p == 0 {
+        return Ok(super::data(e)?.path_costs(None));
+    }
+    let raw = vm.read_native(p as usize, 128)?;
+    let mut out = [0.; 32];
+    for (slot, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
+        *slot = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !slot.is_finite() || *slot < 0. {
+            return Err(host("negative or non-finite NavMeshQuery cost"));
         }
     }
     Ok(out)
 }
 
-fn layout_size(e: &Engine, vm: &mut Runtime, name: &str) -> R<usize> {
-    let ty = e.managed_type(vm, name)?;
-    vm.unmanaged_size(&ty)?.ok_or_else(|| host(format!("{name} size")))
+// A50DA4..A50DD8 copies PolygonId followed by Vector3. A50F65
+// advances by the record stride, leaving any trailing alignment untouched.
+fn location_stride(e: &Engine, vm: &mut Runtime) -> R<usize> {
+    let location = e.layouts.get(vm, "UnityEngine.Experimental.AI.NavMeshLocation")?;
+    let polygon = e.layouts.get(vm, "UnityEngine.Experimental.AI.PolygonId")?;
+    let vector = e.layouts.get(vm, "UnityEngine.Vector3")?;
+    let stride = vm.unmanaged_size(&location.ty)?.ok_or_else(|| host("managed NavMeshLocation"))?;
+    if stride < 20 || vm.unmanaged_size(&polygon.ty)? != Some(8)
+        || vm.unmanaged_size(&vector.ty)? != Some(12) {
+        return Err(host("unsupported NavMeshLocation size"));
+    }
+    for (fields, names, offsets) in [
+        (&location.fields[..], &["<polygon>k__BackingField", "<position>k__BackingField"][..], &[0, 8][..]),
+        (&polygon.fields[..], &["polyRef"][..], &[0][..]),
+        (&vector.fields[..], &["x", "y", "z"][..], &[0, 4, 8][..]),
+    ] {
+        if fields.len() != names.len() { return Err(host("unexpected NavMeshLocation fields")); }
+        for ((field, &name), &offset) in fields.iter().zip(names).zip(offsets) {
+            if vm.assembly(field.assembly)?.field(field.token)?.name != name
+                || vm.field_native_offset(field)? != Some(offset) {
+                return Err(host(format!("unsupported NavMeshLocation field {name}")));
+            }
+        }
+    }
+    Ok(stride)
+}
+
+fn element_address(base: usize, index: usize, stride: usize) -> R<usize> {
+    index.checked_mul(stride).and_then(|delta| base.checked_add(delta))
+        .ok_or_else(|| host("NavMesh array address overflow"))
+}
+
+fn native_vec3(raw: &[u8]) -> R<Vec3> {
+    let bytes: &[u8; 12] = raw.try_into().map_err(|_| host("invalid Vector3 image"))?;
+    Ok(Vec3::from_array(std::array::from_fn(|i| {
+        let k = i * 4;
+        f32::from_le_bytes([bytes[k], bytes[k+1], bytes[k+2], bytes[k+3]])
+    })))
+}
+
+// A4A69D writes the full polygon vertex count before the bounded copy.
+// A4ABE5 counts every neighbor, including those beyond the output buffers.
+fn edge_output(
+    vertices: usize, neighbors: usize, vertex_capacity: Option<usize>, neighbor_capacity: Option<usize>,
+) -> (usize, usize, i32) {
+    let v = vertex_capacity.unwrap_or(0).min(vertices);
+    let n = neighbor_capacity.unwrap_or(0).min(neighbors);
+    let truncated = (0 < v && v < vertices) || (neighbor_capacity.is_some() && n < neighbors);
+    (v, n, SUCCESS | if truncated { BUFFER_TOO_SMALL } else { 0 })
+}
+
+#[test]
+fn edge_buffers_allow_count_only_and_independent_truncation() {
+    let short = SUCCESS | BUFFER_TOO_SMALL;
+    assert_eq!(edge_output(5, 3, None, None), (0, 0, SUCCESS));
+    assert_eq!(edge_output(5, 3, Some(0), None), (0, 0, SUCCESS));
+    assert_eq!(edge_output(5, 3, Some(2), None), (2, 0, short));
+    assert_eq!(edge_output(5, 3, None, Some(1)), (0, 1, short));
+    assert_eq!(edge_output(5, 3, Some(5), Some(3)), (5, 3, SUCCESS));
+}
+
+fn map_location(
+    surfaces: &[baked::QuerySurface], p: Vec3, extents: Vec3, agent: i32, areas: u32,
+) -> (u64, Vec3) {
+    surfaces.iter()
+        .filter(|s| agent == -1 || s.agent == agent)
+        .filter_map(|s| {
+            let (i, hit) = baked::sample_in_box(&s.surface, s.position, s.rotation, p, extents, areas)?;
+            Some((poly_id(s.key, i), hit))
+        })
+        .min_by(|(_, a), (_, b)| a.priority(b, p))
+        .map(|(id, hit)| (id, hit.point))
+        // A50CCA zeroes NavMeshLocation. A230F9 only writes a point if
+        // a polygon was actually found.
+        .unwrap_or((0, Vec3::ZERO))
 }
 
 /// Move a location towards `target` along the surface.
 fn move_location(surfaces: &[baked::QuerySurface], id: u64, from: Vec3, target: Vec3, areas: u32) -> (u64, Vec3) {
-    let Some((s, i)) = resolve(surfaces, id) else { return (0, from) };
-    let (visited, end, _) = s.surface.walk(i, to_local(s, from), to_local(s, target), areas, 256);
-    let last = *visited.last().unwrap_or(&i);
+    // A50F25..A50F5D only writes the location after a successful
+    // neighborhood search with at least one visited polygon.
+    let Some((s, i)) = resolve(surfaces, id) else { return (id, from) };
+    let Some((last, end)) = s.surface.move_local(i, to_local(s, from), to_local(s, target), areas, 16)
+        else { return (id, from) };
     (poly_id(s.key, last), to_world(s, end))
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    on(vm, e, W, &["GetDefaultWorld_Injected"], 1, true, |e, vm, a| {
-        let v = super::super::text::make_struct(e, vm, W, &[("world", Value::NativeInt(0x4e57_0001))])?;
+    on(vm, e, W, &["GetDefaultWorld_Injected", "GetDefaultWorldExp_Injected"], 1, true, |e, vm, a| {
+        let world = super::data(e)?.queries.world()?;
+        let v = super::super::text::make_struct(e, vm, W, &[("world", Value::NativeInt(world))])?;
         put(vm, &a[0], v)?;
         Ok(None)
     });
     // Queries run synchronously: dependencies have nothing to wait for.
-    on(vm, e, W, &["AddDependencyInternal_Injected"], 2, true, |_, _, _| Ok(None));
+    on(vm, e, W, &["AddDependencyInternal_Injected", "AddDependencyInternalExp_Injected"], 2, true, |_, _, _| Ok(None));
 
-    on(vm, e, Q, &["Create_Injected"], 2, true, |_, _, _| {
-        let h = queries(|next, map| {
-            *next += 16;
-            map.insert(*next, Query::default());
-            *next
-        })?;
+    on(vm, e, Q, &["Create_Injected", "CreateExp_Injected"], 2, true, |e, vm, a| {
+        let value = crate::native::math::deref(vm, &a[0])?;
+        let world = get_field(vm, &value, "world")?.as_native_int()?;
+        let limit = usize::try_from(a[1].as_i32()?).map_err(|_| host("negative query node pool"))?;
+        let h = super::data(e)?.queries.create(world, limit)?;
         Ok(Some(Value::NativeInt(h)))
     });
-    on(vm, e, Q, &["Destroy"], 1, true, |_, _, a| {
+    on(vm, e, Q, &["Destroy", "DestroyExp"], 1, true, |e, _, a| {
         let h = a[0].as_native_int()?;
-        queries(|_, map| map.remove(&h))?;
+        super::data(e)?.queries.handles.remove(&h);
         Ok(None)
     });
-    on(vm, e, Q, &["BeginFindPath_Injected"], 5, true, |e, vm, a| {
+    on(vm, e, Q, &["BeginFindPath_Injected", "BeginFindPathExp_Injected"], 5, true, |e, vm, a| {
         let h = a[0].as_native_int()?;
-        let (start, from) = location_arg(e, vm, &a[1])?;
-        let (end, to) = location_arg(e, vm, &a[2])?;
+        let start = location_arg(e, vm, &a[1])?;
+        let end = location_arg(e, vm, &a[2])?;
         let areas = a[3].as_i32()? as u32;
-        let costs = costs(vm, &a[4])?;
+        let costs = costs(e, vm, &a[4])?;
         let surfaces = baked::query_surfaces(e)?;
-        let status = match (resolve(&surfaces, start), resolve(&surfaces, end)) {
-            (Some((s, i)), Some((s2, j))) if s.key == s2.key => {
-                let (path, complete) = s.surface.corridor(i, to_local(s, from), j, to_local(s, to), areas, &costs);
-                let path: Vec<u64> = path.into_iter().map(|p| poly_id(s.key, p)).collect();
-                let status = SUCCESS | if complete { 0 } else { PARTIAL };
-                queries(|_, map| map.insert(h, Query { path, status }))?;
-                IN_PROGRESS
-            }
-            _ => {
-                queries(|_, map| map.insert(h, Query { path: Vec::new(), status: FAILURE | INVALID_PARAM }))?;
-                FAILURE | INVALID_PARAM
-            }
-        };
+        let status = super::data(e)?.queries.get(h)?.begin(&surfaces, start, end, areas, costs);
         Ok(Some(Value::I32(status)))
     });
-    on(vm, e, Q, &["UpdateFindPath"], 3, true, |_, vm, a| {
+    on(vm, e, Q, &["UpdateFindPath", "UpdateFindPathExp"], 3, true, |e, vm, a| {
         let h = a[0].as_native_int()?;
-        let (status, n) = queries(|_, map| map.get(&h).map_or((FAILURE | INVALID_PARAM, 0), |q| (q.status, q.path.len())))?;
-        put(vm, &a[2], Value::I32(n as i32))?;
+        let surfaces = baked::query_surfaces(e)?;
+        let (status, count) = super::data(e)?.queries.get(h)?.update(&surfaces, a[1].as_i32()?);
+        put(vm, &a[2], Value::I32(count))?;
         Ok(Some(Value::I32(status)))
     });
-    on(vm, e, Q, &["EndFindPath"], 2, true, |_, vm, a| {
+    on(vm, e, Q, &["EndFindPath", "EndFindPathExp"], 2, true, |e, vm, a| {
         let h = a[0].as_native_int()?;
-        let (status, n) = queries(|_, map| map.get(&h).map_or((FAILURE | INVALID_PARAM, 0), |q| (q.status, q.path.len())))?;
-        put(vm, &a[1], Value::I32(n as i32))?;
+        let (status, count) = super::data(e)?.queries.get(h)?.end();
+        put(vm, &a[1], Value::I32(count))?;
         Ok(Some(Value::I32(status)))
     });
-    on(vm, e, Q, &["GetPathResult"], 3, true, |_, vm, a| {
+    on(vm, e, Q, &["GetPathResult", "GetPathResultExp"], 3, true, |e, vm, a| {
         let h = a[0].as_native_int()?;
-        let (ptr, max) = (a[1].as_native_int()? as usize, a[2].as_i32()?.max(0) as usize);
-        let path = queries(|_, map| map.get(&h).map(|q| q.path.clone()).unwrap_or_default())?;
-        let n = path.len().min(max);
-        let bytes: Vec<u8> = path[..n].iter().flat_map(|p| p.to_le_bytes()).collect();
-        vm.write_native(ptr, &bytes)?;
-        Ok(Some(Value::I32(n as i32)))
+        let max = a[2].as_i32()?.max(0) as usize;
+        let path = super::data(e)?.queries.get(h)?.take(max);
+        if !path.is_empty() {
+            let bytes: Vec<u8> = path.iter().flat_map(|p| p.to_le_bytes()).collect();
+            vm.write_native(a[1].as_native_int()? as usize, &bytes)?;
+        }
+        Ok(Some(Value::I32(path.len() as i32)))
     });
-    on(vm, e, Q, &["IsValidPolygon_Injected"], 2, true, |e, vm, a| {
+    on_query(vm, e, &["IsValidPolygon_Injected", "IsValidPolygonExp_Injected"], 2, |e, vm, a| {
         let id = polygon_arg(vm, &a[1])?;
         Ok(boolean(resolve(&baked::query_surfaces(e)?, id).is_some()))
     });
-    on(vm, e, Q, &["GetAgentTypeIdForPolygon_Injected"], 2, true, |e, vm, a| {
+    on_query(vm, e, &["GetAgentTypeIdForPolygon_Injected", "GetAgentTypeIdForPolygonExp_Injected"], 2, |e, vm, a| {
         let id = polygon_arg(vm, &a[1])?;
         Ok(Some(Value::I32(resolve(&baked::query_surfaces(e)?, id).map_or(-1, |(s, _)| s.agent))))
     });
-    on(vm, e, Q, &["IsPositionInPolygon_Injected"], 3, true, |e, vm, a| {
+    on_query(vm, e, &["IsPositionInPolygon_Injected", "IsPositionInPolygonExp_Injected"], 3, |e, vm, a| {
         let p = e.layouts.vec3(vm, &a[1])?;
         let id = polygon_arg(vm, &a[2])?;
         let surfaces = baked::query_surfaces(e)?;
         Ok(boolean(resolve(&surfaces, id).is_some_and(|(s, i)| s.surface.inside_poly(i, to_local(s, p)))))
     });
-    on(vm, e, Q, &["GetClosestPointOnPoly_Injected"], 4, true, |e, vm, a| {
+    on_query(vm, e, &["GetClosestPointOnPoly_Injected", "GetClosestPointOnPolyExp_Injected"], 4, |e, vm, a| {
         let id = polygon_arg(vm, &a[1])?;
         let p = e.layouts.vec3(vm, &a[2])?;
         let surfaces = baked::query_surfaces(e)?;
@@ -197,25 +311,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[3], out)?;
         Ok(Some(Value::I32(if hit.is_some() { SUCCESS } else { FAILURE | INVALID_PARAM })))
     });
-    on(vm, e, Q, &["MapLocation_Injected"], 6, true, |e, vm, a| {
+    on_query(vm, e, &["MapLocation_Injected", "MapLocationExp_Injected"], 6, |e, vm, a| {
         let (p, extents) = (e.layouts.vec3(vm, &a[1])?, e.layouts.vec3(vm, &a[2])?);
         let (agent, areas) = (a[3].as_i32()?, a[4].as_i32()? as u32);
         let surfaces = baked::query_surfaces(e)?;
-        let best = surfaces
-            .iter()
-            .filter(|s| s.agent == agent)
-            .filter_map(|s| {
-                let local = to_local(s, p);
-                let (i, q) = s.surface.locate(local, extents.abs(), areas)?;
-                Some((poly_id(s.key, i), to_world(s, q)))
-            })
-            .min_by(|x, y| x.1.distance_squared(p).total_cmp(&y.1.distance_squared(p)));
-        let (id, q) = best.unwrap_or((0, p));
+        let (id, q) = map_location(&surfaces, p, extents, agent, areas);
         let v = location_value(e, vm, id, q)?;
         put(vm, &a[5], v)?;
         Ok(None)
     });
-    on(vm, e, Q, &["MoveLocation_Injected"], 5, true, |e, vm, a| {
+    on_query(vm, e, &["MoveLocation_Injected", "MoveLocationExp_Injected"], 5, |e, vm, a| {
         let (id, from) = location_arg(e, vm, &a[1])?;
         let target = e.layouts.vec3(vm, &a[2])?;
         let areas = a[3].as_i32()? as u32;
@@ -224,32 +329,34 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[4], v)?;
         Ok(None)
     });
-    for (name, same_area) in [("MoveLocations", false), ("MoveLocationsInSameAreas", true)] {
-        on(vm, e, Q, &[name], 5, true, move |e, vm, a| {
+    for (name, same_area) in [("MoveLocations", false), ("MoveLocationsInSameAreas", true), ("MoveLocationsExp", false), ("MoveLocationsInSameAreasExp", true)] {
+        on_query(vm, e, &[name], 5, move |e, vm, a| {
             let (locations, targets) = (a[1].as_native_int()? as usize, a[2].as_native_int()? as usize);
             let (masks, count, area) = if same_area { (0usize, a[3].as_i32()?.max(0) as usize, a[4].as_i32()? as u32) } else { (a[3].as_native_int()? as usize, a[4].as_i32()?.max(0) as usize, 0) };
-            let stride = layout_size(e, vm, "UnityEngine.Experimental.AI.NavMeshLocation")?;
+            let stride = location_stride(e, vm)?;
             let surfaces = baked::query_surfaces(e)?;
             for k in 0..count {
-                let raw = vm.read_native(locations + k * stride, 20)?;
-                let id = u64::from_le_bytes(raw[..8].try_into().unwrap_or_default());
-                let f = |o: usize| f32::from_le_bytes(raw[o..o + 4].try_into().unwrap_or_default());
-                let from = Vec3::new(f(8), f(12), f(16));
-                let t = vm.read_native(targets + k * 12, 12)?;
-                let g = |o: usize| f32::from_le_bytes(t[o..o + 4].try_into().unwrap_or_default());
-                let target = Vec3::new(g(0), g(4), g(8));
-                let areas = if same_area { area } else { i32::from_le_bytes(vm.read_native(masks + k * 4, 4)?[..4].try_into().unwrap_or_default()) as u32 };
+                let at = element_address(locations, k, stride)?;
+                let raw = vm.read_native(at, 20)?;
+                let id = u64::from_le_bytes(raw[..8].try_into().map_err(|_| host("invalid PolygonId image"))?);
+                let from = native_vec3(&raw[8..])?;
+                let target = native_vec3(&vm.read_native(element_address(targets, k, 12)?, 12)?)?;
+                let areas = if same_area { area } else {
+                    let bits = vm.read_native(element_address(masks, k, 4)?, 4)?;
+                    u32::from_le_bytes(bits.try_into().map_err(|_| host("invalid NavMesh area mask"))?)
+                };
                 let (poly, p) = move_location(&surfaces, id, from, target, areas);
+                if poly == id && p == from { continue; }
                 let mut out = poly.to_le_bytes().to_vec();
                 for c in p.to_array() {
                     out.extend(c.to_le_bytes());
                 }
-                vm.write_native(locations + k * stride, &out)?;
+                vm.write_native(at, &out)?;
             }
             Ok(None)
         });
     }
-    on(vm, e, Q, &["GetPortalPoints_Injected"], 5, true, |e, vm, a| {
+    on_query(vm, e, &["GetPortalPoints_Injected", "GetPortalPointsExp_Injected"], 5, |e, vm, a| {
         let (id, next) = (polygon_arg(vm, &a[1])?, polygon_arg(vm, &a[2])?);
         let surfaces = baked::query_surfaces(e)?;
         let portal = match (resolve(&surfaces, id), resolve(&surfaces, next)) {
@@ -262,8 +369,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         put(vm, &a[4], rv)?;
         Ok(boolean(portal.is_some()))
     });
-    for (name, inverse) in [("PolygonLocalToWorldMatrix_Injected", false), ("PolygonWorldToLocalMatrix_Injected", true)] {
-        on(vm, e, Q, &[name], 3, true, move |e, vm, a| {
+    for (name, inverse) in [("PolygonLocalToWorldMatrix_Injected", false), ("PolygonWorldToLocalMatrix_Injected", true), ("PolygonLocalToWorldMatrixExp_Injected", false), ("PolygonWorldToLocalMatrixExp_Injected", true)] {
+        on_query(vm, e, &[name], 3, move |e, vm, a| {
             let id = polygon_arg(vm, &a[1])?;
             let surfaces = baked::query_surfaces(e)?;
             let m = resolve(&surfaces, id).map_or(Mat4::IDENTITY, |(s, _)| Mat4::from_rotation_translation(s.rotation, s.position));
@@ -274,59 +381,73 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         });
     }
     // Every polygon here is ground (off-mesh links are not polygons).
-    on(vm, e, Q, &["GetPolygonType_Injected"], 2, true, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, Q, &["Raycast_Injected"], 9, true, |e, vm, a| {
+    on_query(vm, e, &["GetPolygonType_Injected", "GetPolygonTypeExp_Injected"], 2, |_, _, _| Ok(Some(Value::I32(0))));
+    on_query(vm, e, &["Raycast_Injected", "RaycastExp_Injected"], 9, |e, vm, a| {
         let (id, from) = location_arg(e, vm, &a[1])?;
         let target = e.layouts.vec3(vm, &a[2])?;
         let areas = a[3].as_i32()? as u32;
-        let (path_ptr, max) = (a[6].as_native_int().unwrap_or(0) as usize, a[8].as_i32()?.max(0) as usize);
+        let costs = costs(e, vm, &a[4])?;
+        let path_ptr = if a[6].is_null() { 0 } else { a[6].as_native_int()? as usize };
+        let max = a[8].as_i32()?.max(0) as usize;
         let surfaces = baked::query_surfaces(e)?;
-        let Some((s, i)) = resolve(&surfaces, id) else {
-            put(vm, &a[7], Value::I32(0))?;
-            return Ok(Some(Value::I32(FAILURE | INVALID_PARAM)));
-        };
-        let (visited, end, wall) = s.surface.walk(i, to_local(s, from), to_local(s, target), areas, 4096);
-        let end = to_world(s, end);
-        let normal = wall.map_or(Vec3::ZERO, |n| s.rotation * n);
-        let mask = s.surface.poly_area(*visited.last().unwrap_or(&i)).unwrap_or(1) as i32;
-        let point = e.layouts.new_vec3(vm, end)?;
+        let result = resolve(&surfaces, id).and_then(|(s, i)| {
+            let (visited, end, wall, mask, distance) = s.surface.weighted_ray(
+                i, to_local(s, from), to_local(s, target), areas, &costs,
+            )?;
+            Some((s, visited, end, wall, mask, distance))
+        });
+        let (position, normal, distance, mask, blocked, status) =
+            if let Some((s, visited, end, wall, mask, distance)) = result {
+                // A29DE0 truncates the polygon list, but still traverses the
+                // whole segment to obtain its cost and stopping position.
+                let written = if path_ptr == 0 { 0 } else { max.min(visited.len()) };
+                if written > 0 {
+                    let bytes: Vec<u8> = visited[..written].iter()
+                        .flat_map(|&p| poly_id(s.key, p).to_le_bytes()).collect();
+                    vm.write_native(path_ptr, &bytes)?;
+                }
+                put(vm, &a[7], Value::I32(written as i32))?;
+                let status = SUCCESS | if written < visited.len() { BUFFER_TOO_SMALL } else { 0 };
+                (to_world(s, end), wall.map_or(Vec3::ZERO, |n| s.rotation * n),
+                    distance, mask, wall.is_some(), status)
+            } else {
+                // A511C2 checks the start mask before calling the traversal.
+                // A51302 resets NavMeshHit but leaves the path count alone.
+                (Vec3::splat(f32::INFINITY), Vec3::ZERO, f32::INFINITY, 0, false, FAILURE | INVALID_PARAM)
+            };
+        let point = e.layouts.new_vec3(vm, position)?;
         let n = e.layouts.new_vec3(vm, normal)?;
-        let hit = super::super::text::make_struct(e, vm, "UnityEngine.AI.NavMeshHit", &[("m_Position", point), ("m_Normal", n), ("m_Distance", Value::F32(from.distance(end))), ("m_Mask", Value::I32(mask)), ("m_Hit", Value::I32(i32::from(wall.is_some())))])?;
-        put(vm, &a[5], hit)?;
-        let ids: Vec<u64> = visited.iter().map(|&p| poly_id(s.key, p)).collect();
-        let written = if path_ptr != 0 { ids.len().min(max) } else { 0 };
-        if written > 0 {
-            let bytes: Vec<u8> = ids[..written].iter().flat_map(|p| p.to_le_bytes()).collect();
-            vm.write_native(path_ptr, &bytes)?;
-        }
-        put(vm, &a[7], Value::I32(written as i32))?;
-        let mut status = SUCCESS;
-        if path_ptr != 0 && ids.len() > max {
-            status |= BUFFER_TOO_SMALL;
-        }
+        super::super::extras::put_fields(vm, &a[5], &[
+            ("m_Position", point),
+            ("m_Normal", n),
+            ("m_Distance", Value::F32(distance)),
+            ("m_Mask", Value::I32(mask as i32)),
+            ("m_Hit", Value::I32(i32::from(blocked))),
+        ])?;
         Ok(Some(Value::I32(status)))
     });
-    on(vm, e, Q, &["GetEdgesAndNeighbors_Injected"], 9, true, |e, vm, a| {
+    on_query(vm, e, &["GetEdgesAndNeighbors_Injected", "GetEdgesAndNeighborsExp_Injected"], 9, |e, vm, a| {
         let id = polygon_arg(vm, &a[1])?;
         let (max_verts, max_nei) = (a[2].as_i32()?.max(0) as usize, a[3].as_i32()?.max(0) as usize);
-        let (verts, neighbors, edges) = (a[4].as_native_int().unwrap_or(0) as usize, a[5].as_native_int().unwrap_or(0) as usize, a[6].as_native_int().unwrap_or(0) as usize);
+        let pointer = |v: &Value| -> R<usize> {
+            Ok(if v.is_null() { 0 } else { v.as_native_int()? as usize })
+        };
+        let (verts, neighbors, edges) = (pointer(&a[4])?, pointer(&a[5])?, pointer(&a[6])?);
         let surfaces = baked::query_surfaces(e)?;
         let Some((s, i)) = resolve(&surfaces, id) else {
-            put(vm, &a[7], Value::I32(0))?;
-            put(vm, &a[8], Value::I32(0))?;
+            // A4A621 returns before touching either output count.
             return Ok(Some(Value::I32(FAILURE | INVALID_PARAM)));
         };
-        let outline: Vec<Vec3> = s.surface.poly_outline(i).unwrap_or_default().iter().map(|&p| to_world(s, p)).collect();
-        let local = s.surface.poly_outline(i).unwrap_or_default().to_vec();
-        let exits = s.surface.poly_exits(i).unwrap_or_default().to_vec();
-        let mut status = SUCCESS;
-        if verts != 0 {
-            let n = outline.len().min(max_verts);
-            let bytes: Vec<u8> = outline[..n].iter().flat_map(|v| v.to_array()).flat_map(f32::to_le_bytes).collect();
+        let local = s.surface.poly_outline(i).ok_or_else(|| host("NavMesh polygon lost its outline"))?;
+        let exits = s.surface.poly_exits(i).ok_or_else(|| host("NavMesh polygon lost its portals"))?;
+        let (nv, nn, status) = edge_output(
+            local.len(), exits.len(), (verts != 0).then_some(max_verts),
+            (neighbors != 0 || edges != 0).then_some(max_nei),
+        );
+        if nv > 0 {
+            let bytes: Vec<u8> = local[..nv].iter().flat_map(|&p| to_world(s, p).to_array())
+                .flat_map(f32::to_le_bytes).collect();
             vm.write_native(verts, &bytes)?;
-            if outline.len() > max_verts {
-                status |= BUFFER_TOO_SMALL;
-            }
         }
         // Each neighbor with the outline edge its portal lies on.
         let edge_of = |l: Vec3, r: Vec3| -> u8 {
@@ -344,20 +465,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 })
                 .unwrap_or(0) as u8
         };
-        let nn = exits.len().min(max_nei);
-        if neighbors != 0 {
+        if neighbors != 0 && nn > 0 {
             let bytes: Vec<u8> = exits[..nn].iter().flat_map(|&(j, _, _)| poly_id(s.key, j).to_le_bytes()).collect();
             vm.write_native(neighbors, &bytes)?;
         }
-        if edges != 0 {
+        if edges != 0 && nn > 0 {
             let bytes: Vec<u8> = exits[..nn].iter().map(|&(_, l, r)| edge_of(l, r)).collect();
             vm.write_native(edges, &bytes)?;
         }
-        if exits.len() > max_nei && neighbors != 0 {
-            status |= BUFFER_TOO_SMALL;
-        }
-        put(vm, &a[7], Value::I32(outline.len().min(max_verts) as i32))?;
-        put(vm, &a[8], Value::I32(nn as i32))?;
+        put(vm, &a[7], Value::I32(local.len() as i32))?;
+        put(vm, &a[8], Value::I32(exits.len() as i32))?;
         Ok(Some(Value::I32(status)))
     });
 }

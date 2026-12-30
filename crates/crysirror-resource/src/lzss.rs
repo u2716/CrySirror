@@ -214,7 +214,27 @@ fn encode_bytewise(
     }
     check_cancel()
 }
+/// Decode exactly `size` bytes and return the number of input bytes consumed.
+/// Containers with padding after the final token must validate it separately.
+pub fn decompress_prefix_12_4(input: &[u8], size: usize) -> Result<(Vec<u8>, usize)> {
+    bytewise_prefix(input, size, &LzssParams::default(), true)
+}
+
 fn bytewise(input: &[u8], size: usize, p: &LzssParams, strict: bool) -> Result<Vec<u8>> {
+    let (out, used) = bytewise_prefix(input, size, p, strict)?;
+    ensure!(
+        !strict || used == input.len(),
+        "trailing data in LZSS stream"
+    );
+    Ok(out)
+}
+
+fn bytewise_prefix(
+    input: &[u8],
+    size: usize,
+    p: &LzssParams,
+    strict: bool,
+) -> Result<(Vec<u8>, usize)> {
     let mut dict = [0u8; 0x1000];
     let ring_mask = (1 << p.position_bits) - 1;
     let length_mask = (1 << p.size_bits) - 1;
@@ -262,11 +282,7 @@ fn bytewise(input: &[u8], size: usize, p: &LzssParams, strict: bool) -> Result<V
         }
     }
     ensure!(!strict || at == size, "truncated LZSS stream");
-    ensure!(
-        !strict || ptr == input.len(),
-        "trailing data in LZSS stream"
-    );
-    Ok(out)
+    Ok((out, ptr))
 }
 fn bitwise(input: &[u8], size: usize, p: &LzssParams) -> Result<Vec<u8>> {
     ensure!(
@@ -347,6 +363,17 @@ impl ByteTransform for Lzss {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_output_allows_container_to_check_residual_bytes() {
+        let input = b"\x07abc\x12\x34";
+        let (out, used) = decompress_prefix_12_4(input, 3).unwrap();
+        assert_eq!(out, b"abc");
+        assert_eq!(used, 4);
+        assert!(decompress_exact_12_4(input, 3).is_err());
+        assert!(decompress_prefix_12_4(&input[..3], 3).is_err());
+        assert!(decompress_prefix_12_4(&[0, 0, 15], 3).is_err());
+    }
 
     #[test]
     fn bytewise_encoder_handles_initial_history_overlap_wrap_and_inverted_lengths() {

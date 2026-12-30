@@ -2,37 +2,17 @@
 //! The remaining core UnityEngine internal calls of the 2017.4–2019.4 Mono
 //! players: legacy and version-specific forms of Application, Object,
 //! GameObject, Component, Transform, Matrix4x4, Quaternion, Random, Screen,
-//! Time and QualitySettings.
+//! and Time.
 //!
 //! Web-player, licence and mobile-only queries report the Windows standalone
 //! player's values (no web player, no orientation sensor, no notch). State
-//! that only the editor or a device would consume (build tags, rotation
-//! orders, orientation flags) is kept so scripts read back what they set.
+//! is isolated per player. Build tags and display orientation flags come
+//! from the corresponding serialized settings objects.
 use super::*;
 use crate::native::math::{bool_arg, boolean, f32_arg, put};
 use glam::{EulerRot, Mat4, Quat, Vec3, Vec4};
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-#[derive(Default)]
-struct State {
-    build_tags: Vec<String>,
-    /// StackTraceLogType by LogType (Error, Assert, Warning, Log, Exception).
-    stack_trace: HashMap<i32, i32>,
-    orientations: HashMap<i32, bool>,
-    brightness: Option<f32>,
-    max_particle_delta: Option<f32>,
-    rotation_orders: HashMap<i32, i32>,
-    hierarchy_capacity: HashMap<i32, i32>,
-}
-
-fn state() -> R<std::sync::MutexGuard<'static, State>> {
-    static STATE: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
-    STATE.get_or_init(Default::default).lock().map_err(|_| host("core state lock"))
-}
-
-/// `StackTraceLogType.ScriptOnly`, the player default for every log type.
-const SCRIPT_ONLY: i32 = 1;
+mod player_state;
+pub(in crate::native::bind) use player_state::log_trace_enabled;
 
 /// Unity's RotationOrder (OrderXYZ … OrderZYX) names the axis applied first;
 /// glam's EulerRot names the outermost factor first.
@@ -173,57 +153,28 @@ fn rotate_local(e: &Engine, vm: &mut Runtime, this: &Value, axis: &Value, angle:
     Ok(None)
 }
 
-/// Transforms in the hierarchy rooted at `tr`'s root.
-fn hierarchy_count(e: &Engine, tr: i32) -> R<i32> {
-    let w = e.world()?;
-    let mut root = tr;
-    while let Some(p) = w.tr(root)?.parent {
-        root = p;
-    }
-    let go = w.tr(root)?.go;
-    Ok(w.hierarchy(go).len() as i32)
-}
+#[cfg(test)]
+mod transform_tests;
+#[cfg(test)]
+mod persistence_tests;
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // ---- Application ----
     const A: &str = "UnityEngine.Application";
-    on(vm, e, A, &["GetBuildTags"], 0, true, |e, vm, _| {
-        let tags = state()?.build_tags.clone();
-        let _ = e;
-        Ok(Some(crate::player_bindings::string_array(vm, tags.into_iter())?))
-    });
-    on(vm, e, A, &["SetBuildTags"], 1, true, |_, vm, a| {
-        let tags = if a[0].is_null() { Vec::new() } else { vm.array_values(&a[0])? };
-        let tags = tags.iter().filter(|v| !v.is_null()).map(|v| text(vm, v)).collect::<R<Vec<_>>>()?;
-        state()?.build_tags = tags;
-        Ok(None)
-    });
-    on(vm, e, A, &["GetStackTraceLogType"], 1, true, |_, _, a| {
-        Ok(Some(Value::I32(*state()?.stack_trace.get(&a[0].as_i32()?).unwrap_or(&SCRIPT_ONLY))))
-    });
-    on(vm, e, A, &["SetStackTraceLogType"], 2, true, |_, _, a| {
-        state()?.stack_trace.insert(a[0].as_i32()?, a[1].as_i32()?);
-        Ok(None)
-    });
-    // The pre-5.x global form applies to every log type.
-    on(vm, e, A, &["get_stackTraceLogType"], 0, true, |_, _, _| {
-        Ok(Some(Value::I32(*state()?.stack_trace.get(&3).unwrap_or(&SCRIPT_ONLY))))
-    });
-    on(vm, e, A, &["set_stackTraceLogType"], 1, true, |_, _, a| {
-        let v = a[0].as_i32()?;
-        let mut s = state()?;
-        for t in 0..5 {
-            s.stack_trace.insert(t, v);
-        }
-        Ok(None)
-    });
+    player_state::install(vm, e);
     // Standalone players contain every level: streaming is complete.
     on(vm, e, A, &["GetStreamProgressForLevel", "GetStreamProgressForLevelByName"], 1, true, |_, _, _| Ok(Some(Value::F32(1.0))));
     // The player command line is the executable alone (no -arguments).
     on(vm, e, A, &["HasARGV"], 1, true, |_, _, _| Ok(boolean(false)));
     on(vm, e, A, &["GetValueForARGV"], 1, true, |e, vm, _| e.string(vm, ""));
     // Webcam/microphone authorization is a web/iOS concept; desktop grants it.
-    on(vm, e, A, &["HasUserAuthorization"], 1, true, |_, _, _| Ok(boolean(true)));
+    on(vm, e, A, &["HasUserAuthorization"], 1, true, |e, _, a| {
+        if matches!(e.unity_version.split('.').next(), Some("3" | "4" | "5")) {
+            let mask = a[0].as_i32()?;
+            return Ok(boolean(crate::native::bind::devices::state(e)?.granted & mask == mask));
+        }
+        Ok(boolean(true))
+    });
     on(vm, e, A, &["Internal_ExternalCall"], 1, true, |_, _, _| Ok(None));
     on(vm, e, A, &["IsPlaying"], 1, true, |_, _, _| Ok(boolean(true)));
     on(vm, e, A, &["DontDestroyOnLoad"], 1, true, |e, _, a| dont_destroy(e, &a[0]));
@@ -244,17 +195,40 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     // Scripts run on the one VM thread.
     on(vm, e, O, &["CurrentThreadIsMainThread"], 0, true, |_, _, _| Ok(boolean(true)));
     on(vm, e, O, &["IsPersistent"], 1, true, |e, _, a| {
+        if a[0].is_null() {
+            return Err(crysirror_dotnet::clr::Error::Managed {
+                type_name: "System.ArgumentNullException".into(),
+                message: "obj".into(),
+                stack_trace: Vec::new(),
+            });
+        }
         let w = e.world()?;
-        Ok(boolean(w.try_id(&a[0]).and_then(|i| w.obj(i).ok()).is_some_and(|o| matches!(o.kind, Kind::Asset(_)))))
+        Ok(boolean(w.is_persistent(w.id(&a[0])?)?))
     });
-    on(vm, e, O, &["ForceLoadFromInstanceID"], 1, true, |e, _, a| Ok(Some(e.world()?.wrapper_opt(Some(a[0].as_i32()?)))));
+    on(vm, e, O, &["ForceLoadFromInstanceID"], 1, true, |e, vm, a| {
+        let instance = super::super::entity_ids::decode(vm, &a[0])?;
+        let source = {
+            let w = e.world()?;
+            if let Some(id) = w.generation_from_instance_id(instance) {
+                return Ok(Some(w.wrapper(id)?));
+            }
+            w.retained_resource(instance)
+        };
+        // Resource restoration can invoke scripts and publish a new generation.
+        // Never keep the registry lock or a retired wrapper across it.
+        if let Some(source) = source {
+            loader::load(e, vm, source)?;
+        }
+        let w = e.world()?;
+        Ok(Some(w.wrapper_opt(w.generation_from_instance_id(instance))))
+    });
     on(vm, e, O, &["ToString"], 1, true, |e, vm, a| {
         if a[0].is_null() {
             return e.string(vm, "null");
         }
         let (n, ty) = {
             let w = e.world()?;
-            let o = w.obj(id(e, &a[0])?)?;
+            let o = w.obj(w.id(&a[0])?)?;
             (o.name.clone(), o.ty.clone())
         };
         let t = vm.type_name(&ty)?;
@@ -322,11 +296,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, T, &["SetLocalEulerHint_Injected"], 1, false, |_, _, _| Ok(None));
     on(vm, e, T, &["GetRotationOrderInternal"], 0, false, |e, _, a| {
         let tr = id(e, &a[0])?;
-        Ok(Some(Value::I32(*state()?.rotation_orders.get(&tr).unwrap_or(&4))))
+        Ok(Some(Value::I32(e.world()?.rotation_order(tr)?)))
     });
     on(vm, e, T, &["SetRotationOrderInternal"], 1, false, |e, _, a| {
         let tr = id(e, &a[0])?;
-        state()?.rotation_orders.insert(tr, a[1].as_i32()?);
+        e.world()?.set_rotation_order(tr, a[1].as_i32()?)?;
         Ok(None)
     });
     on(vm, e, T, &["IsNonUniformScaleTransform"], 0, false, |e, _, a| {
@@ -340,18 +314,19 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         e.world()?.mark_changed(tr);
         Ok(None)
     });
-    on(vm, e, T, &["get_hierarchyCount", "internal_getHierarchyCount"], 0, false, |e, _, a| {
+    on(vm, e, T, &["get_hierarchyCount", "internal_getHierarchyCount"], 0, false, |e, vm, a| {
         let tr = id(e, &a[0])?;
-        Ok(Some(Value::I32(hierarchy_count(e, tr)?)))
+        let (count, _) = e.world()?.hierarchy_storage(tr, None, vm.resource_limits().max_native_allocation_bytes)?;
+        Ok(Some(Value::I32(count)))
     });
-    on(vm, e, T, &["get_hierarchyCapacity", "internal_getHierarchyCapacity"], 0, false, |e, _, a| {
+    on(vm, e, T, &["get_hierarchyCapacity", "internal_getHierarchyCapacity"], 0, false, |e, vm, a| {
         let tr = id(e, &a[0])?;
-        let count = hierarchy_count(e, tr)?;
-        Ok(Some(Value::I32(state()?.hierarchy_capacity.get(&tr).copied().unwrap_or(count).max(count))))
+        let (_, capacity) = e.world()?.hierarchy_storage(tr, None, vm.resource_limits().max_native_allocation_bytes)?;
+        Ok(Some(Value::I32(capacity)))
     });
-    on(vm, e, T, &["set_hierarchyCapacity", "internal_setHierarchyCapacity"], 1, false, |e, _, a| {
+    on(vm, e, T, &["set_hierarchyCapacity", "internal_setHierarchyCapacity"], 1, false, |e, vm, a| {
         let tr = id(e, &a[0])?;
-        state()?.hierarchy_capacity.insert(tr, a[1].as_i32()?);
+        e.world()?.hierarchy_storage(tr, Some(a[1].as_i32()?), vm.resource_limits().max_native_allocation_bytes)?;
         Ok(None)
     });
 
@@ -425,16 +400,6 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 
     // ---- Screen: no orientation sensor, cut-out or brightness control ----
     const S: &str = "UnityEngine.Screen";
-    on(vm, e, S, &["IsOrientationEnabled"], 1, true, |_, _, a| Ok(boolean(*state()?.orientations.get(&a[0].as_i32()?).unwrap_or(&true))));
-    on(vm, e, S, &["SetOrientationEnabled"], 2, true, |_, _, a| {
-        state()?.orientations.insert(a[0].as_i32()?, bool_arg(&a[1])?);
-        Ok(None)
-    });
-    on(vm, e, S, &["get_brightness"], 0, true, |_, _, _| Ok(Some(Value::F32(state()?.brightness.unwrap_or(1.0)))));
-    on(vm, e, S, &["set_brightness"], 1, true, |_, _, a| {
-        state()?.brightness = Some(f32_arg(&a[0])?.clamp(0.0, 1.0));
-        Ok(None)
-    });
     on(vm, e, S, &["get_cutouts"], 0, true, |e, vm, _| {
         let ty = e.managed_type(vm, "UnityEngine.Rect")?;
         Ok(Some(Value::Object(vm.new_array(ty, Vec::new())?)))
@@ -447,16 +412,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
 
     // ---- Time ----
     const TI: &str = "UnityEngine.Time";
-    on(vm, e, TI, &["get_maximumParticleDeltaTime"], 0, true, |_, _, _| Ok(Some(Value::F32(state()?.max_particle_delta.unwrap_or(0.03)))));
-    on(vm, e, TI, &["set_maximumParticleDeltaTime"], 1, true, |_, _, a| {
-        state()?.max_particle_delta = Some(f32_arg(&a[0])?);
+    on(vm, e, TI, &["get_maximumParticleDeltaTime"], 0, true, |e, _, _| Ok(Some(Value::F32(e.clock()?.particle_delta()))));
+    on(vm, e, TI, &["set_maximumParticleDeltaTime"], 1, true, |e, _, a| {
+        e.clock.lock().map_err(|_| crate::native::host("clock"))?.set_particle_delta(f32_arg(&a[0])?)?;
         Ok(None)
     });
-
-    // ---- QualitySettings ----
-    const Q: &str = "UnityEngine.QualitySettings";
-    // The built-in render pipeline: no per-level pipeline asset.
-    on(vm, e, Q, &["InternalGetRenderPipelineAssetAt"], 1, true, |_, _, _| Ok(Some(Value::Null)));
 }
 
 fn dont_destroy(e: &Engine, target: &Value) -> R<Option<Value>> {

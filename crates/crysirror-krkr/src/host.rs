@@ -94,9 +94,18 @@ pub struct WindowState {
     /// The desktop output is selected at construction, independently of heap
     /// handle ordering (GC may reuse a lower handle for a hidden helper).
     pub output: bool,
+    pub origin:[i64;2],
+    pub decorated:bool,
+    pub resizable:bool,
+    pub close_pending:bool,
+    pub caption:String,
+    pub chrome:Option<Value>,
+    pub(crate) placement:crate::window_stack::Placement,
+    pub(crate) overlay:Option<ObjectHandle>,
     pub menu: Option<usize>,
     pub primary: Option<usize>,
     pub(crate) views: Vec<crate::d2d_view::View>,
+    pub(crate) viewport: Option<crate::classic_device::Viewport>,
     pub(crate) device_zoom: Option<f64>,
     pub inner: [i64; 2],
     pub layer_pos: [i64;2],
@@ -107,12 +116,13 @@ impl WindowState {
     pub(crate) fn append_roots(&self, roots: &mut Vec<usize>) {
         if self.views.is_empty() {
             roots.extend(self.primary);
-            return;
+        } else {
+            let mut ordered: Vec<_> = self.primary.into_iter().map(|id| (0, id))
+                .chain(self.views.iter().map(|view| (view.order, view.layer))).collect();
+            ordered.sort_by_key(|(order, _)| *order);
+            roots.extend(ordered.into_iter().map(|(_, id)| id));
         }
-        let mut ordered: Vec<_> = self.primary.into_iter().map(|id| (0, id))
-            .chain(self.views.iter().map(|view| (view.order, view.layer))).collect();
-        ordered.sort_by_key(|(order, _)| *order);
-        roots.extend(ordered.into_iter().map(|(_, id)| id));
+        roots.extend(self.overlay.map(|o|o.0));
     }
 }
 
@@ -163,16 +173,22 @@ pub struct KrkrHost {
     /// Configured user locale for getLangName.dll.
     pub locale: Option<String>,
     pub(crate) steam_startup: crate::offline_plugins::SteamStartup,
-    /// KAGParserEx linked: new parsers use the extended format.
-    pub kag_ex: bool,
-    pub(crate) kag_exb: bool,
     /// Decoder capability names validated against this client's shared host.
+    pub(crate) audio_decode: crysirror_core::service::AudioDecodePolicy,
     pub(crate) audio_codecs: BTreeSet<String>,
-    pub(crate) ext_kag: bool,
     pub(crate) text_render: crate::text_render_plugin::State,
     pub(crate) motion: crate::motion_plugin::State,
     pub(crate) csv: crate::csv_plugin::State,
     pub(crate) line_parser: crate::line_plugin::State,
+    pub(crate) expressions: BTreeMap<usize, crate::regex_plugin::Pattern>,
+    pub(crate) pocket: BTreeMap<usize, crate::pocket::Session>,
+    pub(crate) dialog_blobs: crate::edit_dialog::blob::Blobs,
+    pub(crate) irr_devices: BTreeSet<usize>,
+    pub(crate) irr_depth: BTreeMap<usize,crysirror_scene::depth_stencil::DepthStencil>,
+    pub(crate) irr_mounts: BTreeMap<usize, Vec<crate::irrlicht::files::Mount>>,
+    pub(crate) irr_particles: BTreeMap<usize, crate::irrlicht::particles::Emitter>,
+    pub(crate) irr_meshes: BTreeMap<usize, std::sync::Arc<crate::irrlicht::mesh::Resource>>,
+    pub(crate) plugin_images: BTreeMap<usize, crysirror_image::ImageSurface>,
     pub(crate) psbfile: crate::psbfile_plugin::State,
     pub(crate) psd: crate::psd_plugin::Psd,
     pub(crate) draws: crate::draw_plugin::State,
@@ -184,6 +200,7 @@ pub struct KrkrHost {
     pub(crate) piled_copy_completion: Option<[ObjectHandle; 4]>,
     pub(crate) bitmap_redraw_pending: bool,
     pub(crate) image_pair:Option<crate::image_api::PairPreparation>,
+    pub(crate) image_encoders:Option<crysirror_tasks::TaskPool>,
     pub(crate) image_save:Option<crate::image_api::LayerImageSave>,
     /// End publication caller ownership after ordered Canvas edits commit.
     /// Engine retained draws and frozen copies then own the resource lease.
@@ -201,6 +218,25 @@ pub struct KrkrHost {
     pub(crate) get_sample: crate::get_sample::GetSample,
     pub(crate) wave_data: crate::wv_decoder::State,
     pub(crate) multitrack: crate::multitrack::Registry,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) sql: crate::sqlite_plugin::State,
+    pub(crate) scripts: crate::script_plugins::State,
+    pub(crate) clipboard: crate::clipboard::State,
+    #[cfg(all(feature="flash",not(target_arch="wasm32")))]
+    pub(crate) flash: crate::flash_player::State,
+    pub(crate) ole_dom: crate::ole::DomState,
+    pub(crate) ole_text: std::collections::BTreeMap<usize, crate::ole::TextFile>,
+    pub(crate) ole_streams: std::collections::BTreeMap<usize, crate::ole::Stream>,
+    pub(crate) progress: crate::progress::State,
+    pub(crate) visuals: crate::visual_plugins::State,
+    pub(crate) richtext: crate::richtext_plugin::State,
+    pub(crate) gles: crate::gles::State,
+    pub(crate) gpu: crate::gpu_canvas::State,
+    pub(crate) temporary_files: BTreeMap<usize, crate::storage_plugins::TemporaryFiles>,
+    pub(crate) resource_files: BTreeMap<usize, crate::resource_rw::File>,
+    pub(crate) tray_popup: Option<crate::classic_plugins::TrayPopup>,
+    pub(crate) messenger: crate::messenger::State,
+    pub(crate) httpserv: crate::httpserv::State,
     pub(crate) http: crate::http_plugin::Http,
     pub(crate) system_ex: crate::system_ex::State,
     pub(crate) binary_stream: crate::binary_stream::State,
@@ -227,6 +263,8 @@ pub struct KrkrHost {
     pub(crate) hint_hover: Option<usize>,
     pub(crate) mouse: crate::native_mouse::MouseState,
     pub input: crysirror_core::service::InputFrame,
+    pub(crate) rumble: crate::offline_plugins::Rumble,
+    pub(crate) controllers: Vec<crysirror_core::service::ControllerInputSample>,
     /// Latest host key levels, independent of an older queued event callback.
     pub(crate) held_buttons: u64,
     pub(crate) pressed_since_query: u64,
@@ -245,18 +283,22 @@ pub struct KrkrHost {
     slot_owners: Vec<Option<usize>>,
     pub(crate) layer_instances: BTreeSet<usize>,
     pub(crate) fftgraph:crate::fftgraph::Graph,
+    pub(crate) stack:crate::window_stack::Stack,
     pub windows: BTreeMap<usize, WindowState>,
     pub timers: BTreeMap<usize, TimerState>,
     pub deferred: crysirror_core::deferred_dispatch::DeferredDispatch,
     pub parsers: BTreeMap<usize, crate::kag::ParserState>,
     pub menus: BTreeMap<usize, crate::menus::MenuState>,
     pub menus_last: Option<Value>,
-    pub menu_popups: Vec<(usize, [f32; 2])>,
+    pub(crate) popup: Option<crate::menus::Popup>,
     /// Bumped by every menu state change; `menus::sync` rebuilds specs only
     /// when it (or a menu window's visibility/canvas) changed.
     pub menus_revision: u64,
     /// WIN32Dialog.messageBox waiting on an engine dialog: (dialog id).
     pub dialog_pending: Option<u32>,
+    pub(crate) dialog_help: Option<(u32, Option<ObjectHandle>)>,
+    pub(crate) directory_picker: Option<crate::storage_plugins::picker::Picker>,
+    pub(crate) modeless_dialogs: BTreeMap<ObjectHandle, crate::edit_dialog::Prompt>,
     pub(crate) input_prompt: Option<crate::edit_dialog::Prompt>,
     pub(crate) prompt_release_mask: u64,
     pub dialog_serial: u32,
@@ -265,6 +307,10 @@ pub struct KrkrHost {
     pub plugin_shells: BTreeSet<String>,
     free_slots: BTreeSet<u32>,
     next_slot: u32,
+    pub(crate) exit_on_close: bool,
+    pub(crate) exit_on_no_window: bool,
+    pub(crate) startup_pending: bool,
+    pub(crate) graphic_cache_limit: usize,
     pub exit_requested: bool,
     /// krkrz `ModalLayerVector`: layers made modal by `Layer.setMode`, the
     /// last one current.
@@ -341,15 +387,22 @@ impl KrkrHost {
             executable: None,
             locale: None,
             steam_startup: Default::default(),
-            kag_ex: false,
-            kag_exb: false,
+            audio_decode: Default::default(),
             audio_codecs: BTreeSet::new(),
-            ext_kag: false,
             text_render: Default::default(),
             motion: Default::default(),
             transitions: Default::default(),
             csv: Default::default(),
             line_parser: Default::default(),
+            expressions: Default::default(),
+            pocket: Default::default(),
+            dialog_blobs: Default::default(),
+            irr_devices: Default::default(),
+            irr_depth: Default::default(),
+            irr_mounts: Default::default(),
+            irr_particles: Default::default(),
+            irr_meshes: Default::default(),
+            plugin_images: Default::default(),
             psbfile: Default::default(),
             psd: Default::default(),
             image_job: None,
@@ -358,6 +411,7 @@ impl KrkrHost {
             piled_copy_completion: None,
             bitmap_redraw_pending: false,
             image_pair:None,
+            image_encoders:None,
             image_save:None,
             retired_images: Vec::new(),
             draws:Default::default(),
@@ -370,6 +424,25 @@ impl KrkrHost {
             get_sample: Default::default(),
             wave_data: Default::default(),
             multitrack: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            sql: Default::default(),
+            scripts: Default::default(),
+            clipboard: Default::default(),
+            #[cfg(all(feature="flash",not(target_arch="wasm32")))]
+            flash: Default::default(),
+            ole_dom: Default::default(),
+            ole_text: Default::default(),
+            ole_streams: Default::default(),
+            progress: Default::default(),
+            visuals: Default::default(),
+            richtext: Default::default(),
+            gles: Default::default(),
+            gpu: Default::default(),
+            temporary_files: Default::default(),
+            resource_files: Default::default(),
+            tray_popup: None,
+            messenger: Default::default(),
+            httpserv: Default::default(),
             http: Default::default(),
             system_ex: Default::default(),
             binary_stream: Default::default(),
@@ -395,6 +468,8 @@ impl KrkrHost {
             fonts:Default::default(),
             hint_hover: None,
             mouse: Default::default(),
+            rumble: Default::default(),
+            controllers: Vec::new(),
             input: Default::default(),
             held_buttons: 0,
             pressed_since_query: 0,
@@ -410,15 +485,19 @@ impl KrkrHost {
             layer_instances: BTreeSet::new(),
             fftgraph:Default::default(),
             windows: BTreeMap::new(),
+            stack:Default::default(),
             timers: BTreeMap::new(),
             parsers: BTreeMap::new(),
             deferred: crysirror_core::deferred_dispatch::DeferredDispatch::new(4096)
                 .expect("fixed capacity"),
             menus: BTreeMap::new(),
             menus_last: None,
-            menu_popups: vec![],
+            popup: None,
             menus_revision: 0,
             dialog_pending: None,
+            dialog_help: None,
+            directory_picker: None,
+            modeless_dialogs: Default::default(),
             input_prompt: None,
             prompt_release_mask: 0,
             dialog_serial: 0,
@@ -427,6 +506,10 @@ impl KrkrHost {
             plugin_shells: BTreeSet::new(),
             free_slots: BTreeSet::new(),
             next_slot: 1,
+            exit_on_close: true,
+            exit_on_no_window: false,
+            startup_pending: true,
+            graphic_cache_limit: 64 << 20,
             exit_requested: false,
             modal_layers: Vec::new(),
             close_decision: false,
@@ -733,7 +816,7 @@ impl KrkrHost {
             parent_container = Some(parent_state.container());
             state.absolute = self.append_child(p, handle.0).unwrap_or_default();
         }
-        let shown = self.windows.get(&window).is_some_and(|w| w.visible) || !primary;
+        let shown = self.windows.get(&window).is_some_and(|w| w.presented()) || !primary;
         if window!=0{self.layer_op(
             json!({"op":"put","layer":container_spec(&state, 0, parent_container, shown)}),
         );}
@@ -898,8 +981,13 @@ impl KrkrHost {
         l.attached = false;
         let hint = !std::mem::take(&mut l.hint).is_empty();
         let tooltip_id = l.slot;
+        let window_id=l.window;
         let (presentation, container) = (l.presentation(), l.container());
         if hint { self.ui_op(json!({"op":"remove_tooltip","id":tooltip_id})); }
+        if let Some(w)=self.windows.get_mut(&window_id) && w.chrome.as_ref().is_some_and(|c|c[0]["id"]==0x4700_0000u32+tooltip_id) {
+            w.chrome=None;
+            for delta in [0,0x10000,0x20000,0x30000,0x40000,0x50000]{self.layer_op(json!({"op":"remove","id":0x4700_0000u32+tooltip_id+delta}));}
+        }
         self.canvas_op(json!({"op":"hide","layer":presentation}));
         self.layer_op(json!({"op":"remove","id":container}));
     }
@@ -923,7 +1011,9 @@ impl KrkrHost {
             self.free_slots.insert(l.slot);
         }
         for w in self.windows.values_mut() {
+            if w.overlay==Some(ObjectHandle(h)){ w.overlay=None; }
             w.views.retain(|view| view.layer != h);
+            if let Some(v) = &mut w.viewport { v.hidden.remove(&h); }
             if w.primary == Some(h) {
                 w.primary = None;
             }
@@ -968,8 +1058,9 @@ impl KrkrHost {
         crate::menus::sync(self)?;
         crate::tooltip::sync_liveness(self)?;
         let mut roots = Vec::new();
-        for (_, w) in self.windows.iter().filter(|(id,_)|!self.modal_windows.iter().any(|m|m.window==**id)) {
-            w.append_roots(&mut roots);
+        for id in &self.stack.order {
+            if self.modal_windows.iter().any(|m|m.window==*id){continue;}
+            if let Some(w)=self.windows.get(id){w.append_roots(&mut roots);}
         }
         for w in self.modal_windows.iter().filter_map(|m|self.windows.get(&m.window)) {
             w.append_roots(&mut roots);
@@ -1001,6 +1092,42 @@ impl KrkrHost {
                 l.major = major;
                 l.dirty = true;
             }
+            if l.parent.is_none() && let Some(w)=self.windows.get_mut(&l.window)
+                && w.primary==Some(h) && ((!w.output && w.decorated) || w.placement.mode==1 || w.chrome.is_some()) {
+                let id=0x4700_0000u32+l.slot;
+                let ([x,y],width)=w.title_bounds();
+                let minimized=w.placement.mode==1;
+                let shown=w.visible && (minimized||!w.output && w.decorated) && !self.modal_windows.iter().any(|m|m.window==l.window);
+                let title=json!({"id":id,"rect":[x,y-24,width,24],"visible":shown,
+                    "paint":{"kind":"solid","color":[44,53,68,255]},"order":[major,-5]});
+                let mut edge=x+width;
+                let mut button=|delta:u32,text:&str,active:bool|{
+                    let visible=active && edge>=x+22;
+                    if visible{edge-=22;}
+                    json!({"id":id+delta,"rect":[edge+2,y-23,20,22],"visible":shown&&visible,
+                        "paint":{"kind":"text","text":text,"font":self.font,"size":17,"color":[255,255,255,255],"layout":crysirror_core::service::SIMPLE_TEXT_LAYOUT},"order":[major,-3]})
+                };
+                let close=button(0x20000,"×",true);
+                let max=button(0x30000,if w.placement.mode==0{"□"}else{"↙"},!minimized&&w.placement.maximize_box);
+                let min=button(0x40000,"−",!minimized&&w.placement.minimize_box);
+                let asset=w.placement.icon.as_ref().or(self.stack.application_icon.as_ref());
+                let draw_icon=asset.is_some() && edge-x>=24;
+                let paint=asset.map_or_else(||json!({"kind":"solid","color":[0,0,0,0]}),|a|json!({"kind":"image","asset":a}));
+                let icon=json!({"id":id+0x50000,"rect":[x+4,y-20,16,16],"visible":shown && draw_icon,
+                    "paint":paint,"order":[major,-4]});
+                let inset=if draw_icon{24}else{4};
+                // Clip a single line before the buttons. A narrow layout box
+                // would wrap the caption into the top of the client area.
+                let label=json!({"id":id+0x10000,"rect":[x+inset,y-23,width.max(2048),22],
+                    "clip":[0,0,(edge-x-inset).max(0),22],"visible":shown && edge>x+inset,
+                    "paint":{"kind":"text","text":w.caption,"font":self.font,"size":15,"color":[255,255,255,255],"layout":crysirror_core::service::SIMPLE_TEXT_LAYOUT},"order":[major,-4]});
+                let value=json!([title,label,close,max,min,icon]);
+                if w.chrome.as_ref()!=Some(&value) && (shown || w.chrome.is_some()) {
+                    for layer in [title,label,close,max,min,icon] {containers.push(json!({"op":"put","layer":layer}));}
+                    w.chrome=Some(value);
+                }
+            }
+            let overlay=self.windows.get(&l.window).is_some_and(|w|w.overlay==Some(ObjectHandle(h)));
             if !l.dirty {
                 continue;
             }
@@ -1011,15 +1138,41 @@ impl KrkrHost {
             let parent_container = parent
                 .and_then(|p| self.layers.get(&p))
                 .map(LayerState::container);
-            let shown = parent.is_some() || self.windows.get(&window).is_some_and(|w| w.visible);
+            let shown = parent.is_some() || self.windows.get(&window).is_some_and(|w| w.presented());
             let mut spec = container_spec(l, major, parent_container, shown);
-            if parent.is_none() {
+            if overlay {
+                // WindowEx copies client coordinates, independent of the draw
+                // device zoom and primary layer offset. It never takes input.
+                let w=&self.windows[&window];
+                let [x,y]=if w.output{[0,0]}else{w.origin};
+                spec["rect"]=json!([x+l.left,y+l.top,l.width,l.height]);
+                spec["clip"]=json!([-l.left,-l.top,w.inner[0],w.inner[1]]);
+                if let Some(m)=self.modal_windows.iter().find(|m|m.window==window){
+                    spec["rect"][0]=json!(m.offset[0]+l.left as f32*m.scale);
+                    spec["rect"][1]=json!(m.offset[1]+l.top as f32*m.scale);
+                    spec["transform"]=json!({"scale_x":m.scale,"scale_y":m.scale});
+                }
+            } else if parent.is_none() {
                 if let Some(w)=self.windows.get(&window){
                     spec["rect"][0]=json!(l.left+w.layer_pos[0]);
                     spec["rect"][1]=json!(l.top+w.layer_pos[1]);
                     if let Some(view) = w.views.iter().find(|view| view.layer == h) {
                         view.present(&mut spec, l, w.layer_pos, w.device_zoom.unwrap_or(1.0));
                     }
+                    if let Some(v) = &w.viewport {
+                        if v.hidden.contains(&h) { spec["visible"] = json!(false); }
+                        spec["transform"] = json!({
+                            "scale_x": w.inner[0] as f64 / v.size[0] as f64,
+                            "scale_y": w.inner[1] as f64 / v.size[1] as f64,
+                        });
+                    }
+                }
+                if let Some(w)=self.windows.get(&window).filter(|w|!w.output && !self.modal_windows.iter().any(|m|m.window==window)) {
+                    for axis in 0..2 {
+                        let pos=spec["rect"][axis].as_f64().unwrap_or(0.);
+                        spec["rect"][axis]=json!(pos+w.origin[axis] as f64);
+                    }
+                    spec["clip"]=json!([-l.left-w.layer_pos[0],-l.top-w.layer_pos[1],w.inner[0],w.inner[1]]);
                 }
                 if let Some(modal)=self.modal_windows.iter().find(|m|m.window==window){
                     spec["rect"][0]=json!(modal.offset[0]+(l.left as f32)*modal.scale);
@@ -1099,9 +1252,18 @@ impl KrkrHost {
             }
         }
         let mut out = vec![];
-        for (_,w) in self.windows.iter().filter(|(id,w)|w.visible&&self.modal_windows.last().is_none_or(|m|m.window==**id)) {
+        for (_,w) in self.windows.iter().filter(|(id,w)|w.presented()&&self.modal_windows.last().is_none_or(|m|m.window==**id)) {
             if let Some(root) = w.primary {
-                visit(self, root, w.layer_pos, [x, y], &mut out)
+                let mut point = [x, y];
+                if let Some(v) = &w.viewport {
+                    if v.hidden.contains(&root) { continue; }
+                    for axis in 0..2 {
+                        let offset = w.layer_pos[axis];
+                        point[axis] = offset.saturating_add(point[axis].saturating_sub(offset)
+                            .saturating_mul(v.size[axis]) / w.inner[axis].max(1));
+                    }
+                }
+                visit(self, root, w.layer_pos, point, &mut out)
             }
         }
         out.sort_by_key(|v| std::cmp::Reverse(v.0));
@@ -1123,6 +1285,14 @@ pub fn container_spec(l: &LayerState, major: i32, parent: Option<u32>, shown: bo
 }
 
 impl TjsHost for KrkrHost {
+    fn external_delete(rt: &mut crate::natives::Rt, h: ObjectHandle, key: &str) -> TjsResult<Option<bool>> {
+        crate::script_plugins::delete_js(rt, h, key)
+    }
+
+    fn external_entries(rt: &mut crate::natives::Rt, h: ObjectHandle) -> TjsResult<Option<Vec<(String, crysirror_tjs2::runtime::Variant)>>> {
+        crate::script_plugins::js_entries(rt, h)
+    }
+
     /// Actual owners and queued work. The Layer tree is a non-owning native
     /// index (krkrz AddChild/ObjectList::Add), not a reference to every script
     /// Layer ever constructed. Script fields and suspended frames trace theirs.
@@ -1130,11 +1300,21 @@ impl TjsHost for KrkrHost {
         // Keep the cached macro table alive until the parser observes a replacement;
         // the VM may reuse a reclaimed object's numeric handle.
         out.extend(self.parsers.values().filter_map(|parser| parser.macro_table_root()));
+        out.extend(self.parsers.values().filter_map(|parser| parser.parameter_table_root()));
+        out.extend(self.directory_picker.as_ref().map(|p| p.params));
         self.extra.roots(out);
         self.wave_data.roots(out);
         self.pads.roots(out);
         self.fftgraph.roots(out);
+        #[cfg(all(feature="flash",not(target_arch="wasm32")))]
+        self.flash.roots(out);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sql.workers.roots(out);
         self.http.roots(out);
+        self.visuals.roots(out);
+        self.gles.roots(out);
+        self.gpu.roots(out);
+        self.record.roots(out);
         if let Some(pending)=&self.province_load {out.push(crate::province::target(pending));}
         let ids = self.windows.keys()
             .chain(self.timers.keys())
@@ -1142,14 +1322,18 @@ impl TjsHost for KrkrHost {
             .chain(self.menus.keys())
             .chain(self.transitions.0.keys())
             .chain(self.transitions.0.values())
-            .chain(self.menu_popups.iter().map(|(h, _)| h))
+            .chain(self.popup.iter().flat_map(|p| p.roots.iter()))
             .chain(self.image_job.iter().map(|(h, ..)| h));
         out.extend(ids.map(|h| ObjectHandle(*h)));
         for pending in &self.composite_pending { out.extend(pending.layers()); }
         if let Some(batch) = &self.bitmap_batch { out.push(ObjectHandle(batch.target)); }
         if let Some(pair)=&self.image_pair{out.extend([pair.target,pair.source].into_iter().filter(|h|*h!=usize::MAX).map(ObjectHandle));}
         if let Some(save)=&self.image_save{out.push(ObjectHandle(save.layer));}
-        if let Some(prompt) = &self.input_prompt { out.push(prompt.owner); }
+        for dialog in self.modeless_dialogs.values(){dialog.roots(out);}
+        out.extend(self.windows.values().filter_map(|w|w.overlay));
+        self.dialog_blobs.roots(out);
+        out.extend(self.dialog_help.and_then(|(_, owner)| owner));
+        if let Some(prompt) = &self.input_prompt { prompt.roots(out); }
         out.extend(self.mouse.hover.into_iter().chain(self.mouse.capture).map(ObjectHandle));
         out.extend(self.deferred.targets(self.client).map(|t| ObjectHandle((t >> 2) as usize)));
         self.layer_movies.gc_roots(out);
@@ -1162,6 +1346,7 @@ impl TjsHost for KrkrHost {
                 _ => {}
             }
         }
+        self.scripts.roots(out);
         self.csv.gc_roots(out);
         out.extend(self.piled_copy_completion.into_iter().flatten());
         self.line_parser.gc_roots(out);
@@ -1176,17 +1361,56 @@ impl TjsHost for KrkrHost {
 
     fn object_collected(&mut self, handle: ObjectHandle) {
         if let Some(widget)=self.pads.remove(handle){self.ui_op(json!({"op":"remove","id":widget}));}
+        if self.tray_popup.as_ref().is_some_and(|p| p.owner == handle) {
+            self.tray_popup = None;
+        }
+        self.visuals.invalidate(handle);
+        self.richtext.invalidate(handle);
+        self.gles.invalidate(handle);
+        self.gpu.invalidate(handle);
+        self.temporary_files.remove(&handle.0);
+        self.resource_files.remove(&handle.0);
         self.layer_instances.remove(&handle.0);
         // Registries that do not root their instances (see gc_roots).
         if self.layers.contains_key(&handle.0) {
             self.invalidate_layer(handle.0);
         }
         self.alpha_movies.retire(handle.0, &mut self.retired_images);
+        self.expressions.remove(&handle.0);
+        self.pocket.remove(&handle.0);
+        self.dialog_blobs.invalidate(handle);
+        self.irr_devices.remove(&handle.0);
+        self.irr_depth.remove(&handle.0);
+        self.irr_mounts.remove(&handle.0);
+        self.irr_particles.remove(&handle.0);
+        self.irr_meshes.remove(&handle.0);
+        self.plugin_images.remove(&handle.0);
         self.psbfile.invalidate(handle.0);
         self.psd.invalidate(handle.0, self.storage.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sql.invalidate(handle.0);
+        self.scripts.invalidate(handle.0);
+        #[cfg(all(feature="flash",not(target_arch="wasm32")))]
+        self.flash.invalidate(handle, &mut self.retired_images);
         self.csv.invalidate(handle.0);
         self.line_parser.invalidate(handle.0);
         self.binary_stream.invalidate(handle.0);
+        self.ole_dom.remove(handle.0);
+        self.ole_streams.remove(&handle.0);
+        if let Some(file) = self.ole_text.remove(&handle.0) {
+            let flush = file.pending().and_then(|pending| {
+                if let Some((name, bytes)) = pending {
+                    let previous = std::mem::replace(&mut self.io_barrier, true);
+                    let result = self.begin_native_write(name, bytes);
+                    self.io_barrier = previous;
+                    result?;
+                }
+                Ok(())
+            });
+            if let Err(e) = flush {
+                self.push_log(format!("TextStream finalization failed: {e}"));
+            }
+        }
         self.minizip.invalidate(handle.0);
         self.exposures.remove(&handle.0);
         self.sigcheck.invalidate(handle.0);
@@ -1197,6 +1421,7 @@ impl TjsHost for KrkrHost {
     }
 
     fn invalidate_object(&mut self, handle: ObjectHandle) {
+        self.rumble.release(handle);
         self.extra.invalidate(handle);
         self.fftgraph.invalidate(handle);
         self.layer_instances.remove(&handle.0);
@@ -1207,6 +1432,9 @@ impl TjsHost for KrkrHost {
         self.get_sample.invalidate(handle.0);
         self.wave_data.invalidate(handle.0);
         self.multitrack.retire(handle.0);
+        crate::progress::remove(self,handle);
+        self.messenger.invalidate(handle);
+        self.httpserv.invalidate(handle);
         self.http.invalidate(handle.0);
         self.draws.invalidate(handle.0);
         self.object_collected(handle);
@@ -1241,7 +1469,13 @@ impl TjsHost for KrkrHost {
                 }
             }
         }
+        self.stack.order.retain(|&id|id!=handle.0);
+        if self.stack.drag.is_some_and(|d|d.0==handle.0){self.stack.drag=None;}
+        if self.stack.nc_hover==Some(handle.0){self.stack.nc_hover=None;}
         if let Some(window) = self.windows.remove(&handle.0) {
+            if let Some(chrome)=window.chrome.as_ref().and_then(Value::as_array) {
+                for c in chrome {self.layer_op(json!({"op":"remove","id":c["id"]}));}
+            }
             let mut roots = Vec::new();
             window.append_roots(&mut roots);
             for root in roots {

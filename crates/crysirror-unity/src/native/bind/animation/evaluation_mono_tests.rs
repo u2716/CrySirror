@@ -154,6 +154,8 @@ fn unity_mono_animator_evaluation_snapshot_and_typed_guards() -> Result<()> {
     let manager = e.files()?.player_file("globalgamemanagers")?;
     let level = e.files()?.player_file("level0")?;
     let methods = [
+        ("Rebind_Injected", 2),
+        ("WriteDefaultValues_Injected", 1),
         ("Update_Injected", 2),
         ("get_speed_Injected", 1),
         ("set_speed_Injected", 2),
@@ -183,8 +185,8 @@ fn unity_mono_animator_evaluation_snapshot_and_typed_guards() -> Result<()> {
             .iter()
             .all(|&(n, k)| vm.has_any_binding(ANIMATOR, n, k, true))
     );
-    assert!(!vm.has_any_binding(ANIMATOR, "Rebind_Injected", 2, true));
-    assert!(!vm.has_any_binding(ANIMATOR, "WriteDefaultValues_Injected", 1, true));
+    let rebind = vm.find_method(asm, ANIMATOR, "Rebind_Injected", 2)?;
+    let reset = vm.find_method(asm, ANIMATOR, "WriteDefaultValues_Injected", 1)?;
 
     let dt = vm.find_method(asm, ANIMATOR, "Update_Injected", 2)?;
     let read_speed = vm.find_method(asm, ANIMATOR, "get_speed_Injected", 1)?;
@@ -258,6 +260,13 @@ fn unity_mono_animator_evaluation_snapshot_and_typed_guards() -> Result<()> {
     e.clock()?.time_scale = 0.; // explicit evaluation does not use it
     vm.invoke(dt.clone(), &[pa.clone(), n(0.)])?;
     assert_eq!((cursor(a)?, px(ta)?), (Some((1, 1.)), 5.));
+    // The managed call restores only this hierarchy's initial bound values.
+    // The next zero-time evaluation must reproduce the same active state.
+    vm.invoke(reset, std::slice::from_ref(&pa))?;
+    assert_eq!((cursor(a)?, px(ta)?, px(tb)?), (Some((1, 1.)), 0., 1.));
+    assert_eq!(clock()?, before);
+    vm.invoke(dt.clone(), &[pa.clone(), n(0.)])?;
+    assert_eq!((cursor(a)?, px(ta)?), (Some((1, 1.)), 5.));
     let speed = |vm: &mut Runtime, ptr: &Value| -> R<f32> {
         match vm.invoke(read_speed.clone(), std::slice::from_ref(ptr))? {
             Some(Value::F32(f)) => Ok(f),
@@ -295,6 +304,50 @@ fn unity_mono_animator_evaluation_snapshot_and_typed_guards() -> Result<()> {
         (cursor(b)?, px(tb)?, speed(&mut vm, &pb)?),
         (Some((0, 0.)), 1., 1.)
     );
+    assert_eq!(clock()?, before);
+
+    // A disable and re-enable in one script tick must not rely on tick().
+    // A preserved controller stays at its cursor. A discarded controller
+    // writes back the initial pose only if writeDefaultValuesOnDisable is set.
+    let enable = bind::core::set_behaviour_enabled;
+    enable(&e, &mut vm, a, true, true)?;
+    enable(&e, &mut vm, b, true, true)?;
+    let keep = vm.find_method(asm, ANIMATOR, "set_keepAnimatorControllerStateOnDisable", 1)?;
+    let read_keep = vm.find_method(asm, ANIMATOR, "get_keepAnimatorStateOnDisable", 0)?;
+    let restore = vm.find_method(asm, ANIMATOR, "set_writeDefaultValuesOnDisable", 1)?;
+    let wa = e.world()?.wrapper(a)?;
+    let wb = e.world()?.wrapper(b)?;
+    vm.invoke(keep.clone(), &[wb.clone(), Value::I32(1)])?;
+    assert_eq!(vm.invoke(read_keep, &[wb.clone()])?, Some(Value::I32(1)));
+    vm.invoke(restore, &[wa, Value::I32(1)])?;
+    set_active(&e, &mut vm, parent, false)?;
+    assert!(!e.animators()?.instances.contains_key(&a));
+    assert_eq!((px(ta)?, px(tb)?, cursor(b)?), (0., 1., Some((0, 0.))));
+    set_active(&e, &mut vm, parent, true)?;
+    vm.invoke(keep, &[wb, Value::I32(0)])?;
+    enable(&e, &mut vm, b, false, true)?;
+    assert!(!e.animators()?.instances.contains_key(&b));
+    assert_eq!(px(tb)?, 1.);
+    enable(&e, &mut vm, b, true, true)?;
+    // The next bind sees this edited rest position. Rebind(false) releases
+    // the graph without restoring it. Rebind() then writes the new baseline.
+    e.world()?.write_local_position(tb, glam::Vec3::new(17., 0., 0.))?;
+    vm.invoke(set_weight.clone(), &[pb.clone(), Value::I32(1), n(0.)])?;
+    vm.invoke(dt.clone(), &[pb.clone(), n(0.)])?;
+    assert_eq!(px(tb)?, 1.);
+    vm.invoke(rebind.clone(), &[pb.clone(), Value::I32(0)])?;
+    assert_eq!(px(tb)?, 1.);
+    assert!(!e.animators()?.instances.contains_key(&b));
+    e.world()?.write_local_position(tb, glam::Vec3::new(13., 0., 0.))?;
+    vm.invoke(set_weight.clone(), &[pb.clone(), Value::I32(1), n(0.)])?;
+    vm.invoke(dt.clone(), &[pb.clone(), n(0.)])?;
+    assert_eq!(px(tb)?, 1.);
+    let public_rebind = vm.find_method(asm, ANIMATOR, "Rebind", 0)?;
+    let wrapper = e.world()?.wrapper(b)?;
+    vm.invoke(public_rebind, &[wrapper])?;
+    assert_eq!(px(tb)?, 13.);
+    assert!(!e.animators()?.instances.contains_key(&b));
+    assert!(vm.invoke(rebind, &[Value::NativeInt(tb as isize), Value::I32(1)]).is_err());
     assert_eq!(clock()?, before);
     lifecycle::destroy_now(&e, &mut vm, a)?;
     assert!(vm.invoke(dt, &[pa.clone(), n(1.)]).is_err());

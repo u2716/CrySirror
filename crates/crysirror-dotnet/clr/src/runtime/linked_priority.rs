@@ -27,6 +27,38 @@ const COMPARER: u32 = 0xf980_0011;
 const VIEW: u32 = 0xf980_0012;
 const EMPTY_ENUM: u32 = 0xf980_0013;
 
+/// Only closed type identities are retained. A callback may replace the
+/// payload, remove the current node or move it to another list before Next.
+pub(crate) enum NodeRead {
+    Value { node: TypeHandle },
+    Next { node: TypeHandle, list: TypeHandle },
+}
+
+impl NodeRead {
+    pub(super) fn read(&self, heap: &crate::heap::Heap, receiver: &ObjectData) -> Option<Value> {
+        let ObjectData::Instance { ty, fields } = receiver else { return None };
+        match self {
+            Self::Value { node } if ty == node => fields.synthetic(node, ITEM).cloned(),
+            Self::Next { node, list } if ty == node => {
+                let owner = match fields.synthetic(node, OWNER)? {
+                    Value::Null => return Some(Value::Null),
+                    Value::Object(owner) => *owner,
+                    _ => return None,
+                };
+                let ObjectData::Instance { ty, fields: links } = heap.get(owner).ok()? else { return None };
+                if ty != list {
+                    return None;
+                }
+                // The internal list is circular; callers see a null tail.
+                let Value::Object(head) = links.synthetic(list, HEAD)? else { return None };
+                let Value::Object(next) = fields.synthetic(node, NEXT)? else { return None };
+                Some(if next == head { Value::Null } else { Value::Object(*next) })
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn is_linked_priority_value_type(name: &str) -> bool {
     matches!(name, LIST_ENUM | QUEUE_ENUM)
 }
@@ -65,6 +97,29 @@ fn ty(code: u32) -> Shape {
 }
 
 impl Runtime {
+    /// Called after builtin_site has ruled out host bindings, static calls,
+    /// generic methods, arguments and nonstandard calling conventions.
+    pub(super) fn link_node_read(&mut self, e: &ExternalMethod) -> Option<NodeRead> {
+        let node = &e.owner;
+        if !node.is_builtin() || self.builtins.get(NODE) != Some(&node.token) || node.generic_args.len() != 1 {
+            return None;
+        }
+        let ret = &e.signature.return_type;
+        match (e.name.as_str(), ret) {
+            ("get_Value", TypeSig::Var(0)) if self.lp_shape(e, ret, &Shape::Type(node.generic_args[0].clone())) => {
+                Some(NodeRead::Value { node: node.clone() })
+            }
+            ("get_Next", TypeSig::GenericInst { is_value_type: false, args, .. })
+                if args.as_slice() == [TypeSig::Var(0)] && self.lp_shape(e, ret, &Shape::Type(node.clone())) =>
+            {
+                let mut list = TypeHandle::builtin(*self.builtins.get(LIST)?);
+                list.generic_args = node.generic_args.clone();
+                Some(NodeRead::Next { node: node.clone(), list })
+            }
+            _ => None,
+        }
+    }
+
     fn lp_type(&mut self, name: &str, args: &[TypeHandle]) -> TypeHandle {
         let mut result = self.builtin_type(name);
         result.generic_args = (args.to_vec()).into();

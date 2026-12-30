@@ -54,15 +54,15 @@ Dedicated streaming video threads retain their existing queue backpressure;
 they do not consume TaskPool jobs that would wait while sending full queues.
 Inspection reports `decoder_worker_reservations`, not measured CPU utilization.
 
-Media retains its full-track audio decode and 16,777,216 interleaved input-sample
-limit. It is **not streaming movie audio**. The 128 MiB sample reservation budget
-counts staging samples and an additional final allocation during Arc conversion.
-The final receipt lives in PCM itself, surviving queued updates, resource Stop
-and live mixer references. Receipts release only when their actual consumers
-release them. Allocator spare capacity, decoder chunks/provider storage and
-transient overhead are not comprehensive process-memory accounting. Some long
-tracks can therefore fail the combined staging/final budget before the nominal
-frame maximum. Longer movies need a separate bounded streaming design.
+Media decodes a full track with separate bounds of 33,554,432 interleaved
+input samples and 16,777,216 stereo output frames. This permits both channels
+of a stereo track up to the PCM frame limit. The shared 128 MiB reservation
+counts the builder's stereo samples. PCM takes ownership of the boxed sample
+buffer and its receipt. Cloning the Arc shares both across queued updates,
+resource Stop and live mixer references. The last consumer releases the lease.
+Allocator spare capacity, temporary reallocations, decoder chunks and provider
+storage are outside this sample accounting. Concurrent tracks can exhaust the
+shared budget before the frame limit. Longer movies need bounded streaming.
 
 PTS alignment, late-start frame skipping, pause, EOF and loop clocks retain their
 existing policy. `audio_started` denotes an emitted playback update, not measured

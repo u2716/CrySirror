@@ -1,0 +1,30 @@
+{
+  "research": [
+    {
+      "repository": "https://github.com/kagaminehaku/OpenShiina",
+      "commit": "61062730320598c1890216a2217a45c7ac5d7793",
+      "version": "0.6.0",
+      "license": "MIT",
+      "credit": "kagaminehaku; GARbro parts by morkt",
+      "scope": "opcode tables and behaviour, text, effects, sound, movies, archives, key recovery; ported to Rust. Later versions are under GPL-3.0 and were not used."
+    },
+    {
+      "repository": "https://github.com/asukaminato0721/shiinario_rs",
+      "commit": "f7e6519ab40301e37df0dc93583348fb53e336fe",
+      "license": "MIT",
+      "credit": "shiinario_rs contributors",
+      "scope": "range coded archives, further opcodes, cross-check of operand layouts. The GPL-2.0-only files range.rs and range_fixtures.py were not used."
+    },
+    {
+      "repository": "https://github.com/morkt/GARbro",
+      "license": "MIT",
+      "credit": "morkt",
+      "scope": "archive encryption and scheme files, through the projects above"
+    }
+  ],
+  "local": {
+    "implementation": "Rust port over CrySirror services",
+    "license": "MPL-2.0 AND MIT",
+    "tests": "constructed files; no game data is included"
+  }
+}

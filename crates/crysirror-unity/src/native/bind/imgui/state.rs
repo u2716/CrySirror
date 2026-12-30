@@ -15,18 +15,32 @@ pub(crate) struct Gui {
     pub enabled: bool,
     pub changed: bool,
     pub depth: i32,
-    pub next_id: i32,
+    script_id: i32,
     pub hot: i32,
     pub keyboard: i32,
     pub(super) containers56: containers56::Containers,
     pub clips: Vec<[f32; 4]>,
+    layers: window_order::Layers,
+    pub(super) modal_window: Option<window_order::Key>,
+    pub(super) current_window: Option<(i32, glam::Mat4)>,
+    drag: Option<window_drag::Drag>,
+    mouse_used: bool,
+    pub(super) windows: std::collections::HashMap<window_order::Key, [f32; 4]>,
+    pub(super) moved_windows: std::collections::HashMap<window_order::Key, [f32; 4]>,
+    // Object, input and clipping matrices are independent of GUI.matrix.
+    pub(super) transforms: Vec<ClipTransform>,
     /// Visible area when it differs from the clip offset (2.x and 3.x).
     pub(super) scissor: Option<[f32; 4]>,
     pub(super) legacy: super::legacy::State,
+    controls: controls::Controls,
+    tooltips: tooltips::Tooltips,
+    pub(super) screen_point_offset: Vec2,
+    pub(super) manual_srgb: bool,
     pub copy_buffer: String,
     pub frame: i32,
     /// `GUI.matrix` (GUIClip user matrix).
     pub matrix: glam::Mat4,
+    pub absolute_pointer: Vec2,
     /// Inside an OnGUI pass, and whether that pass is a Repaint.
     pub in_gui: bool,
     pub repaint: bool,
@@ -39,6 +53,46 @@ pub(crate) struct Gui {
     pub depths: std::collections::HashMap<i32, i32>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ClipTransform {
+    pub depth: usize,
+    pub clip: glam::Mat4,
+    pub object: glam::Mat4,
+    pub rect: [f32; 4],
+    pub offset: Vec2,
+    input: glam::Mat4,
+    render_offset: Vec2,
+    physical: [f32; 4],
+    kind: gui_clip::Kind,
+}
+impl Gui {
+    pub(super) fn begin_pass(&mut self) {
+        self.begin_script(0);
+        self.containers56.begin_pass();
+    }
+
+    pub(super) fn begin_script(&mut self, id: i32) {
+        self.script_id = id;
+        self.controls.begin_script();
+        self.layers.begin_script();
+    }
+
+    pub(super) fn pop_clip(&mut self) {
+        self.clips.pop();
+        self.transforms.retain(|t| t.depth <= self.clips.len());
+    }
+    pub(super) fn object_matrix(&self) -> glam::Mat4 {
+        let offset = self
+            .clips
+            .last()
+            .map_or(Vec2::ZERO, |c| Vec2::new(c[0], c[1]));
+        let (m, d) = self.transforms.last().map_or((self.matrix, offset), |t| {
+            (t.object * self.matrix, offset - t.offset - t.render_offset)
+        });
+        m * glam::Mat4::from_translation(d.extend(0.0))
+    }
+}
+
 impl Default for Gui {
     fn default() -> Self {
         Self {
@@ -48,16 +102,29 @@ impl Default for Gui {
             enabled: true,
             changed: false,
             depth: 0,
-            next_id: 0,
+            script_id: 0,
             hot: 0,
             keyboard: 0,
             containers56: Default::default(),
             clips: Vec::new(),
+            layers: Default::default(),
+            modal_window: None,
+            current_window: None,
+            drag: None,
+            mouse_used: false,
+            windows: Default::default(),
+            moved_windows: Default::default(),
+            transforms: Vec::new(),
             scissor: None,
             legacy: Default::default(),
+            controls: Default::default(),
+            tooltips: Default::default(),
+            screen_point_offset: Vec2::ZERO,
+            manual_srgb: false,
             copy_buffer: String::new(),
             frame: 0,
             matrix: glam::Mat4::IDENTITY,
+            absolute_pointer: Vec2::ZERO,
             in_gui: false,
             repaint: false,
             gui_material: false,
@@ -69,35 +136,65 @@ impl Default for Gui {
 }
 
 pub(crate) fn gui(e: &Engine) -> R<std::sync::MutexGuard<'_, Gui>> {
-    // Control ids restart every frame, as each OnGUI pass reassigns them.
+    // An engine may also receive GUI calls outside a bracketed OnGUI pass.
     let frame = e.clock()?.frame;
     let mut g = e.gui.try_lock().map_err(|_| host("IMGUI state lock"))?;
     if g.frame != frame {
+        let consecutive = frame == g.frame.wrapping_add(1);
+        g.tooltips.advance(consecutive);
+        g.begin_pass();
+        g.modal_window = None;
+        g.mouse_used = false;
         g.frame = frame;
-        g.next_id = 0;
     }
     Ok(g)
 }
 
-/// Pointer inside a GUI rect (top-left screen coordinates, clip offset applied).
-fn pointer_in(e: &Engine, rect: [f32; 4]) -> R<(bool, bool, bool)> {
-    let h = e.screen.lock().map(|s| s[1] as f32).unwrap_or(720.0);
-    let input = e.input()?;
-    let offset = gui(e)?.clips.last().map_or(Vec2::ZERO, |c| Vec2::new(c[0], c[1]));
-    let p = Vec2::new(input.mouse.x, h - input.mouse.y) - offset;
-    let inside = p.x >= rect[0] && p.y >= rect[1] && p.x < rect[0] + rect[2] && p.y < rect[1] + rect[3];
-    Ok((inside, input.pressed[0], input.released[0]))
+/// Run outside a pass, including frames without any OnGUI receivers. A
+/// disabled script still owns its controls. Only destruction retires them.
+pub(super) fn retire_scripts(e: &Engine) -> R<()> {
+    // Snapshot only IMGUI owners. Never hold the world while acquiring GUI
+    // state or dropping managed roots. IDs here are object generations.
+    let mut retired = {
+        let g = gui(e)?;
+        g.depths.keys().copied()
+            .chain(g.windows.keys().map(|key| key.0))
+            .chain(g.moved_windows.keys().map(|key| key.0))
+            .chain(g.containers56.script_ids())
+            .chain(g.legacy.script_ids())
+            .filter(|&id| id != 0)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    if retired.is_empty() {
+        return Ok(());
+    }
+    {
+        let world = e.world()?;
+        retired.retain(|id| !world.objects.contains_key(id));
+    }
+    if retired.is_empty() {
+        return Ok(());
+    }
+    let live = |id| !retired.contains(&id);
+    let mut g = gui(e)?;
+    g.retain_script_controls(live, |_| true);
+    g.legacy.retain_lists(live);
+    g.depths.retain(|&id, _| live(id));
+    g.retain_windows(|key| live(key.0));
+    Ok(())
 }
 
-fn next_id(e: &Engine, hint: i32) -> R<i32> {
-    let mut g = gui(e)?;
-    if g.containers56.active() {
-        return g.containers56.allocate(hint);
+/// The current event already carries the pointer in the input matrix's
+/// local space. The host snapshot is only needed before a native event exists.
+pub(super) fn pointer_in(e: &Engine, rect: [f32; 4]) -> R<bool> {
+    if let Some(mouse) = super::event::current_pointer(e)? {
+        let [x, y, w, h] = rect;
+        return Ok(mouse.x >= x && mouse.y >= y && mouse.x < x + w && mouse.y < y + h
+            && gui_clip::enabled(e)?);
     }
-    g.next_id = g.next_id.checked_add(1).ok_or_else(|| host("IMGUI control ID exhausted"))?;
-    let next = g.next_id;
-    g.containers56.reserve(next);
-    Ok(next)
+    let h = crate::native::bind::core::screen_size(e).y;
+    let mouse = e.input()?.mouse;
+    Ok(super::draw::hit(&*gui(e)?, h, mouse, rect))
 }
 
 pub(super) fn begin_container56(e: &Engine, owner: i32) -> R<()> {
@@ -113,38 +210,36 @@ pub(super) fn begin_container56(e: &Engine, owner: i32) -> R<()> {
 }
 
 
-/// Press makes the control hot; release over it while hot is a click.
+/// GUI.DoControl consumes the down, captured drag, and release separately.
+/// Layout and Repaint cannot repeat the frame's pointer transitions.
 fn click(e: &Engine, id: i32, rect: [f32; 4]) -> R<bool> {
-    let (inside, pressed, released) = pointer_in(e, rect)?;
-    let mut g = gui(e)?;
-    if !g.enabled {
+    use super::event;
+    if event::current_pointer(e)?.is_none() {
         return Ok(false);
     }
-    if pressed && inside {
-        g.hot = id;
+    let kind = event::current_type(e)?;
+    let inside = matches!(kind, 0 | 1) && pointer_in(e, rect)?;
+    let mut g = gui(e)?;
+    if !g.enabled || !g.accepts_event(kind) {
+        return Ok(false);
     }
-    if released && g.hot == id {
-        g.hot = 0;
-        if inside {
-            g.changed = true;
-            return Ok(true);
+    let changed = match kind {
+        0 if inside && g.hot == 0 => {
+            g.hot = id;
+            false
         }
-    }
-    Ok(false)
-}
-
-/// Invoke a one-argument delegate; guest exceptions are reported.
-pub(super) fn invoke(e: &Engine, vm: &mut Runtime, d: &Value, arg: Value) -> R<()> {
-    let ty = vm.runtime_type(d)?;
-    let token = {
-        let asm = vm.assembly(ty.assembly)?;
-        asm.type_def(ty.token)?.methods.iter().copied().find(|&t| asm.method(t).is_ok_and(|m| m.name == "Invoke"))
+        3 if g.hot == id => false,
+        1 if g.hot == id => {
+            g.hot = 0;
+            inside
+        }
+        4 if g.keyboard == id && event::activates_control(e)? => true,
+        _ => return Ok(false),
     };
-    let Some(t) = token else { return Err(host("delegate without Invoke")) };
-    let mut m = crysirror_dotnet::clr::MethodHandle::new(ty.assembly, t);
-    m.type_args = (ty.generic_args.clone()).into();
-    crate::native::lifecycle::guarded(e, vm, "GUI.Window function", |vm| vm.invoke(m, &[d.clone(), arg]))?;
-    Ok(())
+    g.changed |= changed;
+    drop(g);
+    event::use_current(e)?;
+    Ok(changed)
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
@@ -187,15 +282,17 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         });
     }
     on(vm, e, G, &["InternalRepaintEditorWindow"], 0, true, |_, _, _| Ok(None));
-    on(vm, e, G, &["GrabMouseControl"], 1, true, |e, _, a| { gui(e)?.hot = a[0].as_i32()?; Ok(None) });
-    on(vm, e, G, &["HasMouseControl"], 1, true, |e, _, a| Ok(boolean(gui(e)?.hot == a[0].as_i32()?)));
-    on(vm, e, G, &["ReleaseMouseControl"], 0, true, |e, _, _| { gui(e)?.hot = 0; Ok(None) });
-    on(vm, e, G, &["FocusWindow"], 1, true, |_, _, _| Ok(None));
-    on(vm, e, G, &["DragWindow_Injected"], 1, true, |_, _, _| Ok(None));
+    for owner in [G, "UnityEngine.GUIUtility"] {
+        on(vm, e, owner, &["GrabMouseControl"], 1, true, |e, _, a| { gui(e)?.hot = a[0].as_i32()?; Ok(None) });
+        on(vm, e, owner, &["HasMouseControl"], 1, true, |e, _, a| Ok(boolean(gui(e)?.hot == a[0].as_i32()?)));
+        on(vm, e, owner, &["ReleaseMouseControl"], 0, true, |e, _, _| { gui(e)?.hot = 0; Ok(None) });
+    }
+    window_order::install(vm, e);
+    window_drag::install(vm, e);
     // Native controls: hit-test, then draw with the control's state in Repaint.
     on(vm, e, G, &["DoButton_Injected", "INTERNAL_CALL_DoButton"], 3, true, |e, vm, a| {
         let r = e.layouts.rect(vm, &a[0])?;
-        let id = next_id(e, 0)?;
+        let id = controls::allocate(e, 0, false)?;
         let clicked = click(e, id, r)?;
         let (hover, active, focus) = super::draw::control_flags(e, r, id)?;
         let style = a[2].as_native_int()?;
@@ -218,21 +315,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         super::draw::draw_style(e, vm, style, &a[3], super::draw::StyleDraw { rect: r, hover, active, on: value, focus })?;
         Ok(boolean(next))
     });
-    const C: &str = "UnityEngine.GUIClip";
-    on(vm, e, C, &["Internal_Push_Injected", "INTERNAL_CALL_Internal_Push"], 4, true, |e, vm, a| {
-        let r = e.layouts.rect(vm, &a[0])?;
-        let scroll = e.layouts.vec2(vm, &a[1])?;
-        let base = gui(e)?.clips.last().copied().unwrap_or([0.0; 4]);
-        gui(e)?.clips.push([base[0] + r[0] + scroll.x, base[1] + r[1] + scroll.y, r[2], r[3]]);
-        Ok(None)
-    });
-    on(vm, e, C, &["Internal_Pop"], 0, true, |e, _, _| { gui(e)?.clips.pop(); Ok(None) });
-    on(vm, e, C, &["get_visibleRect_Injected"], 1, true, |e, vm, a| {
-        let s = e.screen.lock().map(|s| *s).unwrap_or([1280, 720]);
-        let r = gui(e)?.clips.last().map_or([0.0, 0.0, s[0] as f32, s[1] as f32], |c| [0.0, 0.0, c[2], c[3]]);
-        e.layouts.put_rect(vm, &a[0], r)?;
-        Ok(None)
-    });
+    gui_clip::install(vm, e);
     on(vm, e, "UnityEngine.GUISettings", &["Internal_GetCursorFlashSpeed"], 0, true, |_, _, _| Ok(Some(Value::F32(2.0))));
 
     const U: &str = "UnityEngine.GUIUtility";
@@ -250,8 +333,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     } else {
         on(vm, e, U, &["Internal_EndContainer"], 0, true, |_, _, _| Ok(None));
     }
-    on(vm, e, U, &["GetControlID"], 2, true, |e, _, a| Ok(Some(Value::I32(next_id(e, a[0].as_i32()?)?))));
-    on(vm, e, U, &["GetControlID_Injected", "INTERNAL_CALL_Internal_GetNextControlID2"], 3, true, |e, _, a| Ok(Some(Value::I32(next_id(e, a[0].as_i32()?)?))));
+    controls::install(vm, e);
     on(vm, e, U, &["Internal_GetHotControl"], 0, true, |e, _, _| Ok(Some(Value::I32(gui(e)?.hot))));
     on(vm, e, U, &["Internal_SetHotControl"], 1, true, |e, _, a| { gui(e)?.hot = a[0].as_i32()?; Ok(None) });
     on(vm, e, U, &["Internal_GetKeyboardControl"], 0, true, |e, _, _| Ok(Some(Value::I32(gui(e)?.keyboard))));
@@ -262,7 +344,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(Some(Value::I32(i32::from(gui.in_gui) + gui.containers56.depth())))
     });
     on(vm, e, U, &["get_pixelsPerPoint"], 0, true, |_, _, _| Ok(Some(Value::F32(1.0))));
-    on(vm, e, U, &["set_mouseUsed"], 1, true, |_, _, _| Ok(None));
+    on(vm, e, U, &["GetMouseUsed", "get_mouseUsed"], 0, true, |e, _, _| Ok(boolean(gui(e)?.mouse_used)));
+    on(vm, e, U, &["SetMouseUsed", "set_mouseUsed"], 1, true, |e, _, a| {
+        gui(e)?.mouse_used = bool_arg(&a[0])?;
+        Ok(None)
+    });
     on(vm, e, U, &["get_systemCopyBuffer"], 0, true, |e, vm, _| {
         let t = gui(e)?.copy_buffer.clone();
         e.string(vm, &t)
@@ -272,16 +358,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         gui(e)?.copy_buffer = t;
         Ok(None)
     });
-    on(vm, e, U, &["AlignRectToDevice_Injected"], 4, true, |e, vm, a| {
-        let r = e.layouts.rect(vm, &a[0])?;
-        let aligned = [r[0].round(), r[1].round(), r[2].round(), r[3].round()];
-        crate::native::math::put(vm, &a[1], Value::I32(aligned[2] as i32))?;
-        crate::native::math::put(vm, &a[2], Value::I32(aligned[3] as i32))?;
-        e.layouts.put_rect(vm, &a[3], aligned)?;
-        Ok(None)
-    });
+    device::install(vm, e);
+    tooltips::install(vm, e);
     let _ = (get_field, put_fields);
 }
 
 mod containers56;
+mod controls;
+mod device;
 mod focus55;
+pub(super) mod gui_clip;
+mod tooltips;
+mod window_drag;
+mod window_order;

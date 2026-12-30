@@ -31,11 +31,13 @@ fn original_bulk_mesh_submeshes_publish_atomically_and_keep_total_indices() -> a
     } else {
         asm
     };
-    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(19));
+    let target = super::super::modern_mono::test_target()?;
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(wrong_target));
     bind::install(&mut vm, &wrong);
     assert!(!vm.has_any_binding(MESH, ARRAY, 5, true));
 
-    let e = session::empty_engine_for_target(&version, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&version, [640, 480], Some(target));
     bind::install(&mut vm, &e);
     assert!(vm.has_any_binding(MESH, ARRAY, 5, true));
     assert!(vm.has_any_binding(MESH, TRACKED, 5, true));
@@ -208,6 +210,44 @@ fn original_bulk_mesh_submeshes_publish_atomically_and_keep_total_indices() -> a
     );
     assert_eq!(super::super::mesh(&e, id)?.revision, revision);
     assert_eq!(super::super::mesh(&e, id)?.submeshes.len(), 2);
+
+    // DontRecalculateBounds keeps the caller's center, extents and
+    // relative vertex interval. The first row has a nonzero base.
+    let direct = vm.find_method(asm, MESH, "SetSubMesh", 3)?;
+    let get = vm.find_method(asm, MESH, "GetSubMesh", 1)?;
+    let set_bounds = vm.find_method(asm, DESC, "set_bounds", 1)?;
+    let set_first = vm.find_method(asm, DESC, "set_firstVertex", 1)?;
+    let set_count = vm.find_method(asm, DESC, "set_vertexCount", 1)?;
+    let custom = vm.new_array(descriptor.clone(), rows[1..].to_vec())?;
+    let _custom = vm.root(custom)?;
+    let row = |index| ManagedByRef::ArrayElement { array: custom, index };
+    for index in 0..2 {
+        let bounds = super::super::bounds_value(
+            &e, &mut vm, glam::Vec3::new(12., 9., 6.), glam::Vec3::new(17., 16., 15.),
+        )?;
+        vm.invoke(set_bounds.clone(), &[Value::ByRef(row(index)), bounds])?;
+        vm.invoke(set_first.clone(), &[Value::ByRef(row(index)), Value::I32(index as i32)])?;
+        vm.invoke(set_count.clone(), &[Value::ByRef(row(index)), Value::I32(7)])?;
+    }
+    let publish = [
+        mesh.clone(), Value::Object(custom), Value::I32(0), Value::I32(2), Value::I32(8),
+    ];
+    vm.invoke(public_array.clone(), &publish)?;
+    for i in 0..2 {
+        assert_eq!(
+            vm.invoke(get.clone(), &[mesh.clone(), Value::I32(i as i32)])?,
+            Some(vm.read_byref(&row(i))?),
+        );
+    }
+    let revision = super::super::mesh(&e, id)?.revision;
+    vm.invoke(set_count, &[Value::ByRef(row(0)), Value::I32(8)])?;
+    let bad = vm.read_byref(&row(0))?;
+    let single = vm.invoke(direct, &[mesh.clone(), Value::I32(0), bad, Value::I32(8)]).unwrap_err();
+    let bulk = vm.invoke(public_array, &publish).unwrap_err();
+    for err in [single, bulk] {
+        assert!(err.to_string().contains("Invalid submesh vertex range"), "{err}");
+    }
+    assert_eq!(super::super::mesh(&e, id)?.revision, revision);
 
     let mut native_array = vm.find_type(imports, "Unity.Collections.NativeArray`1")?;
     native_array.generic_args = vec![descriptor.clone()].into();

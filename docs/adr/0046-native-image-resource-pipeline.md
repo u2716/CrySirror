@@ -4,7 +4,7 @@ Status: accepted.
 
 ## Implementation
 
-The complete pinned arc_unpacker image inventory contains 96 decoder IDs.
+The pinned image inventory contains 96 decoder IDs.
 All 96 now have registered Rust implementations/adapters in the optional
 `crysirror-formats-arc` crate: A21, B37, C32, D5 and the reused CBG CPU decoder.
 The image ledger records 80 ported and 16 partial implementations. Combining

@@ -1,0 +1,30 @@
+[package]
+name = "crysirror-shiinario"
+description = "ShiinaRio SCN interpreter and WARC archives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+crysirror-audio.workspace = true
+crysirror-core.workspace = true
+crysirror-image.workspace = true
+crysirror-resource.workspace = true
+crysirror-runtime.workspace = true
+crysirror-tasks.workspace = true
+crysirror-video = { path = "../crysirror-video" }
+crysirror-x86.workspace = true
+encoding_rs = "0.8"
+flate2 = "1"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "no_vex", "no_evex", "no_xop", "no_d3now"] }
+log = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+sha1 = "0.11"
+
+[dev-dependencies]
+sha2 = "0.10.9"

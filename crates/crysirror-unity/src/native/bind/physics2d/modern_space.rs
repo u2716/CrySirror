@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Official Linux x64 Mono Physics2D component receiver ABI. The original
+//! Official desktop x64 Mono Physics2D component receiver ABI. The original
 //! managed wrappers pass an owned world id, not a host pointer.
 use super::*;
 use crate::native::bind::props::mono6;
@@ -9,7 +9,7 @@ const MOD: &str = "UnityEngine.Physics2DModule";
 const CORE: &str = "UnityEngine.CoreModule";
 const VECTOR2: &str = "UnityEngine.Vector2";
 
-const VERIFIED_PHYSICS2D: &[(&str, [u8; 16])] = &[
+const VERIFIED_LINUX_PHYSICS2D: &[(&str, [u8; 16])] = &[
     // Exact official framework metadata GUIDs.
     (
         "2023.1.22f1",
@@ -83,6 +83,22 @@ const VERIFIED_PHYSICS2D: &[(&str, [u8; 16])] = &[
     ),
 ];
 
+// Version, CoreModule, Physics2DModule. Hex pairs follow the raw metadata
+// #GUID byte order. Both modules must belong to the same Win64 build.
+// Receiver, ownership and argument types are still checked per call.
+const VERIFIED_WIN64: &[(&str, u128, u128)] = &[
+    ("2023.1.22f1", 0xbfa75dfe8e13e04f86b7b29cbdb30e52, 0xf21bbd6cb180e54dafe69f3200d153e3),
+    ("2023.2.22f1", 0x3d9b47514de40949bcdc6596bf679a77, 0x9b622c6f75439148a1d8e13ea2f3950b),
+    ("6000.0.85f2", 0x648e0658f184734a8517ad7a8ca0223a, 0x97189c98ca13d34f8a5f871cabeb80c6),
+    ("6000.1.17f1", 0xa14dd6d1df20d94b89fbed2d29591402, 0x89423613e23310409bc7de64025c3a16),
+    ("6000.2.15f1", 0x8e2707dc92f9b542a91366bdcd3e95e6, 0x3060d198161a314d857f571bbd345682),
+    ("6000.3.30f1", 0x2c86eb2a43afa444b0a00bbffc86d9b3, 0x4ae317b75d175647b4793eed83813318),
+    ("6000.4.12f1", 0xf014c73db8008a40b0fff23e356521f2, 0x5f153d329ee4b64bb9f2ee57d837da54),
+    ("6000.5.11f1", 0xfeabb878c92c6043809513165a28ff6a, 0x554488564392f04e8bb48255815e1949),
+    ("6000.6.12f1", 0xd28e34f892266d49ae70c499d24361ba, 0xac13050937279e47b3e4d7389278203d),
+    ("6000.7.0f1", 0x8cc33bacfa4e954886e1196671c0c015, 0xa1bb567f14ba764f9bb04fd8f1cdafda),
+];
+
 #[derive(Clone, Copy)]
 enum Action {
     LocalPoint,
@@ -148,9 +164,16 @@ impl TypedAbi {
                 .find_map(|(i, a)| (a.name == name).then_some((i, a.module_version_id)))
         };
         let ((asm, mvid), (core, core_mvid)) = (module(MOD)?, module(CORE)?);
-        if !mono6::verified_linux_core(e, core_mvid)
-            || !VERIFIED_PHYSICS2D.contains(&(e.unity_version.as_str(), mvid))
-        {
+        let version = e.unity_version.as_str();
+        let verified = match e.build_target {
+            Some(19) => VERIFIED_WIN64.contains(&(
+                version, u128::from_be_bytes(core_mvid), u128::from_be_bytes(mvid),
+            )),
+            Some(24) => mono6::verified_linux_core(e, core_mvid)
+                && VERIFIED_LINUX_PHYSICS2D.contains(&(version, mvid)),
+            _ => false,
+        };
+        if !verified {
             return None;
         }
         let (owner, vector) = (
@@ -307,6 +330,15 @@ fn query(
     e.layouts
         .put_vec2(vm, result, action.query(e, id, input)?)?;
     Ok(None)
+}
+
+#[cfg(test)]
+fn fixture_target() -> anyhow::Result<i32> {
+    match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => Ok(19),
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => Ok(24),
+        _ => anyhow::bail!("expected win64 or linux64 Physics2D modules"),
+    }
 }
 
 #[cfg(test)]

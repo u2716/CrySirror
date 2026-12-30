@@ -7,7 +7,7 @@
 //! arrays hold one `Value` per element. Reads materialize a fresh `Value`;
 //! writes encode it, truncating integers to the element width like the
 //! `stelem` family does.
-use super::{FieldHandle, FieldMap, StructValue, TypeHandle, Value};
+use super::{FieldHandle, FieldKeys, FieldMap, FieldValues, StructValue, TypeHandle, Value};
 use crate::{Error, Result};
 use std::sync::Arc;
 
@@ -133,10 +133,21 @@ impl PackedLayout {
         match &self.kind {
             PackedKind::Scalar(s) => s.read(b),
             PackedKind::Fields(fields) => {
-                let mut map = FieldMap::with_capacity(fields.len());
-                for (field, offset, layout) in fields {
-                    map.insert(field.clone(), layout.read(&b[*offset..*offset + layout.size]));
-                }
+                let entries = fields.iter().map(|(field, offset, layout)| {
+                    (field.clone(), layout.read(&b[*offset..*offset + layout.size]))
+                });
+                // Increasing metadata tokens prove uniqueness. Build both
+                // vectors before sharing the key table, avoiding a lookup
+                // and Arc::make_mut per field. Publicly constructed layouts
+                // can repeat handles and still need last-write-wins insertion.
+                let map = if fields.windows(2).all(|pair| pair[0].0.token < pair[1].0.token) {
+                    let (keys, values) = entries.unzip();
+                    FieldMap { keys: FieldKeys::new(keys), values: FieldValues::Owned(values) }
+                } else {
+                    let mut map = FieldMap::with_capacity(fields.len());
+                    map.extend(entries);
+                    map
+                };
                 Value::Struct(Box::new(StructValue { ty: self.ty.clone(), fields: map }))
             }
         }

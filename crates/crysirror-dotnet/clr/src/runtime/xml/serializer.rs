@@ -95,7 +95,7 @@ fn wrap(vm: &mut Runtime, error: Trap, message: &str) -> Trap {
 fn safe_point(vm: &mut Runtime) -> Result<()> {
     work(vm, 1)?;
     vm.thread_safepoint()?;
-    if vm.config.gc_stress || vm.config.gc_threshold > 0 && vm.heap.stats().live_objects >= vm.config.gc_threshold {
+    if vm.config.gc_stress || vm.config.gc_threshold > 0 && vm.heap.live_object_count() >= vm.config.gc_threshold {
         vm.collect_garbage_automatic()?;
     }
     Ok(())
@@ -177,14 +177,14 @@ fn call_checked(vm: &mut Runtime, e: &ExternalMethod, args: &[Value]) -> VmResul
         let plan = metadata::plan(vm, &ty)?;
         // Publish only a completed mapping identity. Recreate its immutable
         // metadata plan per operation; no hidden global cache pins assemblies.
-        set(vm, &args[0], TYPE, Value::Token(RuntimeToken::Type(plan.nodes[plan.root.node].ty.clone())))?;
+        set(vm, &args[0], TYPE, Value::Token(RuntimeToken::Type((plan.nodes[plan.root.node].ty.clone()).into())))?;
         return Ok(None);
     }
     let Value::Token(RuntimeToken::Type(ty)) = get(vm, &args[0], TYPE)? else {
         return Err(mapping("XmlSerializer has not been initialized.").into());
     };
     let plan = metadata::plan(vm, &ty)?;
-    for node in &plan.nodes { vm.transient_roots.push(Value::Token(RuntimeToken::Type(node.ty.clone()))); }
+    for node in &plan.nodes { vm.transient_roots.push(Value::Token(RuntimeToken::Type(node.ty.clone().into()))); }
     if e.name == "Serialize" {
         let outcome = vm.with_exception_boundary(|vm| {
             endpoint(vm, &args[1], WRITER_IMPL)?;

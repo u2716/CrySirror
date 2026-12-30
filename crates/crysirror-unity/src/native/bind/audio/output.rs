@@ -2,6 +2,11 @@
 //! Publish Unity AudioSources through the client's mixer. Archive/codec
 //! preparation runs on workers; scene destruction cancels unpublished voices.
 pub(super) mod capture;
+pub(super) mod echo;
+pub(super) mod history;
+mod playables;
+#[cfg(test)]
+mod transport_tests;
 use super::{Engine, Voice, props};
 use anyhow::{Context, Result, ensure};
 use crysirror_audio::fsb5;
@@ -37,6 +42,7 @@ enum Stage {
     Live,
 }
 struct Channel {
+    playable: Option<(isize, u64)>,
     id: u32,
     owner: i32,
     revision: u64,
@@ -44,18 +50,33 @@ struct Channel {
     level: f32,
     stage: Stage,
     controls: Option<Controls>,
+    applied_echo: Option<echo::Echo>,
+    // Clone only the shared publication handle, not decoded samples. This
+    // snapshot is retired with its voice, even if the clip gets reassigned.
+    pcm: Option<PcmAudio>,
     legacy3_seek: Option<u64>,
 }
 #[derive(Default)]
 pub(crate) struct Output {
+    playables: HashMap<isize, playables::Track>,
     next: u32,
     channels: Vec<Channel>,
     primary: HashMap<i32, u64>,
     /// The DSPGraph output-hook voice: channel and ring write cursor.
     hook_ring: Option<(u32, u32)>,
-    /// Providers playing through AudioSources: provider id → (channel,
-    /// ring cursor, time consumed up to).
-    provider_rings: HashMap<i32, (u32, u32, f64)>,
+    provider_rings: HashMap<i32, ProviderRing>,
+}
+
+#[derive(Clone, Copy)]
+struct ProviderRing {
+    source: Option<i32>,
+    channel: u32,
+    cursor: u32,
+    from: f64,
+    gain: f32,
+    pan: f32,
+    paused: bool,
+    echo: Option<echo::Echo>,
 }
 
 /// Frames in the output-hook ring (one voice streams every hook's mix).
@@ -196,7 +217,10 @@ pub(super) fn load_imported(
     let src = bank_source(e, id)?;
     let storage = e.storage.clone();
     let setups = e.audio()?.vorbis_setups.clone();
+    let timer = crate::native::session::tracing_transitions()
+        .then(|| e.audio().map(|a| a.preload_stats.worker_us.clone())).transpose()?;
     permit.spawn(move |cancel| {
+        let _timer = timer.map(|counter| super::loading::WorkerTimer(counter, std::time::Instant::now()));
         cancel.check()?;
         if mode == 2 {
             return Ok(super::loading::Data::Source(src));
@@ -208,50 +232,14 @@ pub(super) fn load_imported(
         if mode == 1 {
             return Ok(super::loading::Data::Source(Source::Encoded(encoded)));
         }
-        ensure!(
-            (1..=2).contains(&channels),
-            "readback of {channels}-channel AudioClip requires unprojected decoder output"
-        );
         let mut decoder = crysirror_audio::decoder::open_memory(encoded.bytes, None)?;
-        ensure!(
-            i64::from(decoder.sample_rate()) == rate,
-            "AudioClip encoded sample rate differs"
-        );
-        if let Some(actual) = decoder.channel_count() {
-            ensure!(
-                i64::from(actual) == channels,
-                "AudioClip encoded channel count differs"
-            );
-        }
-        let channels = channels as usize;
-        let mut samples = Vec::new();
-        let mut block = [[0.; 2]; 4096];
-        let mut count = 0usize;
-        loop {
-            cancel.check()?;
-            let n = decoder.read(&mut block)?;
-            if n == 0 {
-                break;
-            }
-            count = count.checked_add(n).context("AudioClip frame overflow")?;
-            ensure!(
-                count <= crysirror_core::service::MAX_PCM_FRAMES,
-                "AudioClip readback exceeds PCM capacity"
-            );
-            samples.try_reserve(n * channels)?;
-            for frame in &block[..n] {
-                samples.extend_from_slice(&frame[..channels]);
-            }
-        }
-        ensure!(count != 0, "empty AudioClip");
-        Ok(super::loading::Data::Pcm(super::clip::Resident {
-            frames: i32::try_from(count)?,
-            channels: channels as i32,
-            rate: i32::try_from(rate)?,
-            samples: Arc::new(samples),
-        }))
+        Ok(super::loading::Data::Pcm(resident::read(
+            &mut *decoder, channels, rate, &cancel,
+        )?))
     })
 }
+
+mod resident;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Controls {
@@ -260,8 +248,9 @@ struct Controls {
     rate: f32,
     paused: bool,
     looping: bool,
+    echo: Option<echo::Echo>,
 }
-fn listener_override(f: &crate::managed::Fields, path: &str) -> bool {
+pub(super) fn listener_override(f: &crate::managed::Fields, path: &str) -> bool {
     use crate::managed::Value;
     match props::field(f, path).or_else(|| f.get(path)) {
         Some(Value::Bool(v)) => *v,
@@ -275,10 +264,11 @@ impl Controls {
         let (f, _) = props::component_fields(e, id)?;
         let n = |key: &str, d: f32| f.float(key).map_or(d, |v| v as f32);
         let a = e.audio()?;
-        let gain = if f.bool("Mute") == Some(true) {
+        let gain = if a.config.disabled || f.bool("Mute") == Some(true) {
             0.
         } else {
             n("m_Volume", 1.)
+                * if shot { 1. } else { v.gain() }
                 * level
                 * if listener_override(&f, "crysirror.ignoreListenerVolume") {
                     1.
@@ -287,6 +277,7 @@ impl Controls {
                 }
         };
         let rate = n("m_Pitch", 1.);
+        let rate = if shot { rate } else { v.rate(rate) };
         ensure!(
             rate >= 0.,
             "reverse AudioSource playback requires reverse sample transport"
@@ -296,16 +287,22 @@ impl Controls {
         let mut gain = gain * group_gain;
         let rate = rate * group_pitch;
         let mut pan = (0.5 + 0.5 * n("Pan2D", 0.)).clamp(0., 1.);
-        let blend = spatial_blend(&f);
-        if blend > 0.
-            && let Some((attenuation, pan3)) = spatial(e, id, &f)?
+        let blend = super::remaining::override_value(&f, "crysirror.spatialBlend");
+        if blend.map_or_else(|| f.fields("panLevelCustomCurve").is_some(), |b| b > 0.)
+            && let Some((attenuation, pan3, fraction)) = spatial(e, id, &f)?
         {
+            let blend = blend.or_else(|| f.fields("panLevelCustomCurve")
+                .and_then(|curve| crate::particles::curve(curve, fraction)))
+                .unwrap_or(0.).clamp(0., 1.);
             gain *= 1. + (attenuation - 1.) * blend;
             pan += ((0.5 + 0.5 * pan3) - pan) * blend;
         }
+        gain = gain.clamp(0., 16.);
+        let echo = echo::resolve(e, id, &mut gain)?;
         let a = e.audio()?;
         Ok(Self {
-            gain: gain.clamp(0., 16.),
+            gain,
+            echo,
             pan: pan.clamp(0., 1.),
             rate: if rate == 0. { 1. } else { rate },
             paused: rate == 0.
@@ -315,20 +312,12 @@ impl Controls {
         })
     }
 }
-/// The 2D/3D blend: an explicit `spatialBlend`, else the spatial-blend
-/// curve's value at distance 0.
-fn spatial_blend(f: &crate::managed::Fields) -> f32 {
-    if let Some(v) = f.float("crysirror.spatialBlend") {
-        return (v as f32).clamp(0., 1.);
-    }
-    f.fields("panLevelCustomCurve").and_then(|c| crate::particles::curve(c, 0.)).unwrap_or(0.).clamp(0., 1.)
-}
 
 /// Distance attenuation and listener-relative pan (-1 left .. 1 right) of
 /// source `id` for the enabled AudioListener: logarithmic (min/d),
 /// linear or custom rolloff (curve over distance / max distance) between
 /// min and max distance; spread narrows the pan. Doppler is not applied.
-fn spatial(e: &Engine, id: i32, f: &crate::managed::Fields) -> Result<Option<(f32, f32)>> {
+fn spatial(e: &Engine, id: i32, f: &crate::managed::Fields) -> Result<Option<(f32, f32, f32)>> {
     let w = e.world()?;
     let listener = active_listener(&w);
     let Some(listener) = listener else { return Ok(None) };
@@ -339,17 +328,19 @@ fn spatial(e: &Engine, id: i32, f: &crate::managed::Fields) -> Result<Option<(f3
     let d = delta.length();
     let n = |key: &str, def: f32| f.float(key).map_or(def, |v| v as f32);
     let (min, max) = (n("MinDistance", 1.).max(1e-4), n("MaxDistance", 500.).max(1e-4));
+    let fraction = (d / max).clamp(0., 1.);
     let attenuation = match f.int("rolloffMode").unwrap_or(0) {
         1 => 1. - ((d - min) / (max - min).max(1e-4)).clamp(0., 1.),
-        2 => f.fields("rolloffCustomCurve").and_then(|c| crate::particles::curve(c, (d / max).clamp(0., 1.))).unwrap_or(1.),
-        _ => min / d.clamp(min, max),
+        2 => f.fields("rolloffCustomCurve").and_then(|c| crate::particles::curve(c, fraction)).unwrap_or(1.),
+        _ => min / d.clamp(min, max.max(min)),
     };
     let (_, rot, _) = lm.to_scale_rotation_translation();
     let local = rot.inverse() * delta;
     // Spread in degrees: a script override, else the curve (fraction of 360).
-    let spread = f.float("crysirror.spread").map(|v| v as f32).unwrap_or_else(|| f.fields("spreadCustomCurve").and_then(|c| crate::particles::curve(c, (d / max).clamp(0., 1.))).unwrap_or(0.) * 360.);
+    let spread = super::remaining::override_value(f, "crysirror.spread")
+        .unwrap_or_else(|| f.fields("spreadCustomCurve").and_then(|c| crate::particles::curve(c, fraction)).unwrap_or(0.) * 360.);
     let pan = if d > 1e-5 { (local.x / d) * (1. - spread.clamp(0., 360.).min(180.) / 180.) } else { 0. };
-    Ok(Some((attenuation.clamp(0., 1.), pan.clamp(-1., 1.))))
+    Ok(Some((attenuation.clamp(0., 1.), pan.clamp(-1., 1.), fraction)))
 }
 
 impl Channel {
@@ -458,12 +449,23 @@ impl Output {
                 Err(crysirror_core::Error::Unsupported(_)) => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
+            if let Some((id, serial)) = channel.playable {
+                playables::observe(id, serial, status.map(|s| (s.position_frames, s.source_rate, s.source_playing && !s.paused)))?;
+                continue;
+            }
             if let Some(voice) = e.audio()?.voices.get_mut(&channel.owner)
                 .filter(|v| v.playing && v.revision == channel.revision)
             {
-                voice.observed_source_frame = status
-                    .filter(|snapshot| snapshot.source_rate > 0)
-                    .map(|snapshot| (snapshot.position_frames, snapshot.source_rate));
+                if let Some(s) = status.filter(|s| s.source_rate > 0) {
+                    if let (Some(pcm), Some(controls)) = (&channel.pcm, channel.controls) {
+                        voice.observe_pcm(&s, pcm, controls);
+                    }
+                    let position = match s.source_frames {
+                        Some(n) if s.looping && n > 0 => s.position_frames % n,
+                        _ => s.position_frames,
+                    };
+                    voice.observed_source_frame = Some((position, s.source_rate));
+                }
             }
         }
         Ok(())
@@ -491,6 +493,7 @@ impl Output {
             .checked_add(1)
             .context("Unity audio channel space exhausted")?;
         self.channels.push(Channel {
+            playable: None,
             id: self.next,
             owner,
             revision,
@@ -498,6 +501,8 @@ impl Output {
             level,
             stage,
             controls: None,
+            applied_echo: None,
+            pcm: None,
             legacy3_seek: None,
         });
         Ok(())
@@ -506,36 +511,92 @@ impl Output {
     /// Stream each AudioSource-registered provider (clip_provider) as a
     /// ring voice at the provider's rate, consuming its queue in real time.
     fn sync_providers(&mut self, e: &Engine, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
-        let registered: Vec<(i32, i32)> = e.audio()?.provider_sources.iter().map(|(&p, &s)| (p, s)).collect();
-        let stale: Vec<i32> = self.provider_rings.keys().copied().filter(|p| !registered.iter().any(|r| r.0 == *p)).collect();
+        let mut registered: Vec<(i32, Option<i32>)> = {
+            let audio = e.audio()?;
+            if audio.config.disabled {
+                Vec::new()
+            } else {
+                audio.provider_sources.iter().map(|(&p, &s)| (p, s)).collect()
+            }
+        };
+        // A clip may outlive its output GameObject. Stop its old ring on
+        // the same sync as a disconnect, never reroute a deleted source
+        // to the direct (None) output. Do not nest World and Audio locks.
+        if registered.iter().any(|(_, source)| source.is_some()) {
+            let mut retired = Vec::new();
+            {
+                let w = e.world()?;
+                registered.retain(|&(id, source)| {
+                    let alive = source.is_none_or(|s| w.objects.contains_key(&s));
+                    if !alive { retired.push(id); }
+                    alive
+                });
+            }
+            if !retired.is_empty() {
+                let mut audio = e.audio()?;
+                for id in retired { audio.provider_sources.remove(&id); }
+            }
+        }
+        // A provider can disconnect and register on another source in a
+        // single update. Never play the previous source's ring on that route.
+        let stale: Vec<i32> = self.provider_rings.iter()
+            .filter_map(|(&p, r)| (!registered.contains(&(p, r.source))).then_some(p))
+            .collect();
         for p in stale {
-            if let Some((channel, ..)) = self.provider_rings.remove(&p) {
+            if let Some(ProviderRing { channel, .. }) = self.provider_rings.remove(&p) {
                 host.submit_audio(client, AudioRequest::Stop { channel, fade_ms: 0. })?;
             }
         }
         let now = e.clock()?.realtime;
         for (p, source) in registered {
             let Some((channels, rate)) = super::provider::format(e, p)? else { continue };
+            // Playback speed belongs to the producer. Apply the source's
+            // live mix and pause state, without retiming the provider queue.
+            let (gain, pan, paused, echo) = if let Some(owner) = source {
+                let voice = e.audio()?.voices.get(&owner).cloned().unwrap_or_default();
+                let mix = Controls::read(e, owner, 1., false, &voice)?;
+                (mix.gain, mix.pan, mix.paused, mix.echo)
+            } else {
+                (1., 0.5, false, None)
+            };
             let (channel, cursor, from) = match self.provider_rings.get(&p) {
-                Some(&r) => r,
+                Some(&r) => {
+                    let channel = r.channel;
+                    if r.gain != gain {
+                        host.submit_audio(client, AudioRequest::SetGain { channel, gain, fade_ms: 0. })?;
+                    }
+                    if r.pan != pan {
+                        host.submit_audio(client, AudioRequest::SetPan { channel, pan, fade_ms: 0. })?;
+                    }
+                    if r.paused != paused {
+                        host.submit_audio(client, AudioRequest::Pause { channel, paused, fade_ms: 0. })?;
+                    }
+                    (channel, r.cursor, if r.paused { now } else { r.from })
+                }
                 None => {
                     self.next = self.next.checked_add(1).context("Unity audio channel space exhausted")?;
-                    let volume = props::get_num(e, source, "m_Volume", 1.0)? as f32;
-                    let mute = props::component_fields(e, source).map(|(f, _)| f.bool("Mute") == Some(true)).unwrap_or(false);
-                    let parameters = AudioParameters { gain: if mute { 0. } else { volume }, rate: 1., pan: 0.5, looping: true, ..Default::default() };
+                    let parameters = AudioParameters { gain, rate: 1., pan, paused, looping: true, ..Default::default() };
                     host.submit_audio(client, AudioRequest::PlayPcmRing { channel: self.next, rate, frames: vec![[0.; 2]; HOOK_RING as usize], start_frame: 0, parameters })?;
                     (self.next, 0, now)
                 }
             };
+            if self.provider_rings.get(&p).and_then(|r| r.echo) != echo {
+                host.submit_audio(client, AudioRequest::SetEcho { channel, effect: echo.map(|s| s.spec) })?;
+            }
             let due = ((now - from).max(0.) * f64::from(rate)) as usize;
             let samples = super::provider::take_samples(e, p, due.min(HOOK_RING as usize) * channels)?.unwrap_or_default();
             let mut frames: Vec<[f32; 2]> = samples.chunks_exact(channels).map(|f| if channels == 1 { [f[0], f[0]] } else { [f[0], f[1]] }).collect();
             // An underrun plays silence rather than stale ring frames.
             frames.resize(due.min(HOOK_RING as usize), [0.; 2]);
             if !frames.is_empty() {
-                host.submit_audio(client, AudioRequest::PcmRingWrite { channel, offset: cursor, frames: frames.clone() })?;
+                host.submit_audio(client, AudioRequest::PcmRingWrite { channel, offset: cursor, frames })?;
             }
-            self.provider_rings.insert(p, (channel, (cursor + frames.len() as u32) % HOOK_RING, from + due as f64 / f64::from(rate)));
+            let written = due.min(HOOK_RING as usize) as u32;
+            self.provider_rings.insert(p, ProviderRing {
+                source, channel, gain, pan, paused, echo,
+                cursor: (cursor + written) % HOOK_RING,
+                from: from + due as f64 / f64::from(rate),
+            });
         }
         Ok(())
     }
@@ -548,7 +609,11 @@ impl Output {
         pool: &TaskPool,
     ) -> Result<()> {
         let hook_pcm = std::mem::take(&mut e.dsp.lock().map_err(|_| anyhow::anyhow!("DSPGraph lock"))?.pcm);
-        if !hook_pcm.is_empty() {
+        if e.audio()?.config.disabled {
+            if let Some((channel, _)) = self.hook_ring.take() {
+                host.submit_audio(client, AudioRequest::Stop { channel, fade_ms: 0. })?;
+            }
+        } else if !hook_pcm.is_empty() {
             let (channel, cursor) = match self.hook_ring {
                 Some(r) => r,
                 None => {
@@ -563,25 +628,31 @@ impl Output {
             self.hook_ring = Some((channel, (cursor + tail.len() as u32) % HOOK_RING));
         }
         self.sync_providers(e, host, client)?;
+        super::listener::refresh(e)?;
         let now = e.clock()?.realtime;
         let voices: BTreeMap<i32, (Voice, Vec<(i32, f64, f32)>)> = e
             .audio()?
             .voices
             .iter_mut()
             .map(|(&id, v)| {
-                if v.scheduled_end.is_some_and(|end| now >= end) {
+                if v.scheduled_end.is_some_and(|end| v.clock(now) >= end) {
                     v.playing = false;
                     v.cursor = 0.;
+                    v.observed_source_frame = None;
+                    v.history = None;
                     v.scheduled_end = None;
                 }
                 let shots = std::mem::take(&mut v.one_shots);
                 (id, (v.clone(), shots))
             })
             .collect();
+        if e.since(2023, 2) {
+            self.sync_playables(e, super::listener::dsp_time(e)?)?;
+        }
         self.primary.retain(|id, _| voices.contains_key(id));
         for (&owner, (v, shots)) in &voices {
             if v.playing
-                && v.started <= now
+                && v.started <= v.paused_at.unwrap_or(v.clock(now))
                 && let Some(clip) = v.clip
                 && self.primary.get(&owner) != Some(&v.revision)
             {
@@ -595,7 +666,12 @@ impl Output {
         let mut i = 0;
         while i < self.channels.len() {
             let c = &mut self.channels[i];
-            let current = voices.get(&c.owner).map(|x| &x.0).filter(|v| {
+            let track = c.playable.and_then(|(id, _)| self.playables.get(&id));
+            let current = if c.playable.is_some() {
+                track.map(|t| &t.voice)
+            } else {
+                voices.get(&c.owner).map(|x| &x.0)
+            }.filter(|v| {
                 if c.one_shot {
                     c.revision == v.stop_shots
                 } else {
@@ -620,6 +696,9 @@ impl Output {
                 continue;
             };
             let mut settings = Controls::read(e, c.owner, c.level, c.one_shot, v)?;
+            if let Some(track) = track {
+                track.controls(&mut settings)?;
+            }
             if e.audio()?.capture.is_some() {
                 settings.gain = 0.;
             }
@@ -652,13 +731,31 @@ impl Output {
                 },
                 Stage::Converting(job) => {
                     if let Some(source) = job.poll_owner()? {
+                        // timeSamples addresses decoded frames, not interleaved
+                        // scalars. A millisecond seek loses up to 24 frames at
+                        // 48 kHz. Keep old FMOD presets and one-shots distinct.
+                        let start_frame = if c.one_shot {
+                            None
+                        } else if v.legacy3_start_frame.is_some() || v.cursor == 0. {
+                            v.legacy3_start_frame
+                        } else {
+                            let rate = match &source {
+                                Prepared::Pcm(pcm) => f64::from(pcm.sample_rate()),
+                                Prepared::Encoded(_) => match v.clip {
+                                    Some(clip) => super::playback_frequency(e, clip)?,
+                                    None => 0.,
+                                },
+                            };
+                            (rate > 0. && rate.is_finite())
+                                .then(|| (v.cursor * rate).round() as u64)
+                        };
                         let parameters = AudioParameters {
                             start_ms: if c.one_shot {
                                 0
                             } else {
                                 (v.cursor * 1000.).round() as u64
                             },
-                            start_frame: if c.one_shot { None } else { v.legacy3_start_frame },
+                            start_frame,
                             gain: settings.gain,
                             rate: settings.rate,
                             pan: settings.pan,
@@ -677,6 +774,11 @@ impl Output {
                                 },
                             )?),
                             Prepared::Pcm(source) => {
+                                if !c.one_shot && c.playable.is_none()
+                                    && e.build_target == Some(24) && e.since(2023, 1)
+                                {
+                                    c.pcm = Some(source.clone());
+                                }
                                 host.submit_audio(
                                     client,
                                     AudioRequest::PlayPcm {
@@ -770,6 +872,9 @@ impl Output {
                         c.update_legacy3_cursor(e, host, client, v)?;
                     }
                     if !settings.paused && !playing {
+                        if let Some((id, serial)) = c.playable {
+                            playables::observe(id, serial, None)?;
+                        }
                         c.release_legacy3_seek(host, client)?;
                         if !c.one_shot && v.legacy3_start_frame.is_some()
                             && let Some(state) = e.audio()?.voices.get_mut(&c.owner)
@@ -791,6 +896,18 @@ impl Output {
                     }
                 }
             }
+            // The host accepts effects only on published channels. Do not
+            // recreate the delay line on each sync, or feedback is lost.
+            if matches!(c.stage, Stage::Live) {
+                let echo = c.controls.and_then(|s| s.echo);
+                if echo != c.applied_echo {
+                    host.submit_audio(client, AudioRequest::SetEcho {
+                        channel: c.id,
+                        effect: echo.map(|s| s.spec),
+                    })?;
+                    c.applied_echo = echo;
+                }
+            }
             i += 1;
         }
         Ok(())
@@ -800,50 +917,63 @@ impl Output {
 /// A decoder kept per clip for sample taps (GetOutputData/GetSpectrumData
 /// of clips without readable PCM). Reads seek only when the window moves
 /// backwards or jumps ahead.
-struct Tap {
+pub(super) struct Tap {
     decoder: Box<dyn crysirror_audio::decoder::AudioSource>,
     next: u64,
 }
 
-fn taps() -> Result<std::sync::MutexGuard<'static, HashMap<i32, Tap>>> {
-    static TAPS: std::sync::OnceLock<Mutex<HashMap<i32, Tap>>> = std::sync::OnceLock::new();
-    TAPS.get_or_init(Default::default).lock().map_err(|_| anyhow::anyhow!("audio tap lock"))
-}
-
 /// A decoder over a clip's imported or runtime samples (stereo frames).
 pub(crate) fn clip_decoder(e: &Engine, clip: i32) -> Result<Box<dyn crysirror_audio::decoder::AudioSource>> {
-    static SETUPS: std::sync::OnceLock<Mutex<HashMap<u32, Vec<u8>>>> = std::sync::OnceLock::new();
     let src = source(e, clip)?;
-    Ok(match convert(src, &*e.storage, SETUPS.get_or_init(Default::default), &Default::default())? {
+    let setups = e.audio()?.vorbis_setups.clone();
+    Ok(match convert(src, &*e.storage, &setups, &Default::default())? {
         Prepared::Encoded(stream) => crysirror_audio::decoder::open_memory(stream.bytes, None)?,
         Prepared::Pcm(pcm) => crysirror_audio::decoder::open_pcm(pcm),
     })
 }
 
+// A source-frame observation round-tripped through seconds can land one
+// ulp below the integer (e.g. 27 at 48 kHz). Keep true fractional positions
+// truncated so a tap never looks ahead to an unplayed frame.
+fn tap_end(seconds: f64, rate: u32) -> u64 {
+    let pos = seconds.max(0.) * f64::from(rate);
+    (pos + pos * f64::EPSILON) as u64
+}
+
 /// `n` stereo frames of a clip ending at `seconds`, and the clip rate.
 pub(crate) fn tap_window(e: &Engine, clip: i32, seconds: f64, n: usize) -> Result<(u32, Vec<[f32; 2]>)> {
-    let mut map = taps()?;
-    if !map.contains_key(&clip) {
-        static SETUPS: std::sync::OnceLock<Mutex<HashMap<u32, Vec<u8>>>> = std::sync::OnceLock::new();
-        let src = source(e, clip)?;
-        let decoder: Box<dyn crysirror_audio::decoder::AudioSource> = match convert(src, &*e.storage, SETUPS.get_or_init(Default::default), &Default::default())? {
-            Prepared::Encoded(stream) => crysirror_audio::decoder::open_memory(stream.bytes, None)?,
-            Prepared::Pcm(pcm) => crysirror_audio::decoder::open_pcm(pcm),
-        };
-        if map.len() >= 8 {
-            map.clear();
+    // Mutable resident clips must reflect SetData immediately. Reading the
+    // current buffer also avoids allocating a second decoded clip for a meter.
+    let cached = {
+        let mut audio = e.audio()?;
+        if let Some(pcm) = audio.runtime_clips.get(&clip).filter(|p| matches!(p.channels, 1 | 2)) {
+            let rate = pcm.rate as u32;
+            let end = usize::try_from(tap_end(seconds, rate)).unwrap_or(usize::MAX);
+            let mut out = vec![[0.; 2]; n];
+            let width = pcm.channels as usize;
+            for (frame, sample) in out[n.saturating_sub(end)..].iter_mut().zip(
+                pcm.samples.chunks_exact(width).skip(end.saturating_sub(n))
+            ) {
+                *frame = [sample[0], sample[width - 1]];
+            }
+            return Ok((rate, out));
         }
-        map.insert(clip, Tap { decoder, next: 0 });
-    }
-    let tap = map.get_mut(&clip).context("audio tap")?;
+        audio.taps.remove(&clip)
+    };
+    // Instance IDs are local to a player. Never reuse a different session's
+    // decoder, and do not hold the audio lock during asset reads or seeks.
+    let mut tap = match cached {
+        Some(tap) => tap,
+        None => Tap { decoder: clip_decoder(e, clip)?, next: 0 },
+    };
     let rate = tap.decoder.sample_rate();
-    let end = (seconds.max(0.0) * f64::from(rate)) as u64;
+    let end = tap_end(seconds, rate);
     let start = end.saturating_sub(n as u64);
     if start < tap.next || start > tap.next + u64::from(rate) {
         tap.decoder.seek(start.min(tap.decoder.frame_count().unwrap_or(u64::MAX)))?;
         tap.next = start;
     }
-    let mut skip = vec![[0.0f32; 2]; 4096];
+    let mut skip = vec![[0.0f32; 2]; (start.saturating_sub(tap.next)).min(4096) as usize];
     while tap.next < start {
         let want = ((start - tap.next) as usize).min(skip.len());
         let got = tap.decoder.read(&mut skip[..want])?;
@@ -863,6 +993,11 @@ pub(crate) fn tap_window(e: &Engine, clip: i32, seconds: f64, n: usize) -> Resul
         done += got;
     }
     tap.next += (done - lead) as u64;
+    let mut audio = e.audio()?;
+    if audio.taps.len() >= 8 && let Some(&key) = audio.taps.keys().next() {
+        audio.taps.remove(&key);
+    }
+    audio.taps.insert(clip, tap);
     Ok((rate, out))
 }
 

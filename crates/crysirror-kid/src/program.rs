@@ -10,10 +10,10 @@
 use crate::{
     compose::Compositor,
     machine::{Event, Machine, Stop},
-    player::{Library, Request},
+    player::{Draw, FONT, Layer, Library, Request, wrap},
     profile::Profile,
 };
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 /// The program's frames per second.
 const FRAMES_PER_SECOND: u64 = 60;
@@ -34,6 +34,9 @@ pub struct ProgramPlayer<L> {
     ended: bool,
     /// Whether the picture changed since [`ProgramPlayer::take_picture`].
     changed: bool,
+    reading: bool,
+    selected: usize,
+    captions: [Option<(i32, String)>; 2],
 }
 
 impl<L: Library> ProgramPlayer<L> {
@@ -52,6 +55,9 @@ impl<L: Library> ProgramPlayer<L> {
             movie: false,
             ended: false,
             changed: true,
+            reading: false,
+            selected: 0,
+            captions: [None, None],
         })
     }
 
@@ -102,9 +108,44 @@ impl<L: Library> ProgramPlayer<L> {
         if self.machine.tick(&self.library)? {
             self.wait = 0;
         }
-        self.wait -= 1;
+        // Keep animation threads ticking while the reader sees the page.
+        let confirm = self.machine.buttons & 0x110 != 0;
+        if self.reading && (confirm || keys & 0x40 != 0) {
+            self.machine.mark_read();
+            self.reading = false;
+            self.machine.buttons &= !0x110;
+        }
+        if let Some(choice) = self.machine.choice() {
+            let visible: Vec<_> = choice
+                .options
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.1)
+                .map(|(i, _)| i)
+                .collect();
+            if !visible.is_empty() {
+                let count = visible.len();
+                self.selected %= count;
+                if self.machine.buttons & 4 != 0 {
+                    self.selected = (self.selected + count - 1) % count;
+                } else if self.machine.buttons & 8 != 0 {
+                    self.selected = (self.selected + 1) % count;
+                } else if let [100..=699, y] = self.machine.pointer {
+                    let row = y - (300 - 22 * count as i32);
+                    if row >= 0 && (row / 44) < count as i32 {
+                        self.selected = (row / 44) as usize;
+                    }
+                }
+                if confirm {
+                    self.machine.choose(visible[self.selected])?;
+                    self.machine.buttons &= !0x110;
+                    self.selected = 0;
+                }
+            }
+        }
+        self.wait = self.wait.saturating_sub(1);
         for _ in 0..100 {
-            if self.wait > 0 || self.movie {
+            if self.wait > 0 || self.movie || self.reading || self.machine.choice().is_some() {
                 break;
             }
             match self.machine.run(&self.library, BUDGET)? {
@@ -119,12 +160,26 @@ impl<L: Library> ProgramPlayer<L> {
                     self.requests.push(Request::Quit);
                     break;
                 }
-                stop @ (Stop::Text | Stop::Pause(_) | Stop::Choice) => {
-                    // The program shows text and choices with its own routines.
-                    bail!("KID program stopped for {stop:?}, which it draws itself")
+                Stop::Text => {
+                    self.reading = true;
+                    self.machine.checkpoint = Some(self.machine.save());
+                    break;
                 }
+                Stop::Pause(ticks) => self.wait = ticks.max(1),
+                Stop::Choice => break,
                 Stop::Scene { .. } | Stop::Pan { .. } => {}
             }
+        }
+        // A load initiated by a background thread must not replace the
+        // scheduler while the machine is walking its thread list.
+        if let Some(slot) = self.machine.restore_slot.take() {
+            self.machine.restore_checkpoint(slot, &self.library)?;
+            self.wait = 0;
+            self.reading = true;
+            self.selected = 0;
+            self.movie = false;
+            self.compositor = Compositor::default();
+            self.compositor.start(&self.library)?;
         }
         self.events()?;
         let sprites = self.machine.sprites(false);
@@ -133,12 +188,142 @@ impl<L: Library> ProgramPlayer<L> {
         Ok(())
     }
 
+    // Native scripts own the background and window sprites. The host owns
+    // font selection and measurement, just as it does in the semantic player.
+    pub(crate) fn overlays(&self) -> Vec<Layer> {
+        let mut draws = Vec::new();
+        for (row, caption) in self.captions.iter().enumerate() {
+            let Some((id, text)) = caption else { continue };
+            let y = 30 * row as i32;
+            for sprite in self
+                .machine
+                .sprites(false)
+                .iter()
+                .filter(|sprite| sprite.surface == *id)
+            {
+                let [sx, sy, _, height] = sprite.source;
+                if y < sy || y >= sy + height {
+                    continue;
+                }
+                let x = if row == 0 {
+                    0
+                } else {
+                    (750 - 30 * text.chars().count() as i32).max(0)
+                };
+                draws.push(Draw::Text {
+                    at: [
+                        (sprite.at[0] + x - sx) as f32,
+                        (sprite.at[1] + y - sy) as f32,
+                    ],
+                    size: 24.,
+                    color: [255; 4],
+                    text: text.clone(),
+                });
+            }
+        }
+        for (x, y, text) in self.machine.screen_text() {
+            draws.push(Draw::Text {
+                at: [x as f32, y as f32],
+                size: 20.,
+                color: [255; 4],
+                text,
+            });
+        }
+        if let Some(first) = self.machine.review_start() {
+            for (row, line) in self.machine.log.iter().skip(first).take(16).enumerate() {
+                draws.push(Draw::Text {
+                    at: [40., 62. + 32. * row as f32],
+                    size: FONT,
+                    color: [255; 4],
+                    text: line.text.clone(),
+                });
+            }
+        } else if let Some(choice) = self.machine.choice() {
+            let visible = choice.options.iter().filter(|o| o.1).collect::<Vec<_>>();
+            let top = 300. - 22. * visible.len() as f32;
+            for (row, (label, _)) in visible.into_iter().enumerate() {
+                let y = top + 44. * row as f32;
+                draws.push(Draw::Fill {
+                    rect: [100., y, 600., 42.],
+                    color: if row == self.selected {
+                        [37, 89, 151, 240]
+                    } else {
+                        [16, 24, 51, 215]
+                    },
+                });
+                draws.push(Draw::Text {
+                    at: [120., y + 6.],
+                    size: FONT,
+                    color: [255; 4],
+                    text: label.clone(),
+                });
+            }
+        } else if self.reading
+            || self.wait > 0 && !self.machine.scene().box_hidden && self.machine.in_conversation()
+        {
+            let page = &self.machine.scene().page;
+            let scale = if page.large { 2 } else { 1 };
+            for (i, text) in wrap(&page.text, 54 / scale).into_iter().enumerate() {
+                draws.push(Draw::Text {
+                    at: [68., 445. + (i * scale) as f32 * 32.],
+                    size: FONT * scale as f32,
+                    color: self.machine.dialogue_color(),
+                    text,
+                });
+            }
+        }
+        if draws.is_empty() {
+            Vec::new()
+        } else {
+            vec![Layer { draws, opacity: 1. }]
+        }
+    }
+
     fn events(&mut self) -> Result<()> {
         for event in self.machine.take_events() {
             let gain = |volume: i32| volume.clamp(0, 100) as f32 / 100.0;
             self.requests.push(match event {
                 Event::Surface(op) => {
-                    self.compositor.apply(&op, &self.library)?;
+                    use crate::surface::SurfaceOp;
+                    match &op {
+                        SurfaceOp::TrackTitle { id, track } => {
+                            let text = self.library.caption(
+                                false,
+                                *track as usize,
+                                self.machine.encoding,
+                            )?;
+                            self.captions[0] = Some((*id, text));
+                        }
+                        SurfaceOp::SceneName { id, scene, .. } => {
+                            let text = self.library.caption(
+                                true,
+                                *scene as usize,
+                                self.machine.encoding,
+                            )?;
+                            self.captions[1] = Some((*id, format!("「{text}」")));
+                        }
+                        _ => {
+                            for (row, caption) in self.captions.iter_mut().enumerate() {
+                                if let Some((surface, _)) = caption {
+                                    let clear = match &op {
+                                        SurfaceOp::Free(id)
+                                        | SurfaceOp::Fill { id, .. }
+                                        | SurfaceOp::Create { id, .. } => id == surface,
+                                        SurfaceOp::FillRect { id, rect, .. } => {
+                                            id == surface
+                                                && rect[1] <= row as i32 * 30
+                                                && rect[1].saturating_add(rect[3]) > row as i32 * 30
+                                        }
+                                        _ => false,
+                                    };
+                                    if clear {
+                                        *caption = None;
+                                    }
+                                }
+                            }
+                            self.compositor.apply(&op, &self.library)?;
+                        }
+                    }
                     continue;
                 }
                 Event::Music { track, volume } => Request::Music {
@@ -160,7 +345,11 @@ impl<L: Library> ProgramPlayer<L> {
                 Event::VoiceStop => Request::StopVoice,
                 // The program draws its effects through thread pictures, and its
                 // wallpaper menu reads the unlocks itself.
-                Event::Effect(_) | Event::EffectStop | Event::Wallpaper(_) => continue,
+                Event::MovieClose
+                | Event::Score(_)
+                | Event::Effect(_)
+                | Event::EffectStop
+                | Event::Wallpaper(_) => continue,
             });
         }
         Ok(())

@@ -25,6 +25,9 @@ pub(crate) enum FastOp {
     Br { to: u32 },
     BrTrue { to: u32, next: u32 },
     BrFalse { to: u32, next: u32 },
+    /// A load immediately followed by a validated brtrue/brfalse. The
+    /// branch at `next` remains independently executable.
+    TestLoad { local: bool, index: u16, next: u32, if_true: u32, if_false: u32 },
     /// `kind` uses the same numbering as `step` (3 = beq .. 12 = blt.un).
     BrCmp { kind: u8, to: u32, next: u32 },
     Binary { op: u16, next: u32 },
@@ -55,8 +58,8 @@ pub(crate) enum FastOp {
     LdElemA { site: u32, steps: u8, next: u32 },
     LdInd { op: u16, next: u32 },
     StInd { op: u16, next: u32 },
-    LdObj { next: u32 },
-    StObj { next: u32 },
+    LdObj { site: u32, next: u32 },
+    StObj { site: u32, next: u32 },
     InitObj { site: u32, next: u32 },
     Box { site: u32, next: u32 },
     /// `constrained.` before the `callvirt` at `next`.
@@ -91,10 +94,11 @@ impl Store {
 enum Action {
     Frame(Arc<PreparedMethod>),
     /// A bodyless method bound by the host.
-    Host { callback: HostCallback, method: MethodHandle, returns: bool },
+    Host { callback: PreparedHost, method: MethodHandle, returns: bool },
     Nop,
     Const(Value),
     Get(FieldHandle, u32),
+    LocalGet { method: Arc<PreparedMethod>, field: Arc<FieldHandle>, index: u32 },
     Set(FieldHandle, u32, Store),
 }
 pub(crate) struct Callee {
@@ -115,8 +119,10 @@ pub(crate) enum Site {
     Empty,
     /// The slow path always handles this site.
     Never,
-    Field { field: FieldHandle, index: u32, store: Store, in_place: bool },
-    Static { field: FieldHandle, store: Store },
+    Field { field: Arc<FieldHandle>, index: u32, store: Store, in_place: bool },
+    Static { field: Arc<FieldHandle>, store: Store },
+    /// A resolved core readonly field, never a store plan or a cached value.
+    CoreStatic(Arc<FieldHandle>),
     Element(TypeHandle),
     Cast { ty: TypeHandle, seen: Option<(TypeHandle, bool)> },
     Call(Arc<Callee>),
@@ -133,6 +139,10 @@ pub(crate) enum Site {
     Constrained { argc: usize },
     ListItem { list: TypeHandle, data: FieldHandle, count: FieldHandle },
     ListCount { list: TypeHandle, data: FieldHandle, count: FieldHandle },
+    /// Only the closed intrinsic type. Storage and size can change on every call.
+    ListAdd(TypeHandle),
+    LinkedNode(linked_priority::NodeRead),
+    Stack(collections_extra::StackCall),
     /// Invocation of a delegate with one closed or static IL target.
     Delegate { argc: usize, seen: Option<(MethodHandle, Arc<PreparedMethod>)> },
     New { owner: TypeHandle, method: Arc<PreparedMethod>, params: usize, empty: bool },
@@ -142,7 +152,9 @@ pub(crate) enum Site {
 pub(crate) enum Builtin {
     /// The base constructor of every class, `Object::.ctor()`.
     ObjectInit,
+    IdentityHash,
     ObjectEquals,
+    ReferenceEquals,
     StringLength,
     StringChar,
     StringEmpty,
@@ -156,6 +168,29 @@ fn read<const N: usize>(code: &[u8], at: usize) -> Option<[u8; N]> {
     code.get(at..at + N)?.try_into().ok()
 }
 
+/// Some CIL compilers spill a getter's result into a local and jump to
+/// the very next instruction. Accept only the complete seven-instruction
+/// body, without prefixes, handlers, conversions or an addressable local.
+fn local_get_token(method: &PreparedMethod) -> Option<u32> {
+    let sig = &method.definition.signature;
+    let body = &method.body;
+    if !sig.has_this || !sig.params.is_empty() || method.definition.impl_flags & 0x20 != 0
+        || body.max_stack == 0 || !body.exception_clauses.is_empty()
+        || body.locals.as_slice() != std::slice::from_ref(&sig.return_type)
+        || !matches!(sig.return_type, TypeSig::I | TypeSig::U | TypeSig::I4 | TypeSig::U4
+            | TypeSig::I8 | TypeSig::U8 | TypeSig::Bool | TypeSig::Object | TypeSig::String | TypeSig::Class(_))
+    {
+        return None;
+    }
+    match body.code.as_slice() {
+        [0x00, 0x02, 0x7b, _, _, _, _, 0x0a, 0x38, 0, 0, 0, 0, 0x06, 0x2a]
+        | [0x00, 0x02, 0x7b, _, _, _, _, 0x0a, 0x2b, 0, 0x06, 0x2a] => {
+            Some(u32::from_le_bytes(read(&body.code, 3)?))
+        }
+        _ => None,
+    }
+}
+
 /// Decode `code`; an instruction whose operands or branch targets cannot be
 /// confirmed against the validated boundaries stays `Slow`.
 pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>, Arc<[u32]>) {
@@ -163,6 +198,7 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
     let mut out = vec![FastOp::Slow; code.len()];
     let fits = |v: usize| u32::try_from(v).ok();
     let mut pc = 0usize;
+    let mut previous = 0usize;
     while pc < code.len() {
         let start = pc;
         let first = code[pc];
@@ -227,13 +263,15 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
                     FastOp::Conv { op, next: next(0)? }
                 }
                 0xfe01..=0xfe05 => FastOp::Cmp { op, next: next(0)? },
-                0x28 | 0x6f | 0x73 | 0x74 | 0x75 | 0x7b | 0x7c | 0x7d | 0x7e | 0x80 | 0x8c | 0x8f | 0xa3 | 0xfe15 | 0xfe16 => {
+                0x28 | 0x6f | 0x71 | 0x81 | 0x73 | 0x74 | 0x75 | 0x7b | 0x7c | 0x7d | 0x7e | 0x80 | 0x8c | 0x8f | 0xa3 | 0xfe15 | 0xfe16 => {
                     let token = u32::from_le_bytes(read(code, at0)?);
                     let next = next(4)?;
                     let site = u32::try_from(tokens.len()).ok()?;
                     tokens.push(token);
                     match op {
                         0x28 | 0x6f => FastOp::Call { site, virt: op == 0x6f, next },
+                        0x71 => FastOp::LdObj { site, next },
+                        0x81 => FastOp::StObj { site, next },
                         0x73 => FastOp::New { site, next },
                         0x74 | 0x75 => FastOp::Cast { site, soft: op == 0x75, next },
                         0x7b => FastOp::LdFld { site, next },
@@ -262,8 +300,6 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
                 0xfe0d => FastOp::LdLocA { index: u16::from_le_bytes(read(code, at0)?), next: next(2)? },
                 0x46..=0x50 => FastOp::LdInd { op, next: next(0)? },
                 0x51..=0x57 | 0xdf => FastOp::StInd { op, next: next(0)? },
-                0x71 => FastOp::LdObj { next: next(4)? },
-                0x81 => FastOp::StObj { next: next(4)? },
                 0x8e => FastOp::LdLen { next: next(0)? },
                 0x90..=0x9a => FastOp::LdElem { op, next: next(0)? },
                 0x9c..=0xa2 => FastOp::StElem { op, next: next(0)? },
@@ -274,6 +310,7 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
             let next = match op {
                 FastOp::Br { .. } | FastOp::Ret => None,
                 FastOp::Nop { next }
+                | FastOp::TestLoad { next, .. }
                 | FastOp::LdArg { next, .. }
                 | FastOp::StArg { next, .. }
                 | FastOp::LdLoc { next, .. }
@@ -309,8 +346,8 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
                 | FastOp::LdElemA { next, .. }
                 | FastOp::LdInd { next, .. }
                 | FastOp::StInd { next, .. }
-                | FastOp::LdObj { next }
-                | FastOp::StObj { next }
+                | FastOp::LdObj { next, .. }
+                | FastOp::StObj { next, .. }
                 | FastOp::InitObj { next, .. }
                 | FastOp::Box { next, .. }
                 | FastOp::Constrained { next, .. } => Some(next as usize),
@@ -320,6 +357,17 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
             // end of the body, which `step` reports when reached).
             if next.is_none_or(|n| n == code.len() || boundaries.contains(&n)) {
                 out[start] = op;
+                // Mark the pair only after both instruction boundaries
+                // and targets have been validated. Ordinary loads need no
+                // lookahead in the dispatch loop.
+                if let (FastOp::BrTrue { to, next: fall } | FastOp::BrFalse { to, next: fall }) = op
+                    && let (FastOp::LdArg { index, next } | FastOp::LdLoc { index, next }) = out[previous]
+                    && next as usize == start
+                {
+                    let local = matches!(out[previous], FastOp::LdLoc { .. });
+                    let (if_true, if_false) = if matches!(op, FastOp::BrTrue { .. }) { (to, fall) } else { (fall, to) };
+                    out[previous] = FastOp::TestLoad { local, index, next, if_true, if_false };
+                }
             }
             if let Some(n) = next {
                 length = Some(n - start);
@@ -330,6 +378,7 @@ pub(crate) fn decode(code: &[u8], boundaries: &HashSet<usize>) -> (Arc<[FastOp]>
         while at < code.len() && !boundaries.contains(&at) {
             at += 1;
         }
+        previous = start;
         pc = at;
     }
     (out.into(), tokens.into())
@@ -495,46 +544,79 @@ impl RuntimeDomain {
             Some(f) if f.stack.len() >= 2 => (f.stack.len(), f),
             _ => return false,
         };
-        if !store.accepts(&f.stack[n - 1]) || !storable(&self.heap, &f.stack[n - 1]) || self.heap.payload_limited() {
+        let value = &f.stack[n - 1];
+        if !store.accepts(value) || self.heap.payload_limited() {
+            return false;
+        }
+        // A struct value is only admitted below for an interior field with
+        // matching storage. Validate its nested references before mutation.
+        if let Value::Struct(_) = value {
+            let Value::ByRef(ManagedByRef::Field { object, .. }) = &f.stack[n - 2] else { return false };
+            if !*in_place || self.heap.admit_value_update(*object, &Value::Null, value).is_err() {
+                return false;
+            }
+        } else if !storable(&self.heap, value) {
             return false;
         }
         let (index, store) = (*index as usize, *store);
-        match &f.stack[n - 2] {
+        // The first link has no receiver layout and predicts slot zero.
+        // Remember the actual position on stores too. Hints are always
+        // checked against the full field identity before consuming operands.
+        let position = match &f.stack[n - 2] {
             Value::Object(o) => {
-                let o = *o;
-                if !matches!(self.heap.get(o), Ok(ObjectData::Instance { fields, .. }) if fields.get_hinted(index, field).is_some()) {
+                let Ok(ObjectData::Instance { fields, .. }) = self.heap.get_mut(*o) else { return false };
+                let Some((position, to)) = fields.get_hinted_mut(index, field) else { return false };
+                let f = frames.last_mut().expect("checked frame");
+                *to = store.commit(f.stack.pop().expect("checked value"));
+                f.stack.pop();
+                position
+            }
+            Value::ByRef(ManagedByRef::Field { object, field: parent }) if *in_place => {
+                // ldflda on an instance followed by stfld on its struct.
+                // Reacquire the owning object through the GC write barrier
+                // on every store. Neither the parent nor its slot is cached.
+                let Ok(ObjectData::Instance { fields, .. }) = self.heap.get_mut(*object) else { return false };
+                let Some(Value::Struct(record)) = fields.get_mut(parent) else { return false };
+                if record.ty != field.owner {
                     return false;
                 }
-                let f = frames.last_mut().expect("checked frame");
-                let value = store.commit(f.stack.pop().expect("checked value"));
-                f.stack.pop();
-                if let Ok(ObjectData::Instance { fields, .. }) = self.heap.get_mut(o)
-                    && let Some(to) = fields.get_hinted_mut(index, field)
-                {
-                    *to = value;
+                let Some((position, to)) = record.fields.get_hinted_mut(index, field) else { return false };
+                // Keep reinterpretation, explicit overlaps and unexpected
+                // storage on the ordinary path with both operands intact.
+                match (&*to, value, store) {
+                    (Value::Struct(old), Value::Struct(new), Store::Plain) if old.ty == new.ty => {}
+                    (Value::Object(_) | Value::Null, Value::Object(_) | Value::Null, Store::Plain)
+                    | (Value::F32(_), Value::F32(_) | Value::F64(_), Store::R4)
+                    | (Value::F64(_), Value::F32(_) | Value::F64(_), Store::R8)
+                    | (Value::I32(_), Value::I32(_), Store::Plain)
+                    | (Value::I64(_), Value::I64(_), Store::Plain)
+                    | (Value::NativeInt(_), Value::NativeInt(_), Store::Plain) => {}
+                    _ => return false,
                 }
-                true
+                let top = frames.last_mut().expect("checked frame");
+                *to = store.commit(top.stack.pop().expect("checked value"));
+                top.stack.pop();
+                position
             }
-            // A struct held by a live local or argument, such as `this` of
-            // a value-type method.
             Value::ByRef(ManagedByRef::Local { frame, index: local }) if *in_place => {
                 let (id, local) = (*frame, *local);
                 let Some(at) = frames.iter().rposition(|f| f.id == id) else { return false };
-                if !matches!(frames[at].locals.get(local), Some(Value::Struct(s)) if s.fields.get_hinted(index, field).is_some()) {
-                    return false;
-                }
-                let f = frames.last_mut().expect("checked frame");
-                let value = store.commit(f.stack.pop().expect("checked value"));
-                f.stack.pop();
-                if let Some(Value::Struct(s)) = frames[at].locals.get_mut(local)
-                    && let Some(to) = s.fields.get_hinted_mut(index, field)
-                {
-                    *to = value;
-                }
-                true
+                // The addressed local can belong to the top frame. Borrow
+                // that frame's stack separately from its local array.
+                let (top, prefix) = frames.split_last_mut().expect("checked frame");
+                let locals = if at == prefix.len() { &mut top.locals } else { &mut prefix[at].locals };
+                let Some(Value::Struct(s)) = locals.get_mut(local) else { return false };
+                let Some((position, to)) = s.fields.get_hinted_mut(index, field) else { return false };
+                *to = store.commit(top.stack.pop().expect("checked value"));
+                top.stack.pop();
+                position
             }
-            _ => false,
+            _ => return false,
+        };
+        if position != index && let Some(Site::Field { index, .. }) = self.sites.get_mut(slot) {
+            *index = position as u32;
         }
+        true
     }
 
     fn declared_store(&self, field: &FieldHandle) -> Option<Store> {
@@ -545,10 +627,11 @@ impl RuntimeDomain {
         })
     }
 
-    fn cached_field(&self, frames: &[Frame], site: u32) -> Option<(usize, FieldHandle)> {
+    fn cached_field(&self, frames: &[Frame], site: u32, static_load: bool) -> Option<(usize, Arc<FieldHandle>)> {
         let code = &frames.last()?.code;
         match self.site_cache.get(&(code.serial, *code.site_tokens.get(site as usize)?))? {
-            SiteEntry::Field(field) if !field.owner.is_builtin() && field.assembly != scalar_il::ASSEMBLY => {
+            SiteEntry::Field(field) if field.assembly != scalar_il::ASSEMBLY
+                && (!field.owner.is_builtin() || (static_load && loader::is_core_readonly_static(field))) => {
                 Some((code.site_base + site as usize, field.clone()))
             }
             _ => None,
@@ -557,7 +640,7 @@ impl RuntimeDomain {
 
     #[cold]
     fn link_field(&mut self, frames: &[Frame], site: u32) -> bool {
-        let Some((slot, field)) = self.cached_field(frames, site) else { return false };
+        let Some((slot, field)) = self.cached_field(frames, site, false) else { return false };
         let Some(store) = self.declared_store(&field) else { return false };
         // Fields of an explicit layout can overlap; their stores go through
         // the byte representation.
@@ -786,7 +869,8 @@ impl Runtime {
                 }
             }
             Some(Site::Math { .. }) => return self.fast_math(slot, next),
-            Some(Site::Builtin(_) | Site::ListItem { .. } | Site::ListCount { .. }) => {
+            Some(Site::Builtin(_) | Site::ListItem { .. } | Site::ListCount { .. }
+                | Site::ListAdd(_) | Site::LinkedNode(_) | Site::Stack(_)) => {
                 return Ok(self.fast_builtin(slot, next));
             }
             Some(Site::Delegate { .. }) => return self.fast_delegate(slot, next),
@@ -850,24 +934,47 @@ impl Runtime {
                 frames.last_mut().expect("calling frame").stack[first] = value;
                 3
             }
+            Action::LocalGet { method, field, index } => {
+                // The call has already been accounted for. Never skip a
+                // handoff, budget trap, profiler frame, or collection. On
+                // any miss enter the original body, including for null and
+                // invalid receivers so exceptions retain their frame/PC.
+                const COST: u16 = 7;
+                if self.thread_quantum + COST < 128
+                    && self.method_profile.is_none() && !self.gc_due()
+                    && self.native_memory.frames_own_nothing()
+                    && self.next_frame != u64::MAX
+                    && self.steps.checked_add(u64::from(COST)).is_some_and(|end| {
+                        self.config.max_steps.is_none_or(|limit| end <= limit)
+                    })
+                    && let Value::Object(o) = &f.stack[first]
+                    && let Ok(ObjectData::Instance { fields, .. }) = self.heap.get(*o)
+                    && let Some((_, value)) = fields.get_hinted(*index as usize, field)
+                    && matches!(value, Value::I32(_) | Value::I64(_) | Value::NativeInt(_) | Value::Null | Value::Object(_))
+                {
+                    let value = copy(value);
+                    self.frames.last_mut().expect("calling frame").stack[first] = value;
+                    self.thread_quantum += COST;
+                    self.next_frame += 1;
+                    u64::from(COST)
+                } else {
+                    self.enter(method, first, None, CallContinuation::ReturnValue(true), next)?;
+                    return Ok(true);
+                }
+            }
             Action::Set(field, index, store) => {
                 let Runtime { frames, domain, .. } = &mut *self;
                 let Some(domain) = domain.as_mut() else { return Ok(false) };
                 let f = frames.last_mut().expect("calling frame");
                 let (Value::Object(o), value) = (&f.stack[first], &f.stack[first + 1]) else { return Ok(false) };
                 let o = *o;
-                if domain.heap.payload_limited() || !store.accepts(value) || !storable(&domain.heap, value)
-                    || !matches!(domain.heap.get(o)?, ObjectData::Instance { fields, .. } if fields.get_hinted(*index as usize, field).is_some())
-                {
+                if domain.heap.payload_limited() || !store.accepts(value) || !storable(&domain.heap, value) {
                     return Ok(false);
                 }
-                let value = store.commit(f.stack.pop().expect("checked value"));
+                let ObjectData::Instance { fields, .. } = domain.heap.get_mut(o)? else { return Ok(false) };
+                let Some((_, to)) = fields.get_hinted_mut(*index as usize, field) else { return Ok(false) };
+                *to = store.commit(f.stack.pop().expect("checked value"));
                 f.stack.pop();
-                if let ObjectData::Instance { fields, .. } = domain.heap.get_mut(o)?
-                    && let Some(to) = fields.get_hinted_mut(*index as usize, field)
-                {
-                    *to = value;
-                }
                 4
             }
         };
@@ -880,7 +987,7 @@ impl Runtime {
 
     /// Call a host binding with the caller's stack from `first` on.
     fn host_call(
-        &mut self, callback: &HostCallback, method: &MethodHandle, returns: bool, first: usize, next: u32,
+        &mut self, callback: &PreparedHost, method: &MethodHandle, returns: bool, first: usize, next: u32,
     ) -> VmResult<()> {
         let mut args = self.pooled_values();
         let caller = self.frames.last_mut().expect("calling frame");
@@ -890,9 +997,9 @@ impl Runtime {
         // Host code may re-enter managed execution and collect; the popped
         // arguments stay rooted for the whole call.
         let mark = self.transient_roots.len();
-        self.transient_roots.push(Value::MethodPtr(method.clone()));
+        self.transient_roots.push(Value::MethodPtr(method.clone().into()));
         self.transient_roots.extend(args.iter().cloned());
-        let result = self.call_host_binding(callback, &args);
+        let result = callback.invoke(self, &mut args);
         self.transient_roots.truncate(mark);
         self.recycle_values(args);
         let caller = self.frames.last_mut().ok_or_else(|| invalid("missing managed caller"))?;
@@ -995,7 +1102,7 @@ impl Runtime {
     /// Members of the intrinsic core library recognized by `builtin_site`.
     fn fast_builtin(&mut self, slot: usize, next: u32) -> bool {
         let Runtime { frames, domain, .. } = &mut *self;
-        let Some(domain) = domain.as_ref() else { return false };
+        let Some(domain) = domain.as_mut() else { return false };
         let f = frames.last_mut().expect("calling frame");
         let n = f.stack.len();
         let receiver = |depth: usize| match n.checked_sub(depth).map(|i| &f.stack[i]) {
@@ -1022,6 +1129,13 @@ impl Runtime {
                 }
                 f.stack.pop();
             }
+            Site::Builtin(Builtin::IdentityHash) => {
+                let Some(Value::Object(id)) = f.stack.last() else { return false };
+                // Boxed values and delegates have their own hash implementations.
+                let Some(ObjectData::Instance { ty, .. }) = receiver(1) else { return false };
+                if ty.is_builtin() { return false; }
+                f.stack[n - 1] = Value::I32(crate::runtime::builtins::identity_hash(*id));
+            }
             Site::Builtin(Builtin::StringLength) => {
                 let Some(ObjectData::String(text)) = receiver(1) else { return false };
                 let Ok(length) = i32::try_from(text.len()) else { return false };
@@ -1043,6 +1157,19 @@ impl Runtime {
                     _ => return false,
                 };
                 f.stack[n - 1] = Value::I32(i32::from(empty));
+            }
+            Site::Builtin(Builtin::ReferenceEquals) => {
+                // Compare the wrappers themselves, even for boxed values,
+                // strings, and wrappers whose native peer has been destroyed.
+                let [.., left, right] = f.stack.as_slice() else { return false };
+                let same = match (left, right) {
+                    (Value::Null, Value::Null) => true,
+                    (Value::Object(a), Value::Object(b)) => a == b,
+                    (Value::Null, Value::Object(_)) | (Value::Object(_), Value::Null) => false,
+                    _ => return false,
+                };
+                f.stack.pop();
+                f.stack[n - 2] = Value::I32(i32::from(same));
             }
             Site::Builtin(op @ (Builtin::StringEqual { .. } | Builtin::ObjectEquals)) => {
                 if n < 2 {
@@ -1086,6 +1213,22 @@ impl Runtime {
                 f.stack.pop();
                 f.stack[n - 2] = value;
             }
+            Site::ListAdd(ty) => {
+                let [.., Value::Object(object), value] = f.stack.as_mut_slice() else { return false };
+                if !Self::try_list_append(&mut domain.heap, ty, *object, value) {
+                    return false;
+                }
+                f.stack.truncate(n - 2);
+            }
+            Site::LinkedNode(read) => {
+                let Some(value) = receiver(1).and_then(|data| read.read(&domain.heap, data)) else { return false };
+                f.stack[n - 1] = value;
+            }
+            Site::Stack(call) => {
+                if !call.invoke(&mut domain.heap, &mut f.stack) {
+                    return false;
+                }
+            }
             _ => return false,
         }
         f.last_pc = f.pc;
@@ -1103,6 +1246,13 @@ impl Runtime {
         let Value::Object(object) = &f.stack[first] else { return Ok(false) };
         let ObjectData::Delegate { invocations, .. } = self.heap.get(*object)? else { return Ok(false) };
         let [invocation] = invocations.as_slice() else { return Ok(false) };
+        // Read the binding on every invocation, even for a cached method.
+        // The delegate on the caller stack roots its target during linking.
+        let bound = match invocation.target {
+            Value::Object(id) => Some(id),
+            Value::Null => None,
+            _ => return Ok(false),
+        };
         let argc = *argc;
         let method = match seen {
             Some((known, method)) if *known == invocation.method => method.clone(),
@@ -1123,31 +1273,31 @@ impl Runtime {
                 method
             }
         };
-        let Some(ObjectData::Delegate { invocations, .. }) = self.heap.get(match &self.frames.last().expect("calling frame").stack[first] {
-            Value::Object(o) => *o,
-            _ => return Ok(false),
-        }).ok() else { return Ok(false) };
         let sig = &method.definition.signature;
-        let target = &invocations[0].target;
         // Closed over an object, or a static method over exactly the
         // arguments. Open instance and closed-over-null forms are resolved
         // by the slow path.
-        let receiver = match (target, sig.has_this) {
-            (Value::Object(o), _) if sig.params.len() + usize::from(sig.has_this) == argc => {
-                self.heap.get(*o)?;
-                Some(Value::Object(*o))
+        match (bound, sig.has_this) {
+            (Some(id), _) if sig.params.len() + usize::from(sig.has_this) == argc => {
+                self.heap.get(id)?;
             }
-            (Value::Null, false) if sig.params.len() + 1 == argc => None,
+            (None, false) if sig.params.len() + 1 == argc => {}
             _ => return Ok(false),
-        };
+        }
         // A trivial body keeps its own step accounting.
         if method.trivial.is_some() {
             return Ok(false);
         }
         let returns = method.code.returns;
-        // The delegate itself is not an argument.
-        self.frames.last_mut().expect("calling frame").stack.remove(first);
-        self.enter(&method, first, receiver, CallContinuation::ReturnValue(returns), next)?;
+        // Reuse the delegate slot for a bound first argument. No need to
+        // shift every explicit argument before draining into the next frame.
+        let stack = &mut self.frames.last_mut().expect("calling frame").stack;
+        if let Some(id) = bound {
+            stack[first] = Value::Object(id);
+        } else {
+            stack.remove(first);
+        }
+        self.enter(&method, first, None, CallContinuation::ReturnValue(returns), next)?;
         Ok(true)
     }
 
@@ -1211,7 +1361,7 @@ impl Runtime {
     }
 
     /// Recognize a member of the intrinsic core library by its full identity.
-    fn builtin_site(&mut self, e: &ExternalMethod) -> Option<Site> {
+    fn builtin_site(&mut self, e: &ExternalMethod, virt: bool) -> Option<Site> {
         let sig = &e.signature;
         if !e.owner.is_builtin() && !self.delegate_type(&e.owner).ok()?
             || e.assembly == usize::MAX || sig.explicit_this
@@ -1234,6 +1384,15 @@ impl Runtime {
         // Interface calls qualify when their receiver is that exact list.
         Some(match (key.type_name.as_str(), e.name.as_str(), sig.has_this, sig.params.as_slice(), &sig.return_type) {
             ("System.Object", ".ctor", true, [], TypeSig::Void) => Site::Builtin(Builtin::ObjectInit),
+            // Only a direct base call bypasses virtual dispatch.
+            ("System.Object", "GetHashCode", true, [], TypeSig::I4)
+                if !virt && e.owner.is_builtin() && e.owner.generic_args.is_empty() =>
+                    Site::Builtin(Builtin::IdentityHash),
+            ("System.Object", "ReferenceEquals", false, [TypeSig::Object, TypeSig::Object], TypeSig::Bool)
+                if e.owner.is_builtin() && e.owner.generic_args.is_empty() =>
+            {
+                Site::Builtin(Builtin::ReferenceEquals)
+            }
             ("System.Object", "Equals", true, [TypeSig::Object], TypeSig::Bool) => Site::Builtin(Builtin::ObjectEquals),
             ("System.String", "get_Length", true, [], TypeSig::I4) => Site::Builtin(Builtin::StringLength),
             ("System.String", "get_Chars", true, [TypeSig::I4], TypeSig::Char) => Site::Builtin(Builtin::StringChar),
@@ -1268,6 +1427,18 @@ impl Runtime {
                 let (list, data, count) = list(self)?;
                 Site::ListItem { list, data, count }
             }
+            ("System.Collections.Generic.List`1", "Add", true, [TypeSig::Var(0)], TypeSig::Void)
+                if e.owner.is_builtin() && e.owner.generic_args.len() == 1
+                    && self.builtins.get("System.Collections.Generic.List`1") == Some(&e.owner.token) =>
+            {
+                Site::ListAdd(e.owner.clone())
+            }
+            ("System.Collections.Generic.LinkedListNode`1", "get_Value" | "get_Next", true, [], _) => {
+                Site::LinkedNode(self.link_node_read(e)?)
+            }
+            ("System.Collections.Generic.Stack`1", "get_Count" | "Peek" | "Pop" | "Push", true, _, _) => {
+                Site::Stack(collections_extra::StackCall::link(self, e)?)
+            }
             (name, "Invoke", true, params, _) if name != "UnityClr.GameCallback" && self.delegate_type(&e.owner).ok()? => {
                 Site::Delegate { argc: params.len() + 1, seen: None }
             }
@@ -1299,7 +1470,7 @@ impl Runtime {
                 if !matches!(self.sites[slot], Site::Virtual { .. }) {
                     // The binding of a frozen reference does not change. The
                     // next execution uses the entry.
-                    match self.builtin_site(e) {
+                    match self.builtin_site(e, virt) {
                         Some(linked) => self.sites[slot] = linked,
                         None if !virt => self.sites[slot] = Site::Never,
                         None => {}
@@ -1318,7 +1489,7 @@ impl Runtime {
                     CallTarget::External(_) => {
                         // `Invoke`, inherited `Object` members and the like.
                         if let CallTarget::External(e) = &target
-                            && let Some(linked @ Site::Delegate { .. }) = self.builtin_site(e)
+                            && let Some(linked @ Site::Delegate { .. }) = self.builtin_site(e, virt)
                         {
                             self.sites[slot] = linked;
                         } else {
@@ -1364,13 +1535,24 @@ impl Runtime {
                 Some(Trivial::Const(v)) => Action::Const(v.clone()),
                 Some(Trivial::Get(token)) => {
                     let (field, at, _) = linked_field(*token)?;
-                    Action::Get(field, at)
+                    Action::Get(std::sync::Arc::unwrap_or_clone(field), at)
                 }
                 Some(Trivial::Set(token)) => {
                     let (field, at, store) = linked_field(*token)?;
-                    Action::Set(field, at, store)
+                    Action::Set(std::sync::Arc::unwrap_or_clone(field), at, store)
                 }
-                _ => Action::Frame(method.clone()),
+                _ => {
+                    if let Some(token) = local_get_token(&method)
+                        && let Some((field, index, _)) = linked_field(token)
+                        && field.assembly == method.code.method.assembly
+                        && let Ok(def) = self.assemblies.get(field.assembly)?.field(field.token)
+                        && def.flags & 0x10 == 0 && def.ty == sig.return_type
+                    {
+                        Action::LocalGet { method: method.clone(), field, index }
+                    } else {
+                        Action::Frame(method.clone())
+                    }
+                }
             };
             (action, method.owner.clone(), sig.has_this)
         } else {
@@ -1474,12 +1656,21 @@ impl Runtime {
 
     /// Link a static field of an initialized type.
     #[cold]
-    fn link_static(&mut self, site: u32) -> bool {
-        let Some((slot, field)) = self.domain.as_ref().and_then(|d| d.cached_field(&self.frames, site)) else {
+    fn link_static(&mut self, site: u32, load: bool) -> bool {
+        let Some((slot, field)) = self.domain.as_ref().and_then(|d| d.cached_field(&self.frames, site, load)) else {
             return false;
         };
         if !self.type_initialized(&field.owner) {
             return false;
+        }
+        if field.owner.is_builtin() {
+            // Only ldsfld admits a core static from the slow resolver. Do
+            // not route stsfld through Static, even for native integers.
+            if !load || !self.statics.contains_key(&field) {
+                return false;
+            }
+            self.sites[slot] = Site::CoreStatic(field);
+            return true;
         }
         self.sites[slot] = match (self.field_is_thread_static(&field), self.declared_store(&field)) {
             (Ok(false), Some(store)) if self.statics.contains_key(&field) => Site::Static { field, store },
@@ -1495,6 +1686,21 @@ impl Runtime {
             SiteEntry::Type(ty) => Some((code.site_base + site as usize, ty.clone())),
             _ => None,
         }
+    }
+
+    fn typed_object_site(&mut self, site: u32, address: ManagedByRef) -> Result<ManagedByRef> {
+        let frame = self.frames.last().expect("running frame");
+        let slot = frame.code.site_base + site as usize;
+        let ty = if let Site::Type(ty) = &self.sites[slot] {
+            ty.clone()
+        } else {
+            let token = frame.code.site_tokens[site as usize];
+            let method = frame.method.clone();
+            let ty = self.site_type(frame.code.serial, &method, token)?;
+            self.sites[slot] = Site::Type(ty.clone());
+            ty
+        };
+        self.object_address(address, &ty)
     }
 
     /// Instructions that form, read or write managed addresses, and boxing.
@@ -1547,6 +1753,10 @@ impl Runtime {
             FastOp::LdInd { .. } | FastOp::LdObj { .. } => {
                 let Some(Value::ByRef(address)) = f.stack.last() else { return Ok(false) };
                 let address = address.clone();
+                let address = match op {
+                    FastOp::LdObj { site, .. } => self.typed_object_site(site, address)?,
+                    _ => address,
+                };
                 let value = self.read_byref(&address)?;
                 let value = match op {
                     FastOp::LdInd { op: 0x46, .. } => narrow(value, 0x67)?,
@@ -1570,7 +1780,11 @@ impl Runtime {
                 let Some(Value::ByRef(address)) = f.stack.pop() else { unreachable!("checked address") };
                 match op {
                     FastOp::StInd { op, .. } => self.store_indirect(&address, store_operand(op, value)?)?,
-                    _ => self.write_byref(&address, value)?,
+                    FastOp::StObj { site, .. } => {
+                        let address = self.typed_object_site(site, address)?;
+                        self.write_byref(&address, value)?;
+                    }
+                    _ => unreachable!(),
                 }
             }
             FastOp::InitObj { site, .. } => {
@@ -1664,8 +1878,8 @@ impl Runtime {
                 FastOp::LdFldA { next, .. }
                 | FastOp::LdInd { next, .. }
                 | FastOp::StInd { next, .. }
-                | FastOp::LdObj { next }
-                | FastOp::StObj { next }
+                | FastOp::LdObj { next, .. }
+                | FastOp::StObj { next, .. }
                 | FastOp::InitObj { next, .. }
                 | FastOp::Box { next, .. }
                 | FastOp::Constrained { next, .. } => Some((1, next)),
@@ -1721,10 +1935,10 @@ impl Runtime {
                 FastOp::LdSFld { site, next } => {
                     let slot = frames.last().map_or(0, |f| f.code.site_base + site as usize);
                     let value = match domain.sites.get(slot) {
-                        Some(Site::Static { field, .. }) => domain.statics.get(field).map(copy),
+                        Some(Site::Static { field, .. } | Site::CoreStatic(field)) => domain.statics.get(field).map(copy),
                         Some(Site::Never) => None,
                         _ => {
-                            if !self.link_static(site) {
+                            if !self.link_static(site, true) {
                                 return Ok(());
                             }
                             continue;
@@ -1754,9 +1968,9 @@ impl Runtime {
                                 _ => (false, next),
                             }
                         }
-                        Some(Site::Never) => (false, next),
+                        Some(Site::Never | Site::CoreStatic(_)) => (false, next),
                         _ => {
-                            if !self.link_static(site) {
+                            if !self.link_static(site, false) {
                                 return Ok(());
                             }
                             continue;
@@ -1814,6 +2028,9 @@ impl Runtime {
             match op {
                 FastOp::Slow => return Ok(None),
                 FastOp::Binary { op: 0x58 | 0x59, .. } if has_byref_operand(&f.stack) => return Ok(None),
+                FastOp::StLoc { index, .. }
+                    if matches!(f.stack.last(), Some(Value::ByRef(_)))
+                        && pointer_local(&f.body, usize::from(index)) => return Ok(None),
                 // Byref-to-native conversion needs the full address model.
                 FastOp::Conv { op: 0xd3 | 0xe0, .. }
                     if matches!(f.stack.last(), Some(Value::ByRef(_) | Value::Object(_) | Value::Null)) =>
@@ -1847,25 +2064,80 @@ impl Runtime {
             f.last_pc = pc;
             let next = match op {
                 FastOp::Nop { next } => next,
-                FastOp::LdArg { index, next } => {
-                    let v = f.args.get(usize::from(index)).map(copy).ok_or_else(|| invalid("invalid argument index"))?;
-                    push!(v);
-                    next
+                FastOp::TestLoad { local, index, next, if_true, if_false } => {
+                    let source = if local {
+                        f.locals.get(usize::from(index)).ok_or_else(|| invalid("invalid local index"))?
+                    } else {
+                        f.args.get(usize::from(index)).ok_or_else(|| invalid("invalid argument index"))?
+                    };
+                    // Preserve the intermediate stack for a split quantum,
+                    // a full stack, or an invalid condition. The latter
+                    // must still fail at the branch PC, not at the load.
+                    if *done < limit && f.stack.len() < max
+                        && matches!(source, Value::I32(_) | Value::I64(_) | Value::NativeInt(_)
+                            | Value::Null | Value::Object(_))
+                    {
+                        *done += 1;
+                        f.last_pc = next as usize;
+                        if truthy(source)? { if_true } else { if_false }
+                    } else {
+                        push!(copy(source));
+                        next
+                    }
+                }
+                FastOp::LdArg { index, next } | FastOp::LdLoc { index, next } => {
+                    let source = if matches!(op, FastOp::LdLoc { .. }) {
+                        f.locals.get(usize::from(index)).ok_or_else(|| invalid("invalid local index"))?
+                    } else {
+                        f.args.get(usize::from(index)).ok_or_else(|| invalid("invalid argument index"))?
+                    };
+                    // An adjacent linked ldfld consumes the entire temporary
+                    // struct. Copy only its selected value, never a reference
+                    // into the source. Keep both original instruction entries:
+                    // a branch, step limit or thread handoff may split them.
+                    if let Value::Struct(s) = source
+                        && *done < limit
+                        && f.stack.len() < max
+                        && let Some(&FastOp::LdFld { site, next: end }) = f.code.fast.get(next as usize)
+                        && let Some(domain) = self.domain.as_mut()
+                        && let Some(Site::Field { field, index, .. }) =
+                            domain.sites.get_mut(f.code.site_base + site as usize)
+                        && let Some((at, value)) = s.fields.get_hinted(*index as usize, field)
+                    {
+                        push!(copy(value));
+                        *index = at as u32;
+                        *done += 1;
+                        f.last_pc = next as usize;
+                        end
+                    } else {
+                        push!(copy(source));
+                        next
+                    }
                 }
                 FastOp::StArg { index, next } => {
                     let v = pop!();
                     *f.args.get_mut(usize::from(index)).ok_or_else(|| invalid("invalid argument store"))? = v;
                     next
                 }
-                FastOp::LdLoc { index, next } => {
-                    let v = f.locals.get(usize::from(index)).map(copy).ok_or_else(|| invalid("invalid local index"))?;
-                    push!(v);
-                    next
-                }
                 FastOp::StLoc { index, next } => {
                     let v = pop!();
-                    *f.locals.get_mut(usize::from(index)).ok_or_else(|| invalid("invalid local index"))? = v;
-                    next
+                    let local = f.locals.get_mut(usize::from(index)).ok_or_else(|| invalid("invalid local index"))?;
+                    *local = v;
+                    // Multiple exits often spill to a common result local
+                    // and branch to its reload. Commit the store even if
+                    // execution stops before the branch or its target.
+                    if limit - *done >= 2 && f.stack.len() < max
+                        && let Some(&FastOp::Br { to }) = f.code.fast.get(next as usize)
+                        && let Some(&FastOp::LdLoc { index: slot, next: end }) = f.code.fast.get(to as usize)
+                        && slot == index
+                    {
+                        f.stack.push(copy(local));
+                        *done += 2;
+                        f.last_pc = to as usize;
+                        end
+                    } else {
+                        next
+                    }
                 }
                 FastOp::LdArgA { index, next } => {
                     let index = usize::from(index);
@@ -1884,8 +2156,35 @@ impl Runtime {
                     next
                 }
                 FastOp::LdNull { next } => {
-                    push!(Value::Null);
-                    next
+                    // The temporary null must fit, even when the comparison
+                    // and an immediately following local store fit in the
+                    // budget. Every instruction remains a valid entry point.
+                    if *done < limit && f.stack.len() < max
+                        && let Some(top @ (Value::Null | Value::Object(_))) = f.stack.last_mut()
+                        && let Some(&FastOp::Cmp { op: cmp @ (0xfe01 | 0xfe03), next: end }) =
+                            f.code.fast.get(next as usize)
+                    {
+                        let equal = matches!(top, Value::Null);
+                        let result = Value::I32(i32::from(equal == (cmp == 0xfe01)));
+                        *done += 1;
+                        if *done < limit
+                            && let Some(&FastOp::StLoc { index, next: after }) = f.code.fast.get(end as usize)
+                            && let Some(local) = f.locals.get_mut(usize::from(index))
+                        {
+                            f.stack.pop();
+                            *local = result;
+                            *done += 1;
+                            f.last_pc = end as usize;
+                            after
+                        } else {
+                            *top = result;
+                            f.last_pc = next as usize;
+                            end
+                        }
+                    } else {
+                        push!(Value::Null);
+                        next
+                    }
                 }
                 FastOp::LdI4 { value, next } => {
                     push!(Value::I32(value));
@@ -1916,9 +2215,15 @@ impl Runtime {
                 FastOp::BrTrue { to, next } => if truthy(&pop!())? { to } else { next },
                 FastOp::BrFalse { to, next } => if truthy(&pop!())? { next } else { to },
                 FastOp::BrCmp { kind, to, next } => {
-                    let b = pop!();
-                    let x = pop!();
-                    if branch_taken(kind, &x, &b)? { to } else { next }
+                    let [.., x, b] = &f.stack[..] else { return Err(invalid("evaluation stack underflow").into()) };
+                    let taken = match branch_taken(kind, x, b) {
+                        Ok(taken) => taken,
+                        // Pointer comparisons need the full address model.
+                        Err(_) if has_byref_operand(&f.stack) => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                    };
+                    f.stack.truncate(f.stack.len() - 2);
+                    if taken { to } else { next }
                 }
                 FastOp::Binary { op, next } => {
                     let b = pop!();
@@ -1940,9 +2245,14 @@ impl Runtime {
                     next
                 }
                 FastOp::Cmp { op, next } => {
-                    let b = pop!();
-                    let x = pop!();
-                    push!(Value::I32(i32::from(numeric::compare(op, &x, &b)?)));
+                    let [.., x, b] = &f.stack[..] else { return Err(invalid("evaluation stack underflow").into()) };
+                    let result = match numeric::compare(op, x, b) {
+                        Ok(result) => result,
+                        Err(_) if has_byref_operand(&f.stack) => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                    };
+                    f.stack.truncate(f.stack.len() - 2);
+                    push!(Value::I32(i32::from(result)));
                     next
                 }
                 _ => unreachable!("object-model instruction"),

@@ -3,8 +3,12 @@
 //! rendering loop or replacing the scripts' ParameterOverride objects.
 //! Unity.Postprocessing.Runtime, 2018.2: PostProcessManager.UpdateSettings,
 //! PostProcessLayer.OverrideSettings and PostProcessVolume.get_profileRef.
+pub(crate) mod universal;
+mod after_post;
+mod contact;
+mod lighting;
 use super::{Engine, Kind, Result, Runtime, Value, json, project_color};
-use crate::native::bind::{extras::get_field, physics};
+use crate::native::bind::{extras::get_field, physics, srp::HdPostSettings};
 use crysirror_dotnet::clr::{ObjectRef, Value as Managed};
 use glam::Vec3;
 use std::collections::BTreeMap;
@@ -14,8 +18,16 @@ const NS: &str = "UnityEngine.Rendering.PostProcessing.";
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) lut: Option<(i32, f32)>,
-    revision: Option<u64>,
+    revision: Option<(u64, bool)>,
     volumes: Vec<i32>,
+    contact: Option<contact::Selection>,
+    hd_probe: super::programs::sky::ambient::CubeProbe,
+    hd_probe_error: Option<i32>,
+    display_history: BTreeMap<i32, after_post::History>,
+    unsupported_post: after_post::UnsupportedComponents,
+    hd_source: Option<crate::native::assets::Source>,
+    pub(super) sky: Option<super::radiance::Sky>,
+    pub(super) indirect: HdIndirect,
 }
 
 fn blend_weight(weight: f32, distance_sq: f32, radius: f32) -> f32 {
@@ -27,14 +39,46 @@ fn blend_weight(weight: f32, distance_sq: f32, radius: f32) -> f32 {
 }
 
 impl Registry {
+    pub(super) fn select_contact_lights(&self, e: &Engine, vm: &mut Runtime,
+        lights: &mut super::punctual::Lights) -> Result<()> {
+        if let Some(selection) = &self.contact {
+            selection.apply(e, vm, lights)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn apply(
         &mut self,
         e: &Engine,
         vm: &mut Runtime,
         camera: i32,
         env: &mut Value,
+        sun: Option<i32>,
+        mut trace: Option<&mut String>,
     ) -> Result<()> {
+        self.indirect = HdIndirect::default();
+        self.contact = None;
+        self.sky = None;
         self.lut = None;
+        let post = e.gfx()?.srp.submitted.post.get(&camera).cloned();
+        if let Some(post) = post {
+            for (key, value) in post.env {
+                env[key] = value;
+            }
+            self.lut = post.lut;
+            return Ok(());
+        }
+        let (hd, defaults) = {
+            let gfx = e.gfx()?;
+            (gfx.srp.hd_material_view, gfx.srp.hd_post)
+        };
+        let (layer_type, volume_type, mask_field, anchor_field) = if hd {
+            ("UnityEngine.Rendering.HighDefinition.HDAdditionalCameraData",
+             "UnityEngine.Rendering.Volume", "volumeLayerMask", "volumeAnchorOverride")
+        } else {
+            ("UnityEngine.Rendering.PostProcessing.PostProcessLayer",
+             "UnityEngine.Rendering.PostProcessing.PostProcessVolume", "volumeLayer", "volumeTrigger")
+        };
         let w = e.world()?;
         let mut layer = None;
         for &id in &w.go(w.owner(camera)?)?.components {
@@ -42,42 +86,64 @@ impl Registry {
             if let Kind::Script(s) = &o.kind
                 && s.enabled
                 && !s.destroying
-                && vm.type_name(&o.ty)? == "UnityEngine.Rendering.PostProcessing.PostProcessLayer"
+                && vm.type_name(&o.ty)? == layer_type
             {
                 layer = Some(o.wrapper.object());
                 break;
             }
         }
         let Some(layer) = layer else { return Ok(()) };
-        let mode = vm.get_field(layer, "antialiasingMode")?.as_i32()?;
-        env["temporal_aa"] = json!(mode == 3);
-        if mode == 2 {
-            let smaa = vm.get_field(layer, "subpixelMorphologicalAntialiasing")?;
-            if smaa != Managed::Null {
-                env["smaa"] = json!(vm.get_field(smaa.as_object()?, "quality")?.as_i32()?);
+        let post = if hd { defaults.camera(vm, layer) } else { HdPostSettings::default() };
+        if hd {
+            // HDAdditionalCameraData swaps the TAA and SMAA ordinals
+            // relative to PostProcessLayer. AA is independent of the volume mask.
+            if !post.antialiasing() {
+                hd_antialiasing(env, 0, 0);
+            } else if let Ok(mode) = vm.get_field(layer, "antialiasing") {
+                let mode = mode.as_i32()?;
+                let quality = if mode == 3 {
+                    vm.get_field(layer, "SMAAQuality")?.as_i32()?
+                } else {
+                    0
+                };
+                hd_antialiasing(env, mode, quality);
+            }
+        } else {
+            let mode = vm.get_field(layer, "antialiasingMode")?.as_i32()?;
+            env["temporal_aa"] = json!(mode == 3);
+            if mode == 2 {
+                let smaa = vm.get_field(layer, "subpixelMorphologicalAntialiasing")?;
+                if smaa != Managed::Null {
+                    env["smaa"] = json!(vm.get_field(smaa.as_object()?, "quality")?.as_i32()?);
+                }
             }
         }
-        let layers = vm.get_field(layer, "volumeLayer")?;
+        let layers = vm.get_field(layer, mask_field)?;
         let mask = get_field(vm, &layers, "m_Mask")?.as_i32()? as u32;
+        if let Some(out) = trace.as_deref_mut() {
+            use std::fmt::Write;
+            let _ = writeln!(out, "WorldShadowVolumeCamera camera={camera} mask={mask:#010x}");
+        }
         if mask == 0 {
             return Ok(());
         }
+        let default_anchor = if hd { Some(w.transform_of(w.owner(camera)?)?) } else { None };
         let trigger = w
-            .try_id(&vm.get_field(layer, "volumeTrigger")?)
+            .try_id(&vm.get_field(layer, anchor_field)?)
+            .or(default_anchor)
             .map(|tr| w.world_position(tr))
             .transpose()?;
-        if self.revision != Some(w.membership) {
+        if self.revision != Some((w.membership, hd)) {
             self.volumes.clear();
             for &id in &w.order {
                 if let Some(o) = w.objects.get(&id)
                     && matches!(o.kind, Kind::Script(_))
-                    && vm.type_name(&o.ty)?
-                        == "UnityEngine.Rendering.PostProcessing.PostProcessVolume"
+                    && vm.type_name(&o.ty)? == volume_type
                 {
                     self.volumes.push(id);
                 }
             }
-            self.revision = Some(w.membership);
+            self.revision = Some((w.membership, hd));
         }
         let mut profiles = Vec::new();
         for &id in &self.volumes {
@@ -111,6 +177,7 @@ impl Registry {
             }
             profiles.push((
                 vm.get_field(v, "priority")?.as_f32()?,
+                id,
                 profile.as_object()?,
                 weight,
                 if local {
@@ -123,7 +190,10 @@ impl Registry {
         drop(w);
         profiles.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut stack = Stack::default();
-        for (_, profile, weight, local) in profiles {
+        let mut exposure = HdExposure::default();
+        let mut custom = after_post::Stack::default();
+        let registered = if hd && post.custom() { e.gfx()?.srp.hd_after_post.clone() } else { Vec::new() };
+        for (priority, id, profile, weight, local) in profiles {
             let t = match (local, trigger) {
                 (Some((go, radius)), Some(p)) => blend_weight(
                     weight,
@@ -133,8 +203,66 @@ impl Registry {
                 _ => blend_weight(weight, 0., 0.),
             };
             if t > 0. {
-                stack.profile(e, vm, profile, t)?;
+                if hd {
+                    if let Some(out) = trace.as_deref_mut() {
+                        use std::fmt::Write;
+                        let profile_id = e.world().ok().and_then(|w| w.try_id(&Managed::Object(profile)));
+                        let _ = writeln!(out, "WorldShadowVolume camera={camera} id={id} profile={profile_id:?} priority={priority} local={} weight={weight} blend={t}", local.is_some());
+                    }
+                    exposure.profile(e, vm, profile, t, &registered, &mut custom, &mut self.unsupported_post,
+                        trace.as_deref_mut().map(|out| (id, out)))?;
+                } else {
+                    stack.profile(e, vm, profile, t)?;
+                }
             }
+        }
+        if hd {
+            let perfect_lens = e.gfx()?.srp.hd_perfect_lens;
+            exposure.publish(env, perfect_lens, post);
+            let ao = post.occlusion() && exposure.effects.occlusion.is_some_and(|x| x > 0.);
+            if (ao || exposure.contact.requested())
+                && let Some(frame) = lighting::Frame::read(e, vm, camera, layer, &mut self.hd_source)
+            {
+                if ao {
+                    exposure.effects.ao.publish(env, frame.ssao);
+                }
+                if let Some((settings, selection)) = exposure.contact.resolve(e, vm, sun, &frame) {
+                    self.contact = Some(selection);
+                    env["contact_shadows"] = settings;
+                }
+            }
+            if !registered.is_empty() {
+                custom.finish(e, vm);
+                let w = e.world()?;
+                self.display_history.retain(|&id, _| w.obj(id).is_ok());
+                let tr = w.transform_of(w.owner(camera)?)?;
+                custom.publish(env, self.display_history.entry(camera).or_default(),
+                    w.world_position(tr)?, w.world_rotation(tr)? * Vec3::Z);
+            } else {
+                // A camera override must not reset another view's sharpening.
+                self.display_history.remove(&camera);
+            }
+            if exposure.sky_type == 1 && let Some(id) = exposure.cube
+                && let Some(gain) = exposure.sky_gain(perfect_lens)
+            {
+                match self.hd_probe.read(e, id, exposure.rotation) {
+                    Ok(coeff) => {
+                        self.hd_probe_error = None;
+                        self.sky = Some(super::radiance::Sky {
+                            id, degrees: exposure.rotation, gain, coefficients: coeff,
+                        });
+                        env["diffuse_sh"] = json!(diffuse_sh(coeff.map(|c| c * gain)));
+                    }
+                    Err(err) if self.hd_probe_error != Some(id) => {
+                        e.warn(format!("HDRI cubemap {id} ambient probe: {err:#}"));
+                        self.hd_probe_error = Some(id);
+                    }
+                    Err(_) => {}
+                }
+            }
+            self.indirect = exposure.indirect;
+            self.indirect.resolve_environment(env)?;
+            return Ok(());
         }
         let deferred = stack.switches.get("ssr") == Some(&1)
             && super::props::get_num(e, camera, "m_RenderingPath", 1.)? as i32 == 3;
@@ -197,6 +325,682 @@ struct Stack {
     colors: BTreeMap<&'static str, Vec3>,
     center: Option<[f32; 2]>,
     lut: Option<i32>,
+}
+
+// HDRP 10.x uses VolumeParameter, not the older ParameterOverride layout.
+// Blend only explicitly overridden values, in ascending volume priority.
+#[derive(Clone, Copy)]
+struct HdBands {
+    wheels: [glam::Vec4; 3],
+    limits: [f32; 4],
+}
+
+impl Default for HdBands {
+    fn default() -> Self {
+        Self {
+            wheels: [Vec3::ONE.extend(0.); 3],
+            limits: [0., 0.3, 0.55, 1.],
+        }
+    }
+}
+
+impl HdBands {
+    fn blend(&mut self, i: usize, wheel: glam::Vec4, t: f32) {
+        if wheel.is_finite() {
+            self.wheels[i] = self.wheels[i].lerp(wheel, t);
+        }
+    }
+
+    // ColorUtils.PrepareShadowsMidtonesHighlights works on the blended
+    // volume parameters, with a separate asymmetric luminance slider.
+    fn gains(&self) -> Option<crysirror_scene::view::LuminanceBands> {
+        let [shadows, midtones, highlights] = self.wheels.map(|v| {
+            let weight = if v.w < 0. { v.w } else { 4. * v.w };
+            v.truncate().to_array().map(|x|
+                (project_color(x.max(0.), true) + weight).clamp(0., 65504.))
+        });
+        if [shadows, midtones, highlights] == [[1.; 3]; 3] {
+            return None;
+        }
+        Some(crysirror_scene::view::LuminanceBands {
+            shadows, midtones, highlights, limits: self.limits.map(|x| x.clamp(0., 65504.)),
+        })
+    }
+}
+
+#[derive(Default)]
+struct HdExposure {
+    bands: HdBands,
+    contact: contact::Stack,
+    effects: HdEffects,
+    indirect: HdIndirect,
+    shadow_distance: Option<f32>,
+    mode: i32,
+    fixed: f32,
+    compensation: f32,
+    post: f32,
+    contrast: f32,
+    saturation: f32,
+    filter: Option<Vec3>,
+    tone: i32,
+    enabled: bool,
+    sky_type: i32,
+    cube: Option<i32>,
+    rotation: f32,
+    sky_mode: i32,
+    sky_ev: f32,
+    multiplier: Option<f32>,
+    desired_lux: Option<f32>,
+    upper_lux: Option<f32>,
+}
+
+type Radiance = [[f32; 3]; 9];
+
+pub(super) struct HdIndirect {
+    pub(super) reflection_probe_gain: f32,
+    gain: f32,
+    layers: u32,
+    sky: Option<Radiance>,
+}
+
+impl Default for HdIndirect {
+    fn default() -> Self {
+        Self { reflection_probe_gain: 1., gain: 1., layers: 0xff, sky: None }
+    }
+}
+
+impl HdIndirect {
+    fn resolve_environment(&mut self, env: &Value) -> Result<()> {
+        self.sky = None;
+        if self.gain == 1. || self.layers == 0 {
+            return Ok(());
+        }
+        // The scene stores irradiance, the per-instance buffer stores
+        // convolved radiance. Convert once per camera, before drawing.
+        if let Some(sh) = env.get("diffuse_sh") {
+            let coefficients: Radiance = serde_json::from_value(sh.clone())?;
+            self.sky = Some(coefficients.map(|rgb| rgb.map(|x| x / std::f32::consts::PI)));
+        } else if let Some(ambient) = env.get("ambient").filter(|v| !v.is_null()) {
+            let mut coefficients = [[0.; 3]; 9];
+            coefficients[0] = serde_json::from_value(ambient.clone())?;
+            self.sky = Some(coefficients);
+        }
+        Ok(())
+    }
+
+    pub(super) fn probe(&self, mask: u32, local: Option<Radiance>) -> Option<Radiance> {
+        // ShaderVariables.GetIndirectDiffuseMultiplier uses any matching
+        // rendering layer. Direct lights and specular probes stay unchanged.
+        if self.gain == 1. || self.layers & mask == 0 {
+            return local;
+        }
+        let sh = local.or(self.sky)?;
+        Some(sh.map(|rgb| rgb.map(|x| (x * self.gain).clamp(-65504., 65504.))))
+    }
+}
+
+fn hd_antialiasing(env: &mut Value, mode: i32, quality: i32) {
+    env["temporal_aa"] = json!(mode == 2);
+    // HDRP resolves temporal AA in post-processing, after scene transparency.
+    env["temporal_transparency"] = json!(mode == 2);
+    if mode == 3 {
+        env["smaa"] = json!(quality.clamp(0, 2));
+        env["smaa_before_post"] = json!(true);
+    } else if let Some(map) = env.as_object_mut() {
+        map.remove("smaa");
+        map.remove("smaa_before_post");
+    }
+}
+
+// HDRP 10 Volume defaults. Missing overrides must preserve the lower
+// priority profile, including the default tint, spread and vignette shape.
+struct HdEffects {
+    bloom: f32,
+    threshold: f32,
+    scatter: f32,
+    tint: Vec3,
+    vignette: f32,
+    mode: i32,
+    rounded: bool,
+    center: [f32; 2],
+    edge: Vec3,
+    smoothness: f32,
+    roundness: f32,
+    occlusion: Option<f32>,
+    ao: lighting::Occlusion,
+}
+
+impl Default for HdEffects {
+    fn default() -> Self {
+        Self {
+            bloom: 0.,
+            threshold: 0.,
+            scatter: 0.7,
+            tint: Vec3::ONE,
+            vignette: 0.,
+            mode: 0,
+            rounded: false,
+            center: [0.5; 2],
+            edge: Vec3::ZERO,
+            smoothness: 0.2,
+            roundness: 1.,
+            occlusion: None,
+            ao: lighting::Occlusion::default(),
+        }
+    }
+}
+
+impl HdEffects {
+    fn blend_color(dst: &mut Vec3, [r, g, b, _]: [f32; 4], t: f32) {
+        let color = Vec3::new(r, g, b);
+        if color.is_finite() {
+            *dst = dst.lerp(color, t);
+        }
+    }
+
+    fn publish(&self, env: &mut Value, post: HdPostSettings) {
+        if post.occlusion() && let Some(strength) = self.occlusion {
+            env["ambient_occlusion"] = json!(strength.clamp(0., 4.));
+        }
+        if post.bloom() && self.bloom > 0. {
+            // HDRP PostProcessSystem.PrepareUberBloomParameters. Normalize
+            // the blended linear tint so hue does not change the intensity.
+            let tint = Vec3::from_array(
+                self.tint.to_array().map(|x| project_color(x.clamp(0., 65504.), true)),
+            );
+            let luma = tint.dot(Vec3::new(0.2126729, 0.7151522, 0.0721750));
+            let tint = if luma > 0. { tint / luma } else { Vec3::ONE };
+            let gain = self.bloom.min(1.).exp2() - 1.;
+            let threshold = project_color(self.threshold.max(0.), true).min(65504.);
+            env["glow"] = json!({
+                "gain": (tint * gain).to_array(),
+                "redistribution": {"intensity":gain, "pre_exposure":1.},
+                "threshold": threshold, "knee": threshold * 0.5 + 1e-5,
+                "clamp": 65504., "scatter": 0.05 + 0.9 * self.scatter.clamp(0., 1.)
+            });
+        }
+        // Masked vignettes require an independent mask sampler.
+        if post.vignette() && self.mode == 0 && self.vignette > 0. {
+            env["vignette"] = json!({
+                "center": self.center, "color": self.edge.clamp(Vec3::ZERO, Vec3::splat(65504.)).to_array(),
+                "scale": self.vignette.min(1.) * 3.,
+                "exponent": 6. - 5. * self.roundness.clamp(0., 1.),
+                "power": self.smoothness.clamp(0.01, 1.) * 5., "circular": self.rounded
+            });
+        }
+    }
+}
+
+impl HdExposure {
+    fn sky_gain(&self, perfect_lens: bool) -> Option<f32> {
+        // SkySettings.GetIntensityFromSettings uses EV100 with inverted sign.
+        let gain = match self.sky_mode {
+            0 => self.sky_ev.exp2() / if perfect_lens { 1. } else { 1.2 },
+            1 => self.multiplier.unwrap_or(1.),
+            2 => self.desired_lux.unwrap_or(20000.) / self.upper_lux.unwrap_or(1.).max(1e-5),
+            _ => return None,
+        };
+        gain.is_finite().then_some(gain.max(0.))
+    }
+
+    fn profile(
+        &mut self, e: &Engine, vm: &mut Runtime, profile: ObjectRef, t: f32,
+        registered: &[String], custom: &mut after_post::Stack,
+        unsupported: &mut after_post::UnsupportedComponents,
+        mut trace: Option<(i32, &mut String)>,
+    ) -> Result<()> {
+        let list = vm.get_field(profile, "components")?;
+        if list.is_null() {
+            return Ok(());
+        }
+        for entry in vm.list_values(list.as_object()?)? {
+            if entry.is_null() {
+                continue;
+            }
+            let ty = vm.runtime_type(&entry)?;
+            let name = vm.type_name(&ty)?;
+            let Some(effect) = name.strip_prefix("UnityEngine.Rendering.HighDefinition.") else {
+                if registered.iter().any(|ty| ty == &name) {
+                    let obj = entry.as_object()?;
+                    if vm.get_field(obj, "active")?.as_i32()? != 0 {
+                        custom.blend(e, vm, obj, &name, t, unsupported)?;
+                    }
+                }
+                continue;
+            };
+            let obj = entry.as_object()?;
+            let active = vm.get_field(obj, "active")?.as_i32()? != 0;
+            if let Some((id, out)) = &mut trace {
+                super::shadow_trace::volume(vm, *id, obj, effect, active, out);
+            }
+            if !active {
+                continue;
+            }
+            let mut value = |key: &str| -> Result<Option<Managed>> {
+                let p = vm.get_field(obj, key)?;
+                if p.is_null() || vm.get_field(p.as_object()?, "m_OverrideState")?.as_i32()? == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(vm.get_field(p.as_object()?, "m_Value")?))
+            };
+            let blend = |dest: &mut f32, v: Option<Managed>| -> Result<()> {
+                if let Some(v) = v {
+                    let x = v.as_f32()?;
+                    if x.is_finite() {
+                        *dest += (x - *dest) * t;
+                    }
+                }
+                Ok(())
+            };
+            match effect {
+                "ContactShadows" => self.contact.blend(t, |key| value(key).ok().flatten()),
+                "Bloom" => {
+                    let fx = &mut self.effects;
+                    blend(&mut fx.bloom, value("intensity")?)?;
+                    blend(&mut fx.threshold, value("threshold")?)?;
+                    blend(&mut fx.scatter, value("scatter")?)?;
+                    if let Some(v) = value("tint")? {
+                        HdEffects::blend_color(&mut fx.tint, e.layouts.color(vm, &v)?, t);
+                    }
+                }
+                "Vignette" => {
+                    let fx = &mut self.effects;
+                    blend(&mut fx.vignette, value("intensity")?)?;
+                    blend(&mut fx.smoothness, value("smoothness")?)?;
+                    blend(&mut fx.roundness, value("roundness")?)?;
+                    if let Some(v) = value("mode")? {
+                        fx.mode = v.as_i32()?;
+                    }
+                    if let Some(v) = value("rounded")? {
+                        fx.rounded = v.as_i32()? != 0;
+                    }
+                    let center = value("center")?;
+                    let color = value("color")?;
+                    if let Some(v) = center {
+                        for (x, y) in fx.center.iter_mut().zip(e.layouts.vec2(vm, &v)?.to_array()) {
+                            if y.is_finite() {
+                                *x += (y - *x) * t;
+                            }
+                        }
+                    }
+                    if let Some(v) = color {
+                        HdEffects::blend_color(&mut fx.edge, e.layouts.color(vm, &v)?, t);
+                    }
+                }
+                "AmbientOcclusion" => {
+                    if let Some(v) = value("intensity")? {
+                        blend(self.effects.occlusion.get_or_insert(0.), Some(v))?;
+                    }
+                    self.effects.ao.blend(t, |key| value(key).ok().flatten());
+                }
+                "IndirectLightingController" => {
+                    blend(&mut self.indirect.gain, value("indirectDiffuseLightingMultiplier")?)?;
+                    self.indirect.gain = self.indirect.gain.max(0.);
+                    if let Ok(Some(v)) = value("reflectionProbeIntensityMultiplier") {
+                        blend(&mut self.indirect.reflection_probe_gain, Some(v))?;
+                    }
+                    // The light-layer parameter was added after the multiplier.
+                    if let Ok(Some(v)) = value("indirectDiffuseLightingLayers") {
+                        let mask = v.as_i32()?;
+                        self.indirect.layers = if mask < 0 { 0xff } else { mask as u32 };
+                    }
+                }
+                "ShadowsMidtonesHighlights" => {
+                    let wheels = [value("shadows")?, value("midtones")?, value("highlights")?];
+                    for (limit, name) in self.bands.limits.iter_mut().zip([
+                        "shadowsStart", "shadowsEnd", "highlightsStart", "highlightsEnd"
+                    ]) {
+                        blend(limit, value(name)?)?;
+                    }
+                    for (i, wheel) in wheels.into_iter().enumerate() {
+                        if let Some(v) = wheel {
+                            self.bands.blend(i, e.layouts.vec4(vm, &v)?, t);
+                        }
+                    }
+                }
+                "HDShadowSettings" => {
+                    // NoInterpMinFloatParameter takes the override at any positive weight.
+                    if let Some(v) = value("maxShadowDistance")? {
+                        let distance = v.as_f32()?;
+                        if distance.is_finite() {
+                            self.shadow_distance = Some(distance.max(0.));
+                        }
+                    }
+                }
+                "VisualEnvironment" => {
+                    if let Some(v) = value("skyType")? {
+                        self.sky_type = v.as_i32()?;
+                    }
+                }
+                "HDRISky" => {
+                    if let Some(v) = value("hdriSky")? {
+                        self.cube = e.world()?.try_id(&v);
+                    }
+                    if let Some(v) = value("skyIntensityMode")? {
+                        self.sky_mode = v.as_i32()?;
+                    }
+                    blend(&mut self.rotation, value("rotation")?)?;
+                    blend(&mut self.sky_ev, value("exposure")?)?;
+                    blend(self.multiplier.get_or_insert(1.), value("multiplier")?)?;
+                    blend(self.desired_lux.get_or_insert(20000.), value("desiredLuxValue")?)?;
+                    blend(self.upper_lux.get_or_insert(1.), value("upperHemisphereLuxValue")?)?;
+                }
+                "Exposure" => {
+                    self.enabled = true;
+                    if let Some(v) = value("mode")? {
+                        self.mode = v.as_i32()?;
+                    }
+                    blend(&mut self.fixed, value("fixedExposure")?)?;
+                    blend(&mut self.compensation, value("compensation")?)?;
+                }
+                "ColorAdjustments" => {
+                    blend(&mut self.post, value("postExposure")?)?;
+                    blend(&mut self.contrast, value("contrast")?)?;
+                    blend(&mut self.saturation, value("saturation")?)?;
+                    if let Some(v) = value("colorFilter")? {
+                        let [r, g, b, _] = e.layouts.color(vm, &v)?;
+                        self.blend_filter(Vec3::new(r, g, b), t);
+                    }
+                }
+                "Tonemapping" => {
+                    if let Some(v) = value("mode")? {
+                        self.tone = v.as_i32()?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn blend_filter(&mut self, rgb: Vec3, t: f32) {
+        // VolumeParameter interpolates the profile colour before the
+        // grading pass converts the blended colour to linear light.
+        if rgb.is_finite() {
+            self.filter = Some(self.filter.unwrap_or(Vec3::ONE).lerp(rgb, t));
+        }
+    }
+
+    fn publish(&self, env: &mut Value, perfect_lens: bool, post: HdPostSettings) {
+        self.effects.publish(env, post);
+        if let Some(distance) = self.shadow_distance {
+            env["shadow_distance"] = json!(distance.clamp(0.1, 100_000.));
+            if distance == 0. && env["sun"].is_object() {
+                env["sun"]["shadows"] = json!(false);
+            }
+        }
+        // Fixed exposure kernel: 1 / ((0.78/q) * 2^(EV100 - compensation)).
+        // The renderer expects a multiplier expressed in stops.
+        // Fixed camera exposure is independent of the post-processing pass.
+        // Only ColorAdjustments.postExposure belongs to UberPost.
+        // UberPost reads postExposure even when LUT grading is disabled.
+        let mut stops = if post.enabled() { self.post } else { 0. };
+        if post.exposure() && self.enabled && self.mode == 0 {
+            let scale = if perfect_lens { 1.0f32 } else { 1.2 };
+            let camera = self.compensation - self.fixed - scale.log2();
+            stops += camera;
+            if post.bloom() && self.effects.bloom > 0. && camera.is_finite() {
+                env["glow"]["redistribution"]["pre_exposure"] = json!(camera.clamp(-20., 20.).exp2());
+            }
+        }
+        if stops.is_finite() && stops != 0. {
+            env["exposure"] = json!(stops.clamp(-20., 20.));
+        }
+        // Match the shared URP path. Neutral and ACES use the host's
+        // approximations until HDRP's own LUT builder can execute.
+        let tone = if post.tone() { self.tone } else { 0 };
+        match tone {
+            1 => env["tonemap"] = json!("pbr_neutral"),
+            2 => env["tonemap"] = json!("aces_fitted"),
+            _ => {}
+        }
+        if !post.grading() {
+            return;
+        }
+        let filter = self.filter.unwrap_or(Vec3::ONE);
+        let bands = self.bands.gains();
+        if self.contrast != 0. || self.saturation != 0. || filter != Vec3::ONE || bands.is_some() {
+            let gain = |x: f32| 1. + x.clamp(-100., 100.) / 100.;
+            env["grading"] = json!({
+                "log_contrast": tone != 2 && self.contrast != 0.,
+                "contrast": gain(self.contrast),
+                "saturation": gain(self.saturation),
+                "color_filter": filter.to_array().map(|x| project_color(x.max(0.), true).min(16.))
+            });
+            if let Some(bands) = bands {
+                env["grading"]["bands"] = json!(bands);
+            }
+        }
+    }
+}
+
+#[test]
+fn hd_post_indirect_uses_render_layers_and_prefers_local_radiance() {
+    let mut indirect = HdIndirect { gain: 0.5, layers: 2, ..Default::default() };
+    let mut sky = [[0.; 3]; 9];
+    sky[0] = [std::f32::consts::PI; 3];
+    sky[5] = [-std::f32::consts::PI; 3];
+    indirect.resolve_environment(&json!({"diffuse_sh": sky})).unwrap();
+    let matching = indirect.probe(6, None).unwrap();
+    assert_eq!(matching[0], [0.5; 3]);
+    assert_eq!(matching[5], [-0.5; 3]);
+    let local = [[4.; 3]; 9];
+    assert_eq!(indirect.probe(2, Some(local)), Some([[2.; 3]; 9]));
+    assert_eq!(indirect.probe(4, Some(local)), Some(local));
+    assert_eq!(indirect.probe(4, None), None);
+    indirect.resolve_environment(&json!({"ambient": [0.25, 0.5, 1.]})).unwrap();
+    assert_eq!(indirect.probe(2, None).unwrap()[0], [0.125, 0.25, 0.5]);
+    indirect.resolve_environment(&json!({})).unwrap();
+    assert_eq!(indirect.probe(2, None), None);
+}
+
+#[test]
+fn hd_post_camera_disabled_preserves_lighting_and_fixed_exposure() {
+    let hd = HdExposure {
+        enabled: true, fixed: 6., compensation: 1., post: 2.,
+        shadow_distance: Some(30.), tone: 1, contrast: 25.,
+        effects: HdEffects {
+            occlusion: Some(0.5), bloom: 0.25, vignette: 0.2, ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut off = json!({"tonemap": "none"});
+    hd.publish(&mut off, true, HdPostSettings::hdrp10(!(1 << 15), -1));
+    assert_eq!(off, json!({
+        "tonemap": "none", "ambient_occlusion": 0.5, "exposure": -5.0,
+        "shadow_distance": 30.0
+    }));
+    // Without a known FrameSettings layout keep the previous camera behaviour.
+    let mut legacy = json!({});
+    hd.publish(&mut legacy, true, HdPostSettings::default());
+    assert_eq!(legacy["exposure"], -3.);
+    assert_eq!(legacy["glow"]["redistribution"]["pre_exposure"], 0.03125);
+    assert!(legacy["vignette"].is_object());
+    assert_eq!(legacy["grading"]["contrast"], 1.25);
+    assert_eq!(legacy["tonemap"], "pbr_neutral");
+}
+
+#[test]
+fn hd_post_camera_effect_switches_do_not_conflate_grading_exposure_or_tone() {
+    let hd = HdExposure {
+        enabled: true, fixed: 6., compensation: 1., post: 2., tone: 2, contrast: 25.,
+        effects: HdEffects {
+            occlusion: Some(0.5), bloom: 0.25, vignette: 0.2, ..Default::default()
+        },
+        ..Default::default()
+    };
+    let render = |lo, hi| {
+        let mut env = json!({"tonemap": "none"});
+        hd.publish(&mut env, true, HdPostSettings::hdrp10(lo, hi));
+        env
+    };
+    // No exposure control or grading. Post-exposure, bloom and filmic mapping
+    // remain active. Bloom receives unity camera exposure, not post-exposure.
+    let a = render(!(1i64 << 32), !(1i64 << (88 - 64)));
+    assert_eq!(a["exposure"], 2.);
+    assert_eq!(a["glow"]["redistribution"]["pre_exposure"], 1.);
+    assert_eq!(a["tonemap"], "aces_fitted");
+    assert!(a.get("grading").is_none());
+    assert!(a["vignette"].is_object());
+
+    // Disable only bloom and tonemapping. Grade now uses LogC contrast.
+    let b = render(-1, !((1i64 << (84 - 64)) | (1i64 << (93 - 64))));
+    assert_eq!(b["exposure"], -3.);
+    assert_eq!(b["tonemap"], "none");
+    assert_eq!(b["grading"]["log_contrast"], true);
+    assert!(b.get("glow").is_none());
+    assert!(b["vignette"].is_object());
+
+    let c = render(!(1i64 << 24), !(1i64 << (87 - 64)));
+    assert!(c.get("ambient_occlusion").is_none() && c.get("vignette").is_none());
+    assert_eq!(c["glow"]["redistribution"]["pre_exposure"], 0.03125);
+    assert_eq!(c["grading"]["log_contrast"], false);
+}
+
+#[test]
+fn hd_post_camera_aa_switches_without_stale_smaa() {
+    let mut env = json!({});
+    for (mode, temporal, smaa) in [(3, false, Some(1)), (2, true, None), (0, false, None)] {
+        hd_antialiasing(&mut env, mode, 1);
+        let scene: crysirror_scene::view::Environment = serde_json::from_value(env.clone()).unwrap();
+        scene.validate().unwrap();
+        assert_eq!((scene.temporal_aa, scene.smaa), (temporal, smaa));
+        assert_eq!(scene.temporal_transparency, temporal);
+        assert_eq!(scene.smaa_before_post, mode == 3);
+    }
+}
+
+#[test]
+fn hd_post_bloom_blends_tint_before_normalization_and_converts_threshold() {
+    let mut fx = HdEffects { bloom: 0.5, threshold: 0.5, ..Default::default() };
+    HdEffects::blend_color(&mut fx.tint, [1., 0., 0., 1.], 0.5);
+    HdEffects::blend_color(&mut fx.tint, [f32::NAN; 4], 1.);
+    let mut env = json!({"bloom": 0.});
+    fx.publish(&mut env, HdPostSettings::default());
+    let scene: crysirror_scene::view::Environment = serde_json::from_value(env).unwrap();
+    scene.validate().unwrap();
+    let glow = scene.glow.unwrap();
+    assert!((glow.threshold - 0.214041).abs() < 1e-5);
+    assert!((glow.knee - 0.1070305).abs() < 1e-5);
+    assert!((glow.scatter.unwrap() - 0.68).abs() < 1e-5);
+    assert!((glow.gain[1] / glow.gain[0] - 0.214041).abs() < 1e-5);
+    let transfer = glow.redistribution.unwrap();
+    assert_eq!(transfer.pre_exposure, 1.);
+    assert!((transfer.intensity - (2f32.sqrt() - 1.)).abs() < 1e-5);
+    let hd = HdExposure {
+        fixed: 5., compensation: 1., post: 2., enabled: true, mode: 0,
+        effects: HdEffects { bloom: 0.5, ..Default::default() }, ..Default::default()
+    };
+    let mut result = json!({});
+    hd.publish(&mut result, true, HdPostSettings::default());
+    assert_eq!(result["glow"]["redistribution"]["pre_exposure"], 0.0625);
+    assert_eq!(result["exposure"], -2.);
+    let luma = Vec3::from_array(glow.gain).dot(Vec3::new(0.2126729, 0.7151522, 0.0721750));
+    assert!((luma - (2f32.sqrt() - 1.)).abs() < 1e-5);
+    fx.tint = Vec3::ZERO;
+    fx.bloom = 1.;
+    let mut neutral = json!({});
+    fx.publish(&mut neutral, HdPostSettings::default());
+    assert_eq!(neutral["glow"]["gain"], json!([1., 1., 1.]));
+}
+
+#[test]
+fn hd_post_classic_vignette_and_occlusion_respect_disabled_and_masked_modes() {
+    let mut fx = HdEffects::default();
+    let mut env = json!({"ambient_occlusion": 1.});
+    fx.publish(&mut env, HdPostSettings::default());
+    assert_eq!(env, json!({"ambient_occlusion": 1.}));
+    fx.vignette = 0.25;
+    fx.roundness = 0.5;
+    fx.rounded = true;
+    fx.center = [0.25, 0.75];
+    fx.occlusion = Some(0.);
+    fx.mode = 1;
+    fx.publish(&mut env, HdPostSettings::default());
+    assert!(env.get("vignette").is_none());
+    assert_eq!(env["ambient_occlusion"], 0.);
+    fx.mode = 0;
+    fx.occlusion = Some(1.5);
+    fx.publish(&mut env, HdPostSettings::default());
+    let scene: crysirror_scene::view::Environment = serde_json::from_value(env).unwrap();
+    scene.validate().unwrap();
+    let v = scene.vignette.unwrap();
+    assert_eq!(v.center, [0.25, 0.75]);
+    assert_eq!((v.scale, v.exponent, v.power, v.circular), (0.75, 3.5, 1., true));
+    assert_eq!(scene.ambient_occlusion, 1.5);
+}
+
+#[test]
+fn hd_post_wheels_blend_before_gamma_conversion_and_leave_neutral_disabled() {
+    let mut hd = HdExposure::default();
+    assert!(hd.bands.gains().is_none());
+    hd.bands.blend(0, glam::Vec4::new(0., 1., 1., -0.2), 0.5);
+    hd.bands.blend(1, Vec3::ONE.extend(0.125), 0.5);
+    hd.bands.blend(2, Vec3::ONE.extend(f32::NAN), 1.);
+    let mut env = json!({});
+    hd.publish(&mut env, true, HdPostSettings::default());
+    let view: crysirror_scene::view::Environment = serde_json::from_value(env).unwrap();
+    view.validate().unwrap();
+    let b = view.grading.unwrap().bands.unwrap();
+    assert!((b.shadows[0] - 0.114041).abs() < 1e-5);
+    assert_eq!(b.shadows[1], 0.9);
+    assert_eq!(b.midtones, [1.25; 3]);
+    assert_eq!(b.highlights, [1.; 3]);
+    assert_eq!(b.limits, [0., 0.3, 0.55, 1.]);
+}
+
+#[test]
+fn hd_volume_grading_blends_before_linearization_and_preserves_exposure() {
+    let mut hd = HdExposure::default();
+    let mut env = json!({"exposure": -4., "tonemap": "none"});
+    hd.publish(&mut env, true, HdPostSettings::default());
+    assert_eq!(env, json!({"exposure": -4., "tonemap": "none"}));
+    hd.tone = 1;
+    hd.contrast = 25.;
+    hd.saturation = -100.;
+    hd.blend_filter(Vec3::new(0., 1., 2.), 0.5);
+    hd.blend_filter(Vec3::new(0.5, 0., 1.5), 0.5);
+    hd.blend_filter(Vec3::splat(f32::NAN), 1.);
+    hd.publish(&mut env, true, HdPostSettings::default());
+    assert_eq!(env["exposure"], -4.);
+    assert_eq!(env["tonemap"], "pbr_neutral");
+    let grade = &env["grading"];
+    assert_eq!(grade["contrast"], 1.25);
+    assert_eq!(grade["log_contrast"], true);
+    assert_eq!(grade["saturation"], 0.);
+    let filter = &grade["color_filter"];
+    assert_eq!(filter[0], filter[1]);
+    assert!((filter[0].as_f64().unwrap() - 0.214041).abs() < 1e-5);
+    assert!(filter[2].as_f64().unwrap() > 1.);
+}
+
+#[test]
+fn hd_sky_intensity_tracks_ev_multiplier_and_lux() {
+    let mut hd = HdExposure { sky_ev: 6., ..Default::default() };
+    assert_eq!(hd.sky_gain(true), Some(64.));
+    assert_eq!(hd.sky_gain(false), Some(64. / 1.2));
+    hd.sky_mode = 1;
+    hd.multiplier = Some(0.5);
+    assert_eq!(hd.sky_gain(true), Some(0.5));
+    hd.sky_mode = 2;
+    hd.desired_lux = Some(600.);
+    hd.upper_lux = Some(20.);
+    assert_eq!(hd.sky_gain(true), Some(30.));
+}
+
+#[test]
+fn hd_fixed_exposure_respects_compensation_and_lens() {
+    let mut hd = HdExposure { enabled: true, fixed: 7., compensation: 1., post: -0.5, tone: 2, ..Default::default() };
+    let mut env = json!({});
+    hd.publish(&mut env, false, HdPostSettings::default());
+    let scale = (env["exposure"].as_f64().unwrap() + 6.5).exp2();
+    assert!((scale - 1. / 1.2).abs() < 1e-6);
+    assert_eq!(env["tonemap"], "aces_fitted");
+    hd.publish(&mut env, true, HdPostSettings::default());
+    assert_eq!(env["exposure"], -6.5);
+    hd.mode = 1;
+    hd.publish(&mut env, false, HdPostSettings::default());
+    assert_eq!(env["exposure"], -0.5);
 }
 
 fn parameter(vm: &mut Runtime, settings: ObjectRef, name: &str) -> Result<Option<Managed>> {
@@ -704,7 +1508,7 @@ mod tests {
         let high = volume(&mut vm, 2., 16., 0.5)?;
         let shot = |reg: &mut Registry, vm: &mut Runtime| -> Result<Value> {
             let mut v = json!({});
-            reg.apply(&e, vm, camera, &mut v)?;
+            reg.apply(&e, vm, camera, &mut v, None, None)?;
             Ok(v)
         };
         let a = shot(&mut registry, &mut vm)?;
@@ -744,15 +1548,22 @@ mod tests {
 }
 
 /// Unity SH stores premultiplied diffuse radiance in channel-major order.
-/// The shared renderer evaluates irradiance, mirrors Z and divides by pi.
+/// The shared renderer evaluates irradiance and divides by pi. Its world
+/// normals follow glTF's X reflection, independently of camera view space.
 pub(super) fn irradiance(fields: &crate::managed::Fields, linear: bool) -> Option<[[f32; 3]; 9]> {
     ambient_coefficients(fields,linear).map(diffuse_sh)
 }
 
 pub(super) fn diffuse_sh(coeff:[f32;27])->[[f32;3];9] {
+    probe_radiance(coeff).map(|term| term.map(|c| c * std::f32::consts::PI))
+}
+
+// The per-object probe buffer stores convolved radiance directly.
+pub(super) fn probe_radiance(coeff:[f32;27])->[[f32;3];9] {
     std::array::from_fn(|i| {
-        let sign = if matches!(i, 2 | 5 | 7) { -1. } else { 1. };
-        std::array::from_fn(|c| coeff[c * 9 + i] * sign * std::f32::consts::PI)
+        // Odd in X: x, xy and xz. See gltf::mirror_point.
+        let sign = if matches!(i, 3 | 4 | 7) { -1. } else { 1. };
+        std::array::from_fn(|c| coeff[c * 9 + i] * sign)
     })
 }
 

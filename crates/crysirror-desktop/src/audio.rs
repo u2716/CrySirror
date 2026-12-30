@@ -3,12 +3,17 @@
 use anyhow::Result;
 use crysirror_runtime::Runtime;
 
+#[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
+mod debug_speed;
+
 pub struct Audio {
     muted: bool,
     scene_audio: crysirror_audio::scene::SceneAudio,
     mixer: crysirror_audio::mixer::Mixer,
     #[cfg(feature = "audio")]
     mixer_output: crysirror_audio::pcm_output::PcmOutput,
+    #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
+    speed: debug_speed::Playback,
     mixer_restored: Option<u64>,
     /// Set once the platform output fails terminally (a worker panic or a
     /// broken callback). A lost device is reopened by the output worker and
@@ -54,6 +59,8 @@ impl Audio {
             .expect("canonical mixer limits"),
             #[cfg(feature = "audio")]
             mixer_output: Default::default(),
+            #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
+            speed: Default::default(),
             mixer_restored: None,
             #[cfg(feature = "audio")]
             output_failed: false,
@@ -172,6 +179,12 @@ impl Audio {
     pub fn frame_pending(&self) -> bool {
         self.frame.is_some()
     }
+    #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
+    pub fn set_speed(&mut self, quarters: u32) {
+        if self.speed.change(quarters) {
+            self.mixer_output.reset();
+        }
+    }
     /// Called after runtime control/VM work. The two CPU mixers share one
     /// completion boundary; capacity retries never repeat simulation or input.
     pub fn begin_frame(&mut self, rt: &mut Runtime, delta_ms: u64) -> Result<()> {
@@ -196,6 +209,8 @@ impl Audio {
             },
         )?;
         if self.mixer_restored != Some(rt.restored) {
+            #[cfg(all(any(target_os = "macos", target_os = "windows", target_os = "linux"), feature = "audio"))]
+            self.speed.clear();
             #[cfg(feature = "audio")]
             self.mixer_output.reset();
             self.mixer_restored = Some(rt.restored);
@@ -296,9 +311,13 @@ impl Audio {
                 return Ok(());
             }
             if self.mixer_restored != Some(restored) {
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                self.speed.clear();
                 self.mixer_output.reset();
                 self.mixer_restored = Some(restored);
             }
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            let frames = self.speed.device_frames(frames);
             // A device can disappear between the tick's poll and this submit;
             // keep the session alive and go silent instead of failing the VM.
             match self.mixer_output.submit(frames) {

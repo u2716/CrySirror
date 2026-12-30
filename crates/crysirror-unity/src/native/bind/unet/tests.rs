@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
+#[path = "loopback_tests.rs"]
+mod loopback;
 thread_local! {
     static METHODS: std::cell::RefCell<std::collections::BTreeSet<String>> = Default::default();
 }
@@ -55,11 +57,43 @@ fn unet_managed_wrappers() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Compile tests/fixtures/UnetHarness.cs against the target UNETModule,
+// using the direct (AI) or handle-based (KKS) managed API generation.
+#[test]
+#[ignore = "original standalone Mono UNETModule and matching UNITY_UNET_HARNESS"]
+fn original_unet_transport_round_trip() -> anyhow::Result<()> {
+    use std::{env, fs, path::PathBuf};
+    let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    let module = vm.load_assembly(&fs::read(dir.join("UnityEngine.UNETModule.dll"))?)?;
+    let probe = vm.load_assembly(&fs::read(env::var("UNITY_UNET_HARNESS")?)?)?;
+    install(&mut vm, &version);
+    METHODS.with(|s| s.borrow_mut().clear());
+    for _ in 0..2 {
+        let status = vm.invoke_static(probe, "UnetHarness", "Run", &[])?;
+        assert_eq!(status, Some(Value::I32(0)), "{version}");
+    }
+    let handles = vm.find_method(
+        module, "UnityEngine.Networking.ConnectionConfigInternal", "InternalCreate", 0
+    ).is_ok();
+    private_entries(&mut vm, module, if handles { 2 } else { 1 })?;
+    METHODS.with(|s| {
+        let calls = s.borrow();
+        for name in ["GetConnectionInfo", "GetIncomingMessageQueueSize"] {
+            assert!(calls.contains(&format!("NetworkTransport::{name}")));
+        }
+    });
+    Ok(())
+}
+
 #[test]
 fn unet_profile_does_not_override_managed_wrappers() {
     for (ver, new) in [
         ("2017.4.24f1", false),
         ("2018.2.21f1", false),
+        ("2018.3.14f1", true),
+        ("2018.4.36f1", true),
         ("2019.4.9f1", true),
     ] {
         let mut vm = Runtime::new();

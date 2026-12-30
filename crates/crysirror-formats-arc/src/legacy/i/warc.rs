@@ -664,7 +664,7 @@ mod tests {
     #[test]
     fn native_essential_table_cipher_matches_pinned_cpp() {
         // Oracle: unchanged decrypt_essential/LCG/math functions compiled from
-        // arc_unpacker 456834ecf2e5686813802c37efd829310485c57d, C++14 -O2.
+        // Upstream 456834ecf2e5686813802c37efd829310485c57d, C++14 -O2.
         // Table-sized buffers deliberately exclude entry/title-key branches.
         let mut cx = DecodeContext::new(crysirror_core::state::ClientId(1));
         cx.parameters

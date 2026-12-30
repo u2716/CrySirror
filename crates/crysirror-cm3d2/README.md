@@ -160,7 +160,7 @@ is embedded; the `.nei` table key is read from the installed DLL
   (`adapter.rs`).
 
 Unimplemented tags, scenes and functions fail visibly with their names. The
-outstanding scope is on the [wiki page](../../docs/wiki/engines/cm3d2.md#known-gaps).
+outstanding scope is on the [adapter notes](../../docs/native-api/guides/cm3d2.md#known-gaps).
 
 ## Validation
 

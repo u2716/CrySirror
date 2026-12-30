@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Win64 5.5.6f1 Mono ParticleSystem member leaves. Preserve the original
-//! managed delegate traversal, whose mutators return false to continue
-//! visiting children. Other 3.5–5.6 releases share the same leaves.
+//! Legacy player playback preserves the original managed delegate traversal.
+//! A static mutator returns false to continue visiting children, while an
+//! instance mutator returns void. Read both conventions from the declaration.
 use super::*;
-use crate::native::bind::props::mono6::matches_call;
-
-const MVID: [u8; 16] = [
-    0xd2, 0xa1, 0x61, 0x50, 0xff, 0x0e, 0xa6, 0x40, 0xbe, 0x16, 0xa6, 0xc1, 0x75, 0x23, 0xd8, 0x09,
-];
 
 #[derive(Clone, Copy)]
 enum Operation {
@@ -18,89 +13,123 @@ enum Operation {
     Alive,
 }
 
-const CALLS: &[(u32, &str, Operation)] = &[
-    (0x0600_1159, "Internal_Play", Operation::Play),
-    (0x0600_115A, "Internal_Stop", Operation::Stop),
-    (0x0600_115B, "Internal_Pause", Operation::Pause),
-    (0x0600_115C, "Internal_Clear", Operation::Clear),
-    (0x0600_115D, "Internal_IsAlive", Operation::Alive),
+const CALLS: &[(&str, Operation)] = &[
+    ("Internal_Play", Operation::Play),
+    ("Internal_Stop", Operation::Stop),
+    ("Internal_Pause", Operation::Pause),
+    ("Internal_Clear", Operation::Clear),
+    ("Internal_IsAlive", Operation::Alive),
 ];
 
-pub(super) fn verified(vm: &Runtime, e: &Engine) -> bool {
-    if e.unity_version != "5.5.6f1" || e.build_target != Some(19) {
+fn declared(
+    vm: &Runtime,
+    owner: &TypeHandle,
+    name: &str,
+    instance: bool,
+    params: &[TypeSig],
+    result: TypeSig,
+) -> bool {
+    let Ok(assembly) = vm.assembly(owner.assembly) else {
+        return false;
+    };
+    let Ok(ty) = assembly.type_def(owner.token) else {
+        return false;
+    };
+    let mut candidates = ty
+        .methods
+        .iter()
+        .filter_map(|t| assembly.method(*t).ok())
+        .filter(|m| {
+            m.owner == owner.token
+                && m.name == name
+                && m.signature.has_this == instance
+                && m.signature.params.len() == params.len()
+                && m.body.is_none()
+                && m.impl_flags == 0x1000
+        });
+    let Some(method) = candidates.next() else {
+        return false;
+    };
+    if candidates.next().is_some() {
         return false;
     }
-    let Some((id, module)) = vm
-        .assemblies()
-        .find(|(_, a)| a.name == "UnityEngine" && a.module_version_id == MVID)
-    else {
-        return false;
-    };
-    let (Ok(owner), Ok(behavior)) = (
-        vm.find_type(id, PS),
-        vm.find_type(id, "UnityEngine.ParticleSystemStopBehavior"),
-    ) else {
-        return false;
-    };
-    let common = [TypeSig::Class(owner.token)];
-    let stop = [
-        TypeSig::Class(owner.token),
-        TypeSig::ValueType(behavior.token),
-    ];
-    CALLS.iter().all(|&(token, name, op)| {
-        let params = if matches!(op, Operation::Stop) {
-            &stop[..]
-        } else {
-            &common[..]
-        };
-        module.method(token).is_ok_and(|m| {
-            m.owner == owner.token && m.name == name && matches_call(m, params, &TypeSig::Bool)
-        })
-    })
+    if !instance {
+        return crate::native::bind::matches_static_icall(method, params, &result);
+    }
+    let sig = &method.signature;
+    method.flags & (0x10 | 0x0400 | 0x2000) == 0
+        && !sig.explicit_this
+        && sig.generic_arity == 0
+        && sig.sentinel.is_none()
+        && sig.calling_convention == 0
+        && sig.params == params
+        && sig.return_type == result
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let version = crate::native::bind::generated_wrappers::release(&e.unity_version);
-    if !verified(vm, e) && !(3..=5).contains(&version) {
+    let Ok(Some(owner)) = e.managed_type_if_loaded(vm, PS) else {
         return;
-    }
-    // Through 5.2 these were void instance calls the managed side made on
-    // each system in turn; 5.3 made them static traversal delegates.
-    for &(_, name, op) in CALLS {
-        on(vm, e, PS, &[name], 0, false, move |e, _, a| {
-            let id = component(e, &a[0])?;
-            Ok(run(e, id, op, false)?.then_some(Value::I32(1)).or(matches!(op, Operation::Alive).then_some(Value::I32(0))))
-        });
-        if matches!(op, Operation::Stop) {
-            on(vm, e, PS, &[name], 1, true, move |e, _, a| {
+    };
+    let system = TypeSig::Class(owner.token);
+    for &(name, op) in CALLS {
+        let result = if matches!(op, Operation::Alive) {
+            TypeSig::Bool
+        } else {
+            TypeSig::Void
+        };
+        if declared(vm, &owner, name, true, &[], result) {
+            on(vm, e, PS, &[name], 0, false, move |e, _, a| {
                 let id = component(e, &a[0])?;
-                Ok(Some(Value::I32(i32::from(run(e, id, op, false)?))))
+                let stop = run(e, id, op, false)?;
+                Ok(matches!(op, Operation::Alive).then_some(Value::I32(i32::from(stop))))
+            });
+        }
+        let mut params = vec![system.clone()];
+        if matches!(op, Operation::Stop)
+            && let Ok(behavior) =
+                vm.find_type(owner.assembly, "UnityEngine.ParticleSystemStopBehavior")
+        {
+            params.push(TypeSig::ValueType(behavior.token));
+        }
+        for n in 1..=params.len() {
+            if !declared(vm, &owner, name, false, &params[..n], TypeSig::Bool) {
+                continue;
+            }
+            on(vm, e, PS, &[name], n, true, move |e, _, a| {
+                let id = component(e, &a[0])?;
+                let discard = n == 2 && a[1].as_i32()? == 0;
+                Ok(Some(Value::I32(i32::from(run(e, id, op, discard)?))))
             });
         }
     }
-    for (arity, is_static) in [(2, false), (3, true), (4, true)] {
-        on(vm, e, PS, &["Internal_Simulate"], arity, is_static, move |e, _, a| {
-            let id = component(e, &a[0])?;
-            let t = f32_arg(&a[1])?;
-            let restart = bool_arg(&a[2])?;
-            let base = if restart { 0.0 } else { sim_time(e, id)? };
-            set_playback(e, id, |p| {
-                p.paused = true;
-                p.paused_time = base + t;
-                if restart {
-                    p.restarts = p.restarts.wrapping_add(1);
-                }
-            })?;
-            Ok(is_static.then_some(Value::I32(0)))
-        });
-    }
-    for &(_, name, op) in CALLS {
-        let arity = if matches!(op, Operation::Stop) { 2 } else { 1 };
-        on(vm, e, PS, &[name], arity, true, move |e, _, a| {
-            let id = component(e, &a[0])?;
-            let discard = matches!(op, Operation::Stop) && a[1].as_i32()? == 0;
-            Ok(Some(Value::I32(i32::from(run(e, id, op, discard)?))))
-        });
+    let params = [system, TypeSig::R4, TypeSig::Bool, TypeSig::Bool];
+    for (instance, args) in [
+        (true, &params[1..3]),
+        (false, &params[..3]),
+        (false, &params[..]),
+    ] {
+        let result = if instance {
+            TypeSig::Void
+        } else {
+            TypeSig::Bool
+        };
+        if !declared(vm, &owner, "Internal_Simulate", instance, args, result) {
+            continue;
+        }
+        on(
+            vm,
+            e,
+            PS,
+            &["Internal_Simulate"],
+            args.len(),
+            !instance,
+            move |e, vm, a| {
+                let id = component(e, &a[0])?;
+                let fixed = a.get(3).map(bool_arg).transpose()?.unwrap_or(false);
+                simulate_system(e, vm, id, f32_arg(&a[1])?, bool_arg(&a[2])?, fixed)?;
+                Ok((!instance).then_some(Value::I32(0)))
+            },
+        );
     }
 }
 

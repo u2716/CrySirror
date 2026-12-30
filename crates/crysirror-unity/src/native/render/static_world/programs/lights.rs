@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Unity ForwardBase's four packed per-vertex point lights. Coordinates
 //! passed to the original programs remain in Unity world space.
-use super::super::{ASSET_SCENE, Kind, layer_matches, light_radiance, mask_value};
+use super::super::{ASSET_SCENE, Kind, layer_matches, LightColor, mask_value};
 use super::{Engine, Param, Result, Vec3, Vec4};
+use crate::native::bind::srp::light_filter;
+#[cfg(test)]
 use crate::native::bind::props;
 
 pub(super) struct Point {
@@ -12,33 +14,39 @@ pub(super) struct Point {
     mask: u32,
 }
 
-pub(super) fn points(e: &Engine, linear: bool, linear_intensity: bool) -> Result<Vec<Point>> {
+pub(super) fn points(e: &Engine, linear: bool, clip: glam::Mat4) -> Result<Vec<Point>> {
+    let settings = LightColor::read(e)?;
+    let planes = crate::native::bind::culling::frustum_planes(clip);
     let w = e.world()?;
     let mut lights = Vec::new();
     for &id in w.component_ids(108) {
         let Kind::Component(c) = &w.obj(id)?.kind else {
             continue;
         };
-        let f = &c.fields;
         if !c.enabled
-            || f.int("m_Type") != Some(2)
-            || f.int("m_Lightmapping") == Some(2)
+            || crate::native::bind::auto::fully_baked(&c.fields)
             || !w.active_in_hierarchy(c.go)
             || w.go(c.go)?.scene == ASSET_SCENE
         {
             continue;
         }
-        let radius = f.float("m_Range").unwrap_or(10.) as f32;
+        let f = light_filter::render_fields(c)?;
+        if light_filter::kind(f) != Some(2) {
+            continue;
+        }
+        let Some(radius) = light_filter::range(f) else { continue };
         let intensity = f.float("m_Intensity").unwrap_or(1.) as f32;
         if !(radius > 0. && intensity > 0.) {
             continue;
         }
-        let color = props::floats(f.get("m_Color"), 3)
-            .filter(|v| v.len() >= 3)
-            .map_or(Vec3::ONE, |v| Vec3::from_slice(&v));
+        let tr = w.transform_of(c.go)?;
+        let position = w.world_position(tr)?;
+        if !super::super::punctual::in_view(f, &planes, position, w.world_rotation(tr)?, radius) {
+            continue;
+        }
         lights.push(Point {
-            position: w.world_position(w.transform_of(c.go)?)?,
-            radiance: light_radiance(color, intensity, linear, linear_intensity),
+            position,
+            radiance: settings.radiance(f, intensity, linear),
             radius,
             mask: mask_value(f, "m_CullingMask"),
         });
@@ -149,6 +157,123 @@ fn vertex_light_mask_range_rank_and_array_layout() {
 }
 
 #[test]
+#[ignore = "requires a player CoreModule with Light.boundingSphereOverride"]
+fn installed_light_bounds_filter_both_render_paths() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use crysirror_dotnet::clr::{Runtime, Value};
+    use glam::Mat4;
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_MODULES_2019")?);
+    let mut vm = Runtime::with_game_config(Default::default());
+    vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
+    let module = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine("2019.4.9f1", [1280, 720]);
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Lights", "Lights.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "Point", false)?;
+    let class = "UnityEngine.Light";
+    let ty = vm.find_type(module, class)?;
+    let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+    let obj = e.world()?.wrapper(id)?;
+    let set = |vm: &mut Runtime, name: &str, v: Value| -> anyhow::Result<()> {
+        let method = vm.find_method(module, class, name, 1)?;
+        vm.invoke(method, &[obj.clone(), v])?;
+        Ok(())
+    };
+    // Light added without a type or range assignment is already a point
+    // light. Both paths must use the radius reported by the managed getter.
+    let getter = vm.find_method(module, class, "get_range", 0)?;
+    let radius = vm.invoke(getter, &[obj.clone()])?.unwrap().as_f32()?;
+    let packed = points(&e, false, Mat4::IDENTITY)?;
+    assert_eq!(packed.iter().map(|p| p.radius).collect::<Vec<_>>(), [radius]);
+    let local = super::super::punctual::collect(&e, &mut vm, false, false, u32::MAX, Mat4::IDENTITY, Vec3::ZERO, None)?;
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[&id].light.range, radius);
+    set(&mut vm, "set_type", Value::I32(2))?;
+    set(&mut vm, "set_intensity", Value::F32(2.))?;
+    set(&mut vm, "set_range", Value::F32(10.))?;
+    let bounds = e.layouts.make(&mut vm, "UnityEngine.Vector4", &[4., 0., 0., 0.5])?;
+    set(&mut vm, "set_boundingSphereOverride", bounds)?;
+    let counts = |vm: &mut Runtime, clip| -> anyhow::Result<(usize, usize)> {
+        Ok((
+            points(&e, false, clip)?.len(),
+            super::super::punctual::collect(&e, vm, false, false, u32::MAX, clip, Vec3::ZERO, None)?.len(),
+        ))
+    };
+    assert_eq!(counts(&mut vm, Mat4::IDENTITY)?, (1, 1));
+    set(&mut vm, "set_useBoundingSphereOverride", Value::I32(1))?;
+    assert_eq!(counts(&mut vm, Mat4::IDENTITY)?, (0, 0));
+    let shifted = Mat4::from_translation(Vec3::NEG_X * 4.);
+    assert_eq!(counts(&mut vm, shifted)?, (1, 1));
+    set(&mut vm, "set_useBoundingSphereOverride", Value::I32(0))?;
+    assert_eq!(counts(&mut vm, Mat4::IDENTITY)?, (1, 1));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires UnityEngine.CoreModule with Light and GraphicsSettings color temperature"]
+fn installed_light_color_switches_affect_packed_and_local_lighting() -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use crysirror_dotnet::clr::{Runtime, Value};
+    use glam::Mat4;
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    if dir.join("mscorlib.dll").is_file() {
+        vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
+    }
+    let module = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let e = session::empty_engine(&version, [640, 480]);
+    bind::install(&mut vm, &e);
+    let scene = e.world()?.new_scene("Lights", "Lights.unity", 0);
+    e.world()?.active_scene = scene;
+    let go = bind::core::create_game_object(&e, &mut vm, None, "Point", false)?;
+    let class = "UnityEngine.Light";
+    let ty = vm.find_type(module, class)?;
+    let id = bind::core::add_component(&e, &mut vm, go, &ty)?;
+    let obj = e.world()?.wrapper(id)?;
+    let set = |vm: &mut Runtime, name: &str, v: Value| -> anyhow::Result<()> {
+        let method = vm.find_method(module, class, name, 1)?;
+        vm.invoke(method, &[obj.clone(), v])?;
+        Ok(())
+    };
+    set(&mut vm, "set_type", Value::I32(2))?;
+    set(&mut vm, "set_intensity", Value::F32(2.))?;
+    set(&mut vm, "set_range", Value::F32(10.))?;
+    set(&mut vm, "set_colorTemperature", Value::F32(3000.))?;
+    let kelvin = bind::misc_core::cct_to_rgb(3000.);
+    // Some players serialize m_UseColorTemperature (e.g. 2018.3 class 108)
+    // without exposing a managed setter. Exercise the serialized flag then,
+    // never invoke or register a method absent from the loaded assembly.
+    let setter = vm.find_method(module, class, "set_useColorTemperature", 1).is_ok();
+    for flags in [7, 5, 1, 3, 0, 6, 2, 4, 7] {
+        for (name, value) in [("set_lightsUseLinearIntensity", flags & 1),
+                              ("set_lightsUseColorTemperature", (flags >> 1) & 1)] {
+            vm.invoke_static(module, "UnityEngine.Rendering.GraphicsSettings", name, &[Value::I32(value)])?;
+        }
+        if setter {
+            set(&mut vm, "set_useColorTemperature", Value::I32(flags >> 2))?;
+        } else {
+            props::update_fields(&e, id, |f| {
+                props::set_field(f, "m_UseColorTemperature", crate::managed::Value::Bool(flags & 4 != 0));
+            })?;
+        }
+        let expected = match flags {
+            7 => Vec3::from_slice(&kelvin) * 2.,
+            n if n & 1 != 0 => Vec3::splat(2.),
+            _ => Vec3::splat(4.594794),
+        };
+        let selected = points(&e, true, Mat4::IDENTITY)?;
+        assert_eq!(selected.len(), 1);
+        let packed = Packed::new(&selected, 0, Vec3::ZERO, Vec3::ZERO);
+        assert!(packed.colors[0].truncate().abs_diff_eq(expected, 1e-5), "{flags}: {:?}", packed.colors[0]);
+        let local = super::super::punctual::collect(&e, &mut vm, true, false, u32::MAX, Mat4::IDENTITY, Vec3::ZERO, None)?;
+        assert!(super::super::punctual::test_radiance(&local[&id]).abs_diff_eq(expected, 1e-5), "{flags}");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an exact official 2023 or Unity 6 Linux standalone Mono Managed directory"]
 fn unity6_light_point_properties_feed_render_packet() -> anyhow::Result<()> {
     use crate::{
@@ -176,7 +301,7 @@ fn unity6_light_point_properties_feed_render_packet() -> anyhow::Result<()> {
         props::set_field(f, "m_Color", FieldValue::Floats(vec![0.5, 0.25, 0.5, 1.]));
         props::set_field(f, "m_CullingMask.m_Bits", FieldValue::Int(1 << 1));
     })?;
-    let initial = points(&e, false, false)?;
+    let initial = points(&e, false, glam::Mat4::IDENTITY)?;
     assert_eq!(initial.len(), 1);
     assert_eq!(
         (initial[0].radius, initial[0].mask, initial[0].radiance),
@@ -222,7 +347,7 @@ fn unity6_light_point_properties_feed_render_packet() -> anyhow::Result<()> {
         .make(&mut vm, "UnityEngine.Color", &[0.5, 0.25, 0.5, 1.])?;
     pair(&mut vm, "color", new_color, old_color)?;
 
-    let current = points(&e, false, false)?;
+    let current = points(&e, false, glam::Mat4::IDENTITY)?;
     assert_eq!(current.len(), 1);
     let light = &current[0];
     assert_eq!(

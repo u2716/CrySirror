@@ -1,208 +1,200 @@
 # Cocos2d
 
-[Engine Wiki](../README.md) · Adapter ID: `cocos2d`
+## Engine detection
 
-## Game status
+CrySirror looks for a Cocos2d project configuration or a startup script such as `src/main.lua` or `Resources/main.lua`. It checks the script for Cocos2d APIs.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| Simple Plane Game | Gameplay | Opened settings and entered play with movement and collision events. |
-| FlappyCoco | Gameplay | Repeated taps reached Game Over and the restart button. |
-| GuanDan Card Game | Gameplay | Dealt 27 cards and played a round with three AI responses. |
-| Cocos2d-x Lua Snake | Gameplay | Advanced from the title to the game board on quick 3.5. |
-| Quick Cocos2d-x 2048 | Gameplay | Ten scripted swipes merged tiles on the board. |
+## Game compatibility
 
-<!-- vndb:begin -->
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## Unverified games (177)
+| Game and edition | Status |
+| --- | --- |
+| Cocos2d-x Lua Snake | 🟡 In-game |
+| FlappyCoco | 🟡 In-game |
+| GuanDan Card Game | 🟡 In-game |
+| Quick Cocos2d-x 2048 | 🟡 In-game |
+| Simple Plane Game | 🟡 In-game |
+| [A Courtesan of Rome](https://vndb.org/v26607) | ⚪ Unknown |
+| [Across the Void](https://vndb.org/v26590) | ⚪ Unknown |
+| [Administrators](https://vndb.org/v35290) | ⚪ Unknown |
+| [A Knight in New York](https://vndb.org/v57990) | ⚪ Unknown |
+| [All of Us: Her Story](https://vndb.org/v56664) | ⚪ Unknown |
+| [All of Us: His Story](https://vndb.org/v56665) | ⚪ Unknown |
+| [Along Came Treble](https://vndb.org/v56668) | ⚪ Unknown |
+| [Alpha](https://vndb.org/v56643) | ⚪ Unknown |
+| [Alpha: Moonlit Masquerade](https://vndb.org/v59160) | ⚪ Unknown |
+| [America's Most Eligible](https://vndb.org/v26668) | ⚪ Unknown |
+| [At Your Royal Command](https://vndb.org/v60794) | ⚪ Unknown |
+| [A Very Scandalous Proposal](https://vndb.org/v56667) | ⚪ Unknown |
+| [Baby Bump](https://vndb.org/v27926) | ⚪ Unknown |
+| [Bachelorette Party](https://vndb.org/v26618) | ⚪ Unknown |
+| [Be Mine, Valentine](https://vndb.org/v61263) | ⚪ Unknown |
+| [Best Served Haute](https://vndb.org/v56642) | ⚪ Unknown |
+| [Better Off Wed](https://vndb.org/v56641) | ⚪ Unknown |
+| [Big Sky Country](https://vndb.org/v26670) | ⚪ Unknown |
+| [Bitten](https://vndb.org/v56671) | ⚪ Unknown |
+| [Blades of Light and Shadow](https://vndb.org/v27927) | ⚪ Unknown |
+| [Bloodbound](https://vndb.org/v24416) | ⚪ Unknown |
+| [Bloodbound: Dark Solstice](https://vndb.org/v27922) | ⚪ Unknown |
+| [Bloodbound Origins](https://vndb.org/v56672) | ⚪ Unknown |
+| [Boardroom Alpha](https://vndb.org/v56661) | ⚪ Unknown |
+| [Breaking Ice](https://vndb.org/v65309) | ⚪ Unknown |
+| [Bunker 2322](https://vndb.org/v35205) | ⚪ Unknown |
+| [Camp Mayhem](https://vndb.org/v57437) | ⚪ Unknown |
+| [Chris: Luxury Getaway](https://vndb.org/v26688) | ⚪ Unknown |
+| [Close Contact](https://vndb.org/v65308) | ⚪ Unknown |
+| [Crash Landing](https://vndb.org/v71355) | ⚪ Unknown |
+| [Crimes of Passion](https://vndb.org/v56737) | ⚪ Unknown |
+| [Crimes: The Proposal](https://vndb.org/v56738) | ⚪ Unknown |
+| [Desire &amp; Decorum](https://vndb.org/v26669) | ⚪ Unknown |
+| [Desire &amp; Decorum: First Winter](https://vndb.org/v27917) | ⚪ Unknown |
+| [Dirty Laundry](https://vndb.org/v70392) | ⚪ Unknown |
+| [Dirty Little Secrets](https://vndb.org/v56678) | ⚪ Unknown |
+| [Distant Shores](https://vndb.org/v56680) | ⚪ Unknown |
+| [Do No Harm](https://vndb.org/v56658) | ⚪ Unknown |
+| [Do No Harm: After Dark](https://vndb.org/v60601) | ⚪ Unknown |
+| [Endless Summer](https://vndb.org/v24561) | ⚪ Unknown |
+| [Endless Summer: First Tide](https://vndb.org/v66693) | ⚪ Unknown |
+| [Eyes On Me](https://vndb.org/v65306) | ⚪ Unknown |
+| [Face Off: A Hot Shot Story](https://vndb.org/v56645) | ⚪ Unknown |
+| [Filthy Rich](https://vndb.org/v56683) | ⚪ Unknown |
+| [First Comes Love](https://vndb.org/v56685) | ⚪ Unknown |
+| [Foreign Affairs](https://vndb.org/v56687) | ⚪ Unknown |
+| [Getaway Girls](https://vndb.org/v56688) | ⚪ Unknown |
+| [Get Lucky](https://vndb.org/v62167) | ⚪ Unknown |
+| [Guarded](https://vndb.org/v56689) | ⚪ Unknown |
+| [Guinevere](https://vndb.org/v56691) | ⚪ Unknown |
+| [Hearts on Fire](https://vndb.org/v56692) | ⚪ Unknown |
+| [Heathcliff](https://vndb.org/v65304) | ⚪ Unknown |
+| [Hellbent](https://vndb.org/v68662) | ⚪ Unknown |
+| [Hero: Vol. #1](https://vndb.org/v26612) | ⚪ Unknown |
+| [High School Story](https://vndb.org/v26615) | ⚪ Unknown |
+| [High School Story: Class Act](https://vndb.org/v26616) | ⚪ Unknown |
+| [Home for the Holidays](https://vndb.org/v26620) | ⚪ Unknown |
+| [Hot Couture](https://vndb.org/v56681) | ⚪ Unknown |
+| [Hot Shot](https://vndb.org/v56644) | ⚪ Unknown |
+| [Hua Du Zhi Lian](https://vndb.org/v35383) | ⚪ Unknown |
+| [IDOL](https://vndb.org/v65299) | ⚪ Unknown |
+| [Immortal Desires](https://vndb.org/v56636) | ⚪ Unknown |
+| [Immortal Desires: Paths Not Taken](https://vndb.org/v56637) | ⚪ Unknown |
+| [Inheritance](https://vndb.org/v56660) | ⚪ Unknown |
+| [Into the Woods](https://vndb.org/v56646) | ⚪ Unknown |
+| [It Comes At Night](https://vndb.org/v68330) | ⚪ Unknown |
+| [It Lives Beneath](https://vndb.org/v24433) | ⚪ Unknown |
+| [It Lives in the Woods](https://vndb.org/v24432) | ⚪ Unknown |
+| [James: Masquerade Ball](https://vndb.org/v26690) | ⚪ Unknown |
+| [Kaitlyn: The Perfect Date](https://vndb.org/v26689) | ⚪ Unknown |
+| [Kindred](https://vndb.org/v56702) | ⚪ Unknown |
+| [Kiss of Death](https://vndb.org/v56703) | ⚪ Unknown |
+| [Knock Knock](https://vndb.org/v56704) | ⚪ Unknown |
+| [Labor of Love](https://vndb.org/v70393) | ⚪ Unknown |
+| [Laws of Attraction](https://vndb.org/v56706) | ⚪ Unknown |
+| [Lessons in Lust](https://vndb.org/v70390) | ⚪ Unknown |
+| [Loki](https://vndb.org/v65355) | ⚪ Unknown |
+| [#LoveHacks](https://vndb.org/v26617) | ⚪ Unknown |
+| [Love &amp; Layups](https://vndb.org/v59499) | ⚪ Unknown |
+| [Main Character Energy](https://vndb.org/v56647) | ⚪ Unknown |
+| [Make That Date!](https://vndb.org/v56707) | ⚪ Unknown |
+| [Miss Behavin'](https://vndb.org/v58898) | ⚪ Unknown |
+| [Mortal Desires](https://vndb.org/v59501) | ⚪ Unknown |
+| [Most Wanted](https://vndb.org/v24437) | ⚪ Unknown |
+| [Mother of the Year](https://vndb.org/v26672) | ⚪ Unknown |
+| [Ms. Match](https://vndb.org/v56709) | ⚪ Unknown |
+| [Murder at Homecoming](https://vndb.org/v56710) | ⚪ Unknown |
+| [My Fake Valentine](https://vndb.org/v56648) | ⚪ Unknown |
+| [My Two First Loves](https://vndb.org/v41619) | ⚪ Unknown |
+| [Nightbound](https://vndb.org/v26586) | ⚪ Unknown |
+| [Olympus Rising](https://vndb.org/v56631) | ⚪ Unknown |
+| [Olympus Rising: Ragnarok](https://vndb.org/v59500) | ⚪ Unknown |
+| [Once Upon A Throne](https://vndb.org/v71353) | ⚪ Unknown |
+| [Open Heart](https://vndb.org/v26611) | ⚪ Unknown |
+| [Open Hearts on Fire](https://vndb.org/v56694) | ⚪ Unknown |
+| [Our Summer Crush](https://vndb.org/v56649) | ⚪ Unknown |
+| [Overdrive](https://vndb.org/v65289) | ⚪ Unknown |
+| [Passport to Romance](https://vndb.org/v26589) | ⚪ Unknown |
+| [Perfect Match](https://vndb.org/v26608) | ⚪ Unknown |
+| [Platinum](https://vndb.org/v26621) | ⚪ Unknown |
+| [Plus One](https://vndb.org/v56663) | ⚪ Unknown |
+| [Plus Two](https://vndb.org/v56893) | ⚪ Unknown |
+| [Queen B](https://vndb.org/v56712) | ⚪ Unknown |
+| [Rebel Without a Claus](https://vndb.org/v60650) | ⚪ Unknown |
+| [Red Carpet Diaries](https://vndb.org/v26667) | ⚪ Unknown |
+| [Red Flag](https://vndb.org/v71354) | ⚪ Unknown |
+| [Rescued Hearts](https://vndb.org/v61536) | ⚪ Unknown |
+| [Ride or Die: A Bad Boy Romance](https://vndb.org/v26610) | ⚪ Unknown |
+| [Rising Tides](https://vndb.org/v56713) | ⚪ Unknown |
+| [Rivals with Benefits](https://vndb.org/v56715) | ⚪ Unknown |
+| [Roommates with Benefits](https://vndb.org/v56714) | ⚪ Unknown |
+| [Rugged Hands](https://vndb.org/v71352) | ⚪ Unknown |
+| [Rules of Engagement](https://vndb.org/v26613) | ⚪ Unknown |
+| [Rules of Engagement: Newlyweds](https://vndb.org/v26614) | ⚪ Unknown |
+| [Save the Date](https://vndb.org/v26691) | ⚪ Unknown |
+| [Scream For Me](https://vndb.org/v65305) | ⚪ Unknown |
+| [Second Chance At Love](https://vndb.org/v61535) | ⚪ Unknown |
+| [Ship of Dreams](https://vndb.org/v56716) | ⚪ Unknown |
+| [Shipwrecked](https://vndb.org/v56711) | ⚪ Unknown |
+| [Slay](https://vndb.org/v68666) | ⚪ Unknown |
+| [Slow Burn](https://vndb.org/v56718) | ⚪ Unknown |
+| [Sunkissed](https://vndb.org/v26671) | ⚪ Unknown |
+| [Surrender](https://vndb.org/v56719) | ⚪ Unknown |
+| [Tap That Date!](https://vndb.org/v56720) | ⚪ Unknown |
+| [Terror Fest](https://vndb.org/v56652) | ⚪ Unknown |
+| [Terror Fest Origins](https://vndb.org/v56653) | ⚪ Unknown |
+| [Texts From HSS](https://vndb.org/v56697) | ⚪ Unknown |
+| [The Billionaire's Baby](https://vndb.org/v56721) | ⚪ Unknown |
+| [The Crown &amp; The Flame](https://vndb.org/v24362) | ⚪ Unknown |
+| [The Cursed Cloak](https://vndb.org/v56632) | ⚪ Unknown |
+| [The Cursed Heart](https://vndb.org/v56673) | ⚪ Unknown |
+| [The Cursed Heart: Spring Fling](https://vndb.org/v65354) | ⚪ Unknown |
+| [The Dalton Affair](https://vndb.org/v56670) | ⚪ Unknown |
+| [The Deadliest Gambit](https://vndb.org/v56723) | ⚪ Unknown |
+| [The Deadliest Game](https://vndb.org/v56722) | ⚪ Unknown |
+| [The Duchess Affair](https://vndb.org/v56724) | ⚪ Unknown |
+| [The Elementalists](https://vndb.org/v26587) | ⚪ Unknown |
+| [The Elementalists: Winters Past](https://vndb.org/v27923) | ⚪ Unknown |
+| [The Exes Playbook](https://vndb.org/v69465) | ⚪ Unknown |
+| [The Freshman](https://vndb.org/v26680) | ⚪ Unknown |
+| [The Freshman: Game of Love](https://vndb.org/v26687) | ⚪ Unknown |
+| [The Freshman: Love Bites](https://vndb.org/v26685) | ⚪ Unknown |
+| [The Freshman: Snowed In](https://vndb.org/v26686) | ⚪ Unknown |
+| [The Ghost of Us](https://vndb.org/v56725) | ⚪ Unknown |
+| [The Haunting of Braidwood Manor](https://vndb.org/v26619) | ⚪ Unknown |
+| [The Heist: Monaco](https://vndb.org/v26588) | ⚪ Unknown |
+| [The Holiday Bakeoff](https://vndb.org/v56726) | ⚪ Unknown |
+| [Their Omega](https://vndb.org/v65881) | ⚪ Unknown |
+| [The Junior](https://vndb.org/v26683) | ⚪ Unknown |
+| [The Nanny Affair](https://vndb.org/v56669) | ⚪ Unknown |
+| [The One](https://vndb.org/v56640) | ⚪ Unknown |
+| [The Phantom Agent](https://vndb.org/v56729) | ⚪ Unknown |
+| [The Princess Swap](https://vndb.org/v56730) | ⚪ Unknown |
+| [The Promise of Forever](https://vndb.org/v56654) | ⚪ Unknown |
+| [The Royal Heir](https://vndb.org/v26666) | ⚪ Unknown |
+| [The Royal Holiday](https://vndb.org/v27924) | ⚪ Unknown |
+| [The Royal Masquerade](https://vndb.org/v27918) | ⚪ Unknown |
+| [The Royal Romance](https://vndb.org/v26665) | ⚪ Unknown |
+| [The Royal Wedding Planner](https://vndb.org/v56638) | ⚪ Unknown |
+| [The Senior](https://vndb.org/v26684) | ⚪ Unknown |
+| [The Shadow](https://vndb.org/v56734) | ⚪ Unknown |
+| [The Sophomore](https://vndb.org/v26681) | ⚪ Unknown |
+| [The Sophomore: Hartfeld Horror Story](https://vndb.org/v26682) | ⚪ Unknown |
+| [The Spy I Married](https://vndb.org/v56656) | ⚪ Unknown |
+| [The Thirteenth House](https://vndb.org/v59423) | ⚪ Unknown |
+| [The Unexpected Heiress](https://vndb.org/v56735) | ⚪ Unknown |
+| [Unbridled: An Untameable Story](https://vndb.org/v56699) | ⚪ Unknown |
+| [Untameable](https://vndb.org/v56698) | ⚪ Unknown |
+| [Veil of Secrets](https://vndb.org/v24434) | ⚪ Unknown |
+| [Velvet React](https://vndb.org/v56395) | ⚪ Unknown |
+| [Villainous Valentine](https://vndb.org/v56736) | ⚪ Unknown |
+| [Wake the Dead](https://vndb.org/v56739) | ⚪ Unknown |
+| [Wishful Thinking](https://vndb.org/v26609) | ⚪ Unknown |
+| [With Every Heartbeat](https://vndb.org/v28827) | ⚪ Unknown |
+| [Witness: A Bodyguard Romance](https://vndb.org/v56741) | ⚪ Unknown |
+| [Wolf Bride](https://vndb.org/v56682) | ⚪ Unknown |
+| [Years Apart](https://vndb.org/v56657) | ⚪ Unknown |
 
-[VNDB catalog](../README.md#vndb-catalog) · 2026-12-15 · Cocos2d
+## References
 
-At least one release uses the listed engine. **Unverified** means this page has no CrySirror run result for that game.
+[Adapter guide](../../../crates/crysirror-cocos2d/README.md)
 
-- [A Courtesan of Rome](https://vndb.org/v26607)
-- [Across the Void](https://vndb.org/v26590)
-- [Administrators](https://vndb.org/v35290)
-- [A Knight in New York](https://vndb.org/v57990)
-- [All of Us: Her Story](https://vndb.org/v56664)
-- [All of Us: His Story](https://vndb.org/v56665)
-- [Along Came Treble](https://vndb.org/v56668)
-- [Alpha](https://vndb.org/v56643)
-- [Alpha: Moonlit Masquerade](https://vndb.org/v59160)
-- [America's Most Eligible](https://vndb.org/v26668)
-- [At Your Royal Command](https://vndb.org/v60794)
-- [A Very Scandalous Proposal](https://vndb.org/v56667)
-- [Baby Bump](https://vndb.org/v27926)
-- [Bachelorette Party](https://vndb.org/v26618)
-- [Be Mine, Valentine](https://vndb.org/v61263)
-- [Best Served Haute](https://vndb.org/v56642)
-- [Better Off Wed](https://vndb.org/v56641)
-- [Big Sky Country](https://vndb.org/v26670)
-- [Bitten](https://vndb.org/v56671)
-- [Blades of Light and Shadow](https://vndb.org/v27927)
-- [Bloodbound](https://vndb.org/v24416)
-- [Bloodbound: Dark Solstice](https://vndb.org/v27922)
-- [Bloodbound Origins](https://vndb.org/v56672)
-- [Boardroom Alpha](https://vndb.org/v56661)
-- [Breaking Ice](https://vndb.org/v65309)
-- [Bunker 2322](https://vndb.org/v35205)
-- [Camp Mayhem](https://vndb.org/v57437)
-- [Chris: Luxury Getaway](https://vndb.org/v26688)
-- [Close Contact](https://vndb.org/v65308)
-- [Crash Landing](https://vndb.org/v71355)
-- [Crimes of Passion](https://vndb.org/v56737)
-- [Crimes: The Proposal](https://vndb.org/v56738)
-- [Desire &amp; Decorum](https://vndb.org/v26669)
-- [Desire &amp; Decorum: First Winter](https://vndb.org/v27917)
-- [Dirty Laundry](https://vndb.org/v70392)
-- [Dirty Little Secrets](https://vndb.org/v56678)
-- [Distant Shores](https://vndb.org/v56680)
-- [Do No Harm](https://vndb.org/v56658)
-- [Do No Harm: After Dark](https://vndb.org/v60601)
-- [Endless Summer](https://vndb.org/v24561)
-- [Endless Summer: First Tide](https://vndb.org/v66693)
-- [Eyes On Me](https://vndb.org/v65306)
-- [Face Off: A Hot Shot Story](https://vndb.org/v56645)
-- [Filthy Rich](https://vndb.org/v56683)
-- [First Comes Love](https://vndb.org/v56685)
-- [Foreign Affairs](https://vndb.org/v56687)
-- [Getaway Girls](https://vndb.org/v56688)
-- [Get Lucky](https://vndb.org/v62167)
-- [Guarded](https://vndb.org/v56689)
-- [Guinevere](https://vndb.org/v56691)
-- [Hearts on Fire](https://vndb.org/v56692)
-- [Heathcliff](https://vndb.org/v65304)
-- [Hellbent](https://vndb.org/v68662)
-- [Hero: Vol. #1](https://vndb.org/v26612)
-- [High School Story](https://vndb.org/v26615)
-- [High School Story: Class Act](https://vndb.org/v26616)
-- [Home for the Holidays](https://vndb.org/v26620)
-- [Hot Couture](https://vndb.org/v56681)
-- [Hot Shot](https://vndb.org/v56644)
-- [Hua Du Zhi Lian](https://vndb.org/v35383)
-- [IDOL](https://vndb.org/v65299)
-- [Immortal Desires](https://vndb.org/v56636)
-- [Immortal Desires: Paths Not Taken](https://vndb.org/v56637)
-- [Inheritance](https://vndb.org/v56660)
-- [Into the Woods](https://vndb.org/v56646)
-- [It Comes At Night](https://vndb.org/v68330)
-- [It Lives Beneath](https://vndb.org/v24433)
-- [It Lives in the Woods](https://vndb.org/v24432)
-- [James: Masquerade Ball](https://vndb.org/v26690)
-- [Kaitlyn: The Perfect Date](https://vndb.org/v26689)
-- [Kindred](https://vndb.org/v56702)
-- [Kiss of Death](https://vndb.org/v56703)
-- [Knock Knock](https://vndb.org/v56704)
-- [Labor of Love](https://vndb.org/v70393)
-- [Laws of Attraction](https://vndb.org/v56706)
-- [Lessons in Lust](https://vndb.org/v70390)
-- [Loki](https://vndb.org/v65355)
-- [#LoveHacks](https://vndb.org/v26617)
-- [Love &amp; Layups](https://vndb.org/v59499)
-- [Main Character Energy](https://vndb.org/v56647)
-- [Make That Date!](https://vndb.org/v56707)
-- [Miss Behavin'](https://vndb.org/v58898)
-- [Mortal Desires](https://vndb.org/v59501)
-- [Most Wanted](https://vndb.org/v24437)
-- [Mother of the Year](https://vndb.org/v26672)
-- [Ms. Match](https://vndb.org/v56709)
-- [Murder at Homecoming](https://vndb.org/v56710)
-- [My Fake Valentine](https://vndb.org/v56648)
-- [My Two First Loves](https://vndb.org/v41619)
-- [Nightbound](https://vndb.org/v26586)
-- [Olympus Rising](https://vndb.org/v56631)
-- [Olympus Rising: Ragnarok](https://vndb.org/v59500)
-- [Once Upon A Throne](https://vndb.org/v71353)
-- [Open Heart](https://vndb.org/v26611)
-- [Open Hearts on Fire](https://vndb.org/v56694)
-- [Our Summer Crush](https://vndb.org/v56649)
-- [Overdrive](https://vndb.org/v65289)
-- [Passport to Romance](https://vndb.org/v26589)
-- [Perfect Match](https://vndb.org/v26608)
-- [Platinum](https://vndb.org/v26621)
-- [Plus One](https://vndb.org/v56663)
-- [Plus Two](https://vndb.org/v56893)
-- [Queen B](https://vndb.org/v56712)
-- [Rebel Without a Claus](https://vndb.org/v60650)
-- [Red Carpet Diaries](https://vndb.org/v26667)
-- [Red Flag](https://vndb.org/v71354)
-- [Rescued Hearts](https://vndb.org/v61536)
-- [Ride or Die: A Bad Boy Romance](https://vndb.org/v26610)
-- [Rising Tides](https://vndb.org/v56713)
-- [Rivals with Benefits](https://vndb.org/v56715)
-- [Roommates with Benefits](https://vndb.org/v56714)
-- [Rugged Hands](https://vndb.org/v71352)
-- [Rules of Engagement](https://vndb.org/v26613)
-- [Rules of Engagement: Newlyweds](https://vndb.org/v26614)
-- [Save the Date](https://vndb.org/v26691)
-- [Scream For Me](https://vndb.org/v65305)
-- [Second Chance At Love](https://vndb.org/v61535)
-- [Ship of Dreams](https://vndb.org/v56716)
-- [Shipwrecked](https://vndb.org/v56711)
-- [Slay](https://vndb.org/v68666)
-- [Slow Burn](https://vndb.org/v56718)
-- [Sunkissed](https://vndb.org/v26671)
-- [Surrender](https://vndb.org/v56719)
-- [Tap That Date!](https://vndb.org/v56720)
-- [Terror Fest](https://vndb.org/v56652)
-- [Terror Fest Origins](https://vndb.org/v56653)
-- [Texts From HSS](https://vndb.org/v56697)
-- [The Billionaire's Baby](https://vndb.org/v56721)
-- [The Crown &amp; The Flame](https://vndb.org/v24362)
-- [The Cursed Cloak](https://vndb.org/v56632)
-- [The Cursed Heart](https://vndb.org/v56673)
-- [The Cursed Heart: Spring Fling](https://vndb.org/v65354)
-- [The Dalton Affair](https://vndb.org/v56670)
-- [The Deadliest Gambit](https://vndb.org/v56723)
-- [The Deadliest Game](https://vndb.org/v56722)
-- [The Duchess Affair](https://vndb.org/v56724)
-- [The Elementalists](https://vndb.org/v26587)
-- [The Elementalists: Winters Past](https://vndb.org/v27923)
-- [The Exes Playbook](https://vndb.org/v69465)
-- [The Freshman](https://vndb.org/v26680)
-- [The Freshman: Game of Love](https://vndb.org/v26687)
-- [The Freshman: Love Bites](https://vndb.org/v26685)
-- [The Freshman: Snowed In](https://vndb.org/v26686)
-- [The Ghost of Us](https://vndb.org/v56725)
-- [The Haunting of Braidwood Manor](https://vndb.org/v26619)
-- [The Heist: Monaco](https://vndb.org/v26588)
-- [The Holiday Bakeoff](https://vndb.org/v56726)
-- [Their Omega](https://vndb.org/v65881)
-- [The Junior](https://vndb.org/v26683)
-- [The Nanny Affair](https://vndb.org/v56669)
-- [The One](https://vndb.org/v56640)
-- [The Phantom Agent](https://vndb.org/v56729)
-- [The Princess Swap](https://vndb.org/v56730)
-- [The Promise of Forever](https://vndb.org/v56654)
-- [The Royal Heir](https://vndb.org/v26666)
-- [The Royal Holiday](https://vndb.org/v27924)
-- [The Royal Masquerade](https://vndb.org/v27918)
-- [The Royal Romance](https://vndb.org/v26665)
-- [The Royal Wedding Planner](https://vndb.org/v56638)
-- [The Senior](https://vndb.org/v26684)
-- [The Shadow](https://vndb.org/v56734)
-- [The Sophomore](https://vndb.org/v26681)
-- [The Sophomore: Hartfeld Horror Story](https://vndb.org/v26682)
-- [The Spy I Married](https://vndb.org/v56656)
-- [The Thirteenth House](https://vndb.org/v59423)
-- [The Unexpected Heiress](https://vndb.org/v56735)
-- [Unbridled: An Untameable Story](https://vndb.org/v56699)
-- [Untameable](https://vndb.org/v56698)
-- [Veil of Secrets](https://vndb.org/v24434)
-- [Velvet React](https://vndb.org/v56395)
-- [Villainous Valentine](https://vndb.org/v56736)
-- [Wake the Dead](https://vndb.org/v56739)
-- [Wishful Thinking](https://vndb.org/v26609)
-- [With Every Heartbeat](https://vndb.org/v28827)
-- [Witness: A Bodyguard Romance](https://vndb.org/v56741)
-- [Wolf Bride](https://vndb.org/v56682)
-- [Years Apart](https://vndb.org/v56657)
-
-<!-- vndb:end -->
-
-## Implementation and references
-
-- [Adapter guide](../../../crates/crysirror-cocos2d/README.md)
-- [Implementation](../../../crates/crysirror-cocos2d/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/cocos2d.rs)
-
+[Game catalog sources](../README.md#vndb-catalog)

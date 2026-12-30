@@ -303,7 +303,7 @@ impl Switch {
         }
         Ok(())
     }
-    fn space(&self, bytes: usize) -> bool {
+    fn space(&self, bytes: usize, replacement: Option<usize>) -> bool {
         let mut count = self.events.len();
         let mut size = self.events.iter().map(Event::size).sum::<usize>();
         for s in self.hosts.values() {
@@ -312,7 +312,11 @@ impl Switch {
                 size += p.queue.iter().map(|m| m.bytes.len()).sum::<usize>();
             }
         }
-        count < MAX_EVENTS && size.saturating_add(bytes) <= MEMORY_LIMIT
+        // StateUpdate replaces one queued value atomically. Charge the
+        // final occupancy, without discarding the old value on failure.
+        let released = replacement.unwrap_or(0);
+        count.saturating_sub(usize::from(replacement.is_some())) < MAX_EVENTS
+            && size.saturating_sub(released).saturating_add(bytes) <= MEMORY_LIMIT
     }
     fn count(&mut self, ep: Endpoint, f: impl Fn(&mut Counts)) -> Net<()> {
         f(&mut self.peer_mut(ep)?.counts);
@@ -346,10 +350,14 @@ impl Switch {
             return Err(TOO_LONG);
         }
         let latest = matches!(qos, 6 | 7);
-        let replaces = queue && latest && peer.queue.iter().any(|p| p.channel == msg.channel);
-        if !self.space(len)
+        let replacement = if queue && latest {
+            peer.queue.iter().find(|p| p.channel == msg.channel).map(|p| p.bytes.len())
+        } else {
+            None
+        };
+        if !self.space(len, replacement)
             || (queue
-                && !replaces
+                && replacement.is_none()
                 && peer.queue.len() >= cfg.int("MaxSentMessageQueueSize", 512).max(0) as usize)
         {
             self.count(ep, |s| s.overflow += 1)?;
@@ -357,7 +365,7 @@ impl Switch {
         }
         if queue {
             let pending = &mut self.peer_mut(ep)?.queue;
-            if replaces {
+            if replacement.is_some() {
                 pending.retain(|p| p.channel != msg.channel);
             }
             pending.push_back(msg);
@@ -578,6 +586,13 @@ impl Switch {
                 .map(|p| p.queue.len())
                 .sum::<usize>() as i32,
             "GetCurrentIncomingMessageAmount" => self.events.len() as i32,
+            "GetCurrentOutgoingMessageAmount" => self.hosts.values()
+                .flat_map(|host| host.peers.values()).map(|peer| peer.queue.len()).sum::<usize>() as i32,
+            "GetPacketReceivedRate" => (1000 * counts.received / self.now().max(1)) as i32,
+            "GetRemotePacketReceivedRate" => {
+                let remote = self.peer((h, c))?.remote;
+                (1000 * self.peer(remote)?.counts.received / self.now().max(1)) as i32
+            }
             "GetIncomingPacketCountForAllHosts" | "GetIncomingPacketCount" => {
                 counts.received as i32
             }
@@ -618,6 +633,7 @@ impl Domain {
         let err = || a.last().expect("error slot of registered UNet method");
         s.poll();
         match name {
+            "GetNetIOTimeuS" => number(self.last_io_us),
             "InitWithNoParameters"
             | "InitializeClass"
             | "InitWithParameters"
@@ -744,7 +760,7 @@ impl Domain {
             "Receive" | "ReceiveFromHost" | "PopData" | "PopDataFromHost" => {
                 s.receive(vm, a, name.ends_with("FromHost"))
             }
-            "SendWrapper" | "QueueMessageForSendingWrapper" => {
+            "Send" | "SendWrapper" | "QueueMessageForSendingWrapper" => {
                 let msg = packet(vm, &a[2..])?;
                 status(
                     vm,
@@ -800,7 +816,7 @@ impl Domain {
                 put(vm, err(), result.err().unwrap_or(0))?;
                 Ok(None)
             }
-            "StartBroadcastDiscoveryWithData" | "StartBroadcastDiscoveryWithoutData" => {
+            "StartBroadcastDiscovery" | "StartBroadcastDiscoveryWithData" | "StartBroadcastDiscoveryWithoutData" => {
                 let h = arg(0)?;
                 let port = arg(1)?;
                 let interval = arg(a.len() - 2)?;
@@ -920,6 +936,22 @@ mod tests {
         }
     }
     #[test]
+    fn legacy_queue_and_rates_follow_both_endpoints() {
+        let (mut s, ep, to) = pair(0.);
+        let queued = |s: &Switch| s.statistic("GetCurrentOutgoingMessageAmount",0,0,0,0).unwrap();
+        assert_eq!(queued(&s),0);
+        s.send(ep, message(0, 7, 8), true).unwrap();
+        assert_eq!(queued(&s),1);
+        s.flush(ep).unwrap();
+        assert_eq!(queued(&s),0);
+        let rate = |name, (h,c)| s.statistic(name,h,c,3,0).unwrap();
+        assert!(rate("GetPacketReceivedRate",to)>0);
+        assert!(rate("GetRemotePacketReceivedRate",ep)>0);
+        assert_eq!(rate("GetPacketReceivedRate",ep),0);
+        assert_eq!(rate("GetRemotePacketReceivedRate",to),0);
+    }
+
+    #[test]
     fn unet_reassembles_one_message_and_tracks_fragments() {
         let (mut s, ep, to) = pair(0.);
         assert_eq!(s.send(ep, message(0, 2, 1441), false), Err(TOO_LONG));
@@ -933,6 +965,27 @@ mod tests {
             &[3; 1501]
         );
         assert_eq!(s.send(ep, message(9, 2, 16001), false), Err(TOO_LONG));
+    }
+    #[test]
+    fn unet_queue_budget_charges_replaced_state_once() {
+        let (mut s, ep, to) = pair(0.);
+        s.send(ep, message(7, 4, 3), true).unwrap();
+        // Fill the remaining budget with an unrelated channel. Backing
+        // storage can be shared: the queue charges one logical payload per entry.
+        let chunk = MEMORY_LIMIT / MAX_EVENTS;
+        let packet = message(4, 0, chunk);
+        for _ in 0..MAX_EVENTS - 2 {
+            s.emit(to, DATA, Some(packet.clone()), 0);
+        }
+        let rest = MEMORY_LIMIT - chunk * (MAX_EVENTS - 2) - 3;
+        s.emit(to, DATA, Some(message(4, 0, rest)), 0);
+        assert_eq!(s.send(ep, message(7, 6, 4), true), Err(NO_RESOURCES));
+        assert_eq!(s.peer(ep).unwrap().queue.front().unwrap().bytes.as_ref(), &[4; 3]);
+        s.send(ep, message(7, 9, 3), true).unwrap();
+        let pending = &s.peer(ep).unwrap().queue;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.len() + s.events.len(), MAX_EVENTS);
+        assert_eq!(pending.back().unwrap().bytes.as_ref(), &[9; 3]);
     }
     #[test]
     fn unet_state_updates_coalesce_on_both_sides() {

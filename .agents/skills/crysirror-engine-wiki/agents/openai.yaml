@@ -1,0 +1,4 @@
+interface:
+  display_name: "CrySirror Engine Wiki"
+  short_description: "Write and check player-facing engine Wiki pages"
+  default_prompt: "Use $crysirror-engine-wiki to update the engine page and check its compatibility table."

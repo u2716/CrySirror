@@ -128,6 +128,8 @@ struct Owner {
     id: u64,
     sender: Option<Sender<Job>>,
     workers: Vec<JoinHandle<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    direct_wake: bool,
     counts: Arc<Counters>,
     capacity: usize,
     #[cfg(all(target_arch = "wasm32", feature = "web-threads"))]
@@ -167,6 +169,9 @@ impl Drop for Owner {
         #[cfg(not(target_arch = "wasm32"))]
         {
         self.sender.take();
+        if self.direct_wake {
+            self.workers[0].thread().unpark();
+        }
         let current = thread::current().id();
         for worker in self.workers.drain(..) {
             if worker.thread().id() != current {
@@ -180,7 +185,16 @@ impl Drop for Owner {
 #[derive(Clone)]
 pub struct TaskPool(Arc<Owner>);
 impl TaskPool {
+    /// One outstanding job, one worker. For serial, latency-sensitive
+    /// handoffs where the producer frequently waits for each result.
+    /// A direct wake avoids a channel receiver's repeated yield backoff.
+    pub fn serial(name: &str) -> Result<Self> {
+        Self::build(name, 1, 1, true)
+    }
     pub fn new(name: &str, workers: usize, capacity: usize) -> Result<Self> {
+        Self::build(name, workers, capacity, false)
+    }
+    fn build(name: &str, workers: usize, capacity: usize, direct_wake: bool) -> Result<Self> {
         ensure!(
             (1..=64).contains(&workers) && capacity >= workers && capacity <= 65536,
             "invalid task pool limits"
@@ -188,7 +202,7 @@ impl TaskPool {
         let id = NEXT_POOL.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = name;
+            let _ = (name, direct_wake);
             #[cfg(feature = "web-threads")]
             ensure!(browser_workers() >= 2, "initialize browser CPU workers before constructing engine task pools");
             // Threaded builds dispatch through the initialized shared pool;
@@ -214,8 +228,21 @@ impl TaskPool {
                 .name(format!("crysirror-{name}-{index}"))
                 .spawn(move || {
                     WORKER.with(|v| v.set(id));
-                    while let Ok(job) = worker_rx.recv() {
-                        job();
+                    if direct_wake {
+                        // With a single receiver the queue is the predicate.
+                        // A wake between try_recv and park leaves a token.
+                        // Recheck after every wake, including a spurious one.
+                        loop {
+                            match worker_rx.try_recv() {
+                                Ok(job) => job(),
+                                Err(crossbeam_channel::TryRecvError::Empty) => thread::park(),
+                                Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+                            }
+                        }
+                    } else {
+                        while let Ok(job) = worker_rx.recv() {
+                            job();
+                        }
                     }
                 }) {
                 Ok(h) => handles.push(h),
@@ -233,6 +260,7 @@ impl TaskPool {
             id,
             sender: Some(tx),
             workers: handles,
+            direct_wake,
             counts,
             capacity,
         })))
@@ -334,6 +362,10 @@ impl TaskPermit {
         if self.pool.0.sender.as_ref().unwrap().try_send(job).is_err() {
             c.rejected.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("task pool is closed");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.pool.0.direct_wake {
+            self.pool.0.workers[0].thread().unpark();
         }
         #[cfg(all(target_arch = "wasm32", feature = "web-threads"))]
         {
@@ -459,6 +491,38 @@ impl<T> Drop for Task<T> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn serial_wake_preserves_worker_admission_and_retirement() {
+        for pool in [TaskPool::new("queue", 1, 1).unwrap(), TaskPool::serial("direct").unwrap()] {
+            let owner = thread::current().id();
+            let permit = pool.reserve().unwrap();
+            assert!(pool.reserve().is_err());
+            let worker = permit.spawn(|_| Ok(thread::current().id())).unwrap().wait().unwrap();
+            assert_ne!(worker, owner);
+            let start = std::time::Instant::now();
+            for i in 0..512 {
+                let v = pool.spawn(move |_| Ok((thread::current().id(), i))).unwrap().wait().unwrap();
+                assert_eq!(v, (worker, i));
+            }
+            eprintln!("serial direct_wake={} 512 round trips {:?}", pool.0.direct_wake, start.elapsed());
+            assert_eq!(pool.stats().outstanding, 0);
+            assert_eq!(pool.stats().completed, 513);
+            let (tx, rx) = bounded(1);
+            let task = pool.spawn(move |token| {
+                tx.send(()).unwrap();
+                while !token.is_cancelled() {
+                    thread::yield_now();
+                }
+                tx.send(()).unwrap();
+                Ok(())
+            }).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            drop(task);
+            drop(pool);
+            rx.try_recv().unwrap();
+        }
+    }
     #[test]
     fn reservations_preserve_caller_ownership_on_backpressure() {
         let pool = TaskPool::new("permit", 1, 1).unwrap();

@@ -1053,7 +1053,7 @@ fn installed_override_controller_managed_list_and_sample_replacement() -> Result
     let constructed = Value::Object(constructed);
     vm.invoke(ctor, &[constructed.clone(), base.clone()])?;
     let get_base = vm.find_method_by_signature(&ty, "get_runtimeAnimatorController", &[])?;
-    ensure!(vm.invoke(get_base, &[constructed])? == Some(base.clone()));
+    ensure!(vm.invoke(get_base, std::slice::from_ref(&constructed))? == Some(base.clone()));
     let set_base =
         vm.find_method_by_signature(&ty, "set_runtimeAnimatorController", &[base_type.clone()])?;
     vm.invoke(set_base, &[controller.clone(), base.clone()])?;
@@ -1131,6 +1131,17 @@ fn installed_override_controller_managed_list_and_sample_replacement() -> Result
     let text = Value::Object(vm.string(&name)?);
     let by_name = vm.find_method_by_signature(&ty, "get_Item", &[TypeHandle::builtin(14)])?;
     ensure!(vm.invoke(by_name, &[controller.clone(), text])? == Some(replacement.clone()));
+    // Use a separate override so the original list and restoration checks
+    // below still exercise a single replacement.
+    vm.invoke(get_all.clone(), &[constructed.clone(), values.clone()])?;
+    let mut entries = vm.list_values(obj)?;
+    for entry in &mut entries {
+        let Value::Struct(pair) = entry else { anyhow::bail!("expected override pair") };
+        pair.fields.insert(val.clone(), replacement.clone());
+    }
+    vm.list_assign(obj, entries)?;
+    vm.invoke(apply.clone(), &[constructed.clone(), values.clone()])?;
+    crate::native::bind::animation::stream::verify_controller_input(e, &mut vm, constructed)?;
     if let Some(id) = animator {
         let wrapper = e.world()?.wrapper(id)?;
         let anim = e.managed_type(&vm, "UnityEngine.Animator")?;

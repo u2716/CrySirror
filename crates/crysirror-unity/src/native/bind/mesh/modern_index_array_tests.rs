@@ -37,7 +37,7 @@ fn array_upload(
 }
 
 #[test]
-#[ignore = "requires exact original recent Linux Mono player modules"]
+#[ignore = "requires original recent Linux or Windows Mono player modules"]
 fn original_mesh_managed_index_slices_publish_only_requested_submesh() -> anyhow::Result<()> {
     let v = env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = PathBuf::from(env::var_os("UNITY_FRAMEWORK_DIR").context("UNITY_FRAMEWORK_DIR")?);
@@ -53,7 +53,7 @@ fn original_mesh_managed_index_slices_publish_only_requested_submesh() -> anyhow
         }
     }
     let core = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&v, [640, 480], Some(24));
+    let e = session::empty_engine_for_target(&v, [640, 480], Some(super::super::modern_mono::test_target()?));
     bind::install(&mut vm, &e);
     let owner = vm.find_type(core, MESH)?;
     let obj = Value::Object(vm.new_object(&owner)?);

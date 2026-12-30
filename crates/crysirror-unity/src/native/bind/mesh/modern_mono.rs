@@ -12,10 +12,50 @@ const INDEX: &str = "UnityEngine.Rendering.IndexFormat";
 const ATTRIB: &str = "UnityEngine.Rendering.VertexAttribute";
 const FLAGS: &str = "UnityEngine.Rendering.MeshUpdateFlags";
 
+/// Check this family's receiver ABI separately from unrelated Unity APIs.
+/// Windows modules have different MVIDs. Never infer a Windows player
+/// from a known Linux CoreModule or an absent build target. Each caller
+/// also verifies its complete InternalCall signature before binding.
+pub(super) fn core(vm: &Runtime, e: &Engine) -> Option<usize> {
+    let (asm, module) = vm.assemblies().find(|(_, a)| a.name == CORE)?;
+    if mono6::verified_linux_core(e, module.module_version_id) {
+        return Some(asm);
+    }
+    if e.build_target != Some(19)
+        || mono6::conflicting_core_target(vm, e)
+        || !matches!(e.unity_version.as_str(),
+            "2023.2.22f1" | "6000.0.85f2" | "6000.1.17f1" | "6000.2.15f1"
+            | "6000.3.30f1" | "6000.4.12f1" | "6000.5.11f1"
+            | "6000.6.12f1" | "6000.7.0f1")
+    {
+        return None;
+    }
+    let object = vm.find_type(asm, "UnityEngine.Object").ok()?;
+    let field = module.type_def(object.token).ok()?.fields.iter()
+        .filter_map(|&id| module.field(id).ok())
+        .find(|f| f.name == "m_CachedPtr")?;
+    let count = vm.find_method(asm, MESH, "get_vertexCount_Injected", 1).ok()?;
+    (field.ty == TypeSig::I && field.flags & 0x10 == 0
+        && mono6::matches_call(module.method(count.token).ok()?, &[TypeSig::I], &TypeSig::I4))
+        .then_some(asm)
+}
+
+#[cfg(test)]
+pub(super) fn test_target() -> anyhow::Result<i32> {
+    match std::env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+        Ok("win64") => Ok(19),
+        Ok("linux64") | Err(std::env::VarError::NotPresent) => Ok(24),
+        _ => anyhow::bail!("expected win64 or linux64 mesh modules"),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Arg {
     None,
     Bool,
+    I32,
+    Float,
+    IndexFloat,
     Enum(&'static str),
     BoundsRef,
 }
@@ -25,6 +65,7 @@ enum Return {
     Void,
     Bool,
     I32,
+    Float,
     Enum(&'static str),
 }
 
@@ -48,6 +89,9 @@ const METHODS: &[(&str, usize, Arg, Return)] = &[
         Return::Void,
     ),
     ("RecalculateBoundsImpl", 1, Arg::Enum(FLAGS), Return::Void),
+    ("GetUVDistributionMetric", 1, Arg::I32, Return::Float),
+    ("RecalculateUVDistributionMetricImpl", 2, Arg::IndexFloat, Return::Void),
+    ("RecalculateUVDistributionMetricsImpl", 1, Arg::Float, Return::Void),
 ];
 
 pub(super) fn bind(
@@ -63,10 +107,7 @@ pub(super) fn bind(
     else {
         return;
     };
-    let Some((asm, _)) = vm
-        .assemblies()
-        .find(|(_, a)| a.name == CORE && mono6::verified_linux_core(e, a.module_version_id))
-    else {
+    let Some(asm) = core(vm, e) else {
         return;
     };
     let Ok(asset) = vm.find_type(asm, MESH) else {
@@ -76,6 +117,7 @@ pub(super) fn bind(
         Return::Void => TypeSig::Void,
         Return::Bool => TypeSig::Bool,
         Return::I32 => TypeSig::I4,
+        Return::Float => TypeSig::R4,
         Return::Enum(name) => {
             let Ok(ty) = vm.find_type(asm, name) else {
                 return;
@@ -88,6 +130,16 @@ pub(super) fn bind(
     let mut span = None;
     match arg {
         Arg::None => {}
+        Arg::I32 | Arg::IndexFloat | Arg::Float => {
+            if !matches!(arg, Arg::Float) {
+                params.push(TypeSig::I4);
+                names.push("System.Int32".into());
+            }
+            if !matches!(arg, Arg::I32) {
+                params.push(TypeSig::R4);
+                names.push("System.Single".into());
+            }
+        }
         Arg::Bool => {
             params.push(TypeSig::Bool);
             names.push("System.Boolean".into());
@@ -140,8 +192,12 @@ pub(super) fn bind(
                 (Arg::Enum(FLAGS), [Value::I32(v)]) if *v != 0 => Err(host(
                     "Mesh.RecalculateBounds: only the original default update path is supported",
                 )),
-                (Arg::Enum(_) | Arg::Bool, [v @ Value::I32(_)]) => {
+                (Arg::Enum(_) | Arg::Bool | Arg::I32, [v @ Value::I32(_)])
+                | (Arg::Float, [v @ Value::F32(_)]) => {
                     relay(&engine, vm, &[obj, v.clone()])
+                }
+                (Arg::IndexFloat, [i @ Value::I32(_), v @ Value::F32(_)]) => {
+                    relay(&engine, vm, &[obj, i.clone(), v.clone()])
                 }
                 (Arg::BoundsRef, [v]) if mono6::valid_reference(vm, v, span.as_ref())? => {
                     relay(&engine, vm, &[obj, v.clone()])
@@ -165,18 +221,24 @@ mod reference_tests {
     use std::{env, fs, path::PathBuf};
 
     #[test]
-    #[ignore = "set UNITY_FRAMEWORK_DIR and UNITY_FRAMEWORK_VERSION to one original recent Linux Mono Player"]
+    #[ignore = "requires an original recent Windows or Linux Mono player"]
     fn original_recent_mesh_changes_retained_geometry_and_upload_visibility() -> anyhow::Result<()>
     {
         let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
         let version = env::var("UNITY_FRAMEWORK_VERSION")?;
         let mut vm = Runtime::with_game_config(Default::default());
         let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
-        let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
-        assert!(mono6::verified_linux_core(
-            &e,
-            vm.assembly(asm)?.module_version_id
-        ));
+        for module in ["UnityEngine.ManagedKernelModule.dll", "UnityEngine.ScriptingModule.dll"] {
+            let path = dir.join(module);
+            if path.exists() {
+                vm.load_assembly(&fs::read(path)?)?;
+            }
+        }
+        let e = session::empty_engine_for_target(&version, [320, 180], Some(test_target()?));
+        assert_eq!(core(&vm, &e), Some(asm));
+        let other_target = if e.build_target == Some(19) { 24 } else { 19 };
+        let mismatched = session::empty_engine_for_target(&version, [320, 180], Some(other_target));
+        assert_eq!(core(&vm, &mismatched), None);
         bind::install(&mut vm, &e);
         {
             let mut world = e.world()?;
@@ -238,6 +300,7 @@ mod reference_tests {
         };
         assert_eq!(read_int(&mut vm, &asset, "get_vertexCount")?, 3);
         assert_eq!(read_int(&mut vm, &asset, "get_vertexBufferCount")?, 1);
+        mesh::buffers::device::exercise(&e, &mut vm, asm, a, &asset)?;
         for (attr, got) in [(0, 1), (1, 0)] {
             assert_eq!(
                 call(

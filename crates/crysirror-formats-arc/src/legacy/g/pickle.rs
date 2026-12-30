@@ -1,4 +1,4 @@
-// Deliberately non-executable Ren'Py pickle subset, matching arc_unpacker.
+// Deliberately non-executable Ren'Py pickle subset.
 use super::*;
 pub(super) fn rpa(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
     let h = bytes(s, 0, length(s)?.min(34), 34)?;

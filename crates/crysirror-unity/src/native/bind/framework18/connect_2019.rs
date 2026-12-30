@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The three UnityConnect URLs in Unity 2019.4's local player settings.
+//! The three UnityConnect URLs in Unity 2018.3+ local player settings.
 //! These are stored data, not network operations.
 use super::{CONNECT, Field, Runtime, Shared, Value, auto, on};
 
@@ -59,6 +59,55 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             },
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Unity 2018.3+ Mono UnityConnect and CrashReporting modules"]
+fn original_local_service_settings() -> anyhow::Result<()> {
+    use crate::native::{bind, session, text};
+    use std::{env, fs, path::PathBuf};
+    const HANDLER: &str = "UnityEngine.CrashReportHandler.CrashReportHandler";
+    let dir = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = env::var("UNITY_FRAMEWORK_VERSION")?;
+    let mut vm = Runtime::with_game_config(Default::default());
+    vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    let urls = vm.load_assembly(&fs::read(dir.join("UnityEngine.UnityConnectModule.dll"))?)?;
+    let crash = vm.load_assembly(&fs::read(dir.join("UnityEngine.CrashReportingModule.dll"))?)?;
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(19));
+    bind::install(&mut vm, &e);
+    let properties = ["configUrl", "eventOldUrl", "eventUrl"];
+    for k in properties {
+        let arg = Value::Object(vm.string(&format!("local/{k}"))?);
+        vm.invoke_static(urls, CONNECT, &format!("set_{k}"), &[arg])?;
+    }
+    vm.invoke_static(urls, CONNECT, "set_eventOldUrl", &[Value::Null])?;
+    for k in properties {
+        let got = vm.invoke_static(urls, CONNECT, &format!("get_{k}"), &[])?.unwrap();
+        let expected = if k == "eventOldUrl" { String::new() } else { format!("local/{k}") };
+        assert_eq!(text(&vm, &got)?, expected);
+    }
+    let key = Value::Object(vm.string("current")?);
+    let _root = vm.root(key.as_object()?)?;
+    let get = |vm: &mut Runtime| vm.invoke_static(crash, HANDLER, "GetUserMetadata", std::slice::from_ref(&key));
+    assert_eq!(get(&mut vm)?, Some(Value::Null));
+    for s in ["first", "設定"] {
+        let value = Value::Object(vm.string(s)?);
+        vm.invoke_static(crash, HANDLER, "SetUserMetadata", &[key.clone(), value])?;
+        let read = get(&mut vm)?.unwrap();
+        assert_eq!(text(&vm, &read)?, s);
+    }
+    vm.invoke_static(crash, HANDLER, "SetUserMetadata", &[key.clone(), Value::Null])?;
+    assert_eq!(get(&mut vm)?, Some(Value::Null));
+    for n in [0, 50] {
+        vm.invoke_static(crash, HANDLER, "set_logBufferSize", &[Value::I32(n)])?;
+        for bad in [51, -1] {
+            let err = vm.invoke_static(crash, HANDLER, "set_logBufferSize", &[Value::I32(bad)]).unwrap_err();
+            assert!(format!("{err:?}").contains("ArgumentException"));
+        }
+        assert_eq!(vm.invoke_static(crash, HANDLER, "get_logBufferSize", &[])?, Some(Value::I32(n)));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

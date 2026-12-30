@@ -69,4 +69,4 @@ their indexed Vorbis soundtrack. Numbered CSP1 slots store the checkpoint,
 optional thumbnail and embedded main script. A fresh player can rebuild the
 saved scene and resume execution at the recorded instruction.
 The remaining ABI and resource variants are listed on the
-[wiki page](../../docs/wiki/engines/cmvs.md#known-gaps).
+[adapter notes](../../docs/native-api/guides/cmvs.md#known-gaps).

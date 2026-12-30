@@ -1,33 +1,26 @@
 # RPG Maker XP / VX / VX Ace
 
-[Engine Wiki](../README.md) · Adapter ID: `rgss`
+## Engine detection
 
-## Game status
+CrySirror reads `Game.ini` and checks the RPG Maker data files or RGSS archives to distinguish XP, VX and VX Ace.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| Knight-Blade | Save / load | XP reloaded map 2 in a new process and entered battle. |
-| Legionwood: Tale of the Two Swords | Save / load | VX Final Edition saved at the bed and restored the house on map 4. |
-| Crysalis | Save / load | VX Ace saved at the crystal and restored movement on map 19. |
-| In Search of Immortality | Title | The VX Ace offline input replay reached the title at frame 6,000. |
+## Game compatibility
 
-[Browse games listed only as RPG Maker](../games/rpg-maker.md). VNDB does not specify the generation for those releases.
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## How do I tell XP, VX and VX Ace apart?
+| Game and edition | Status |
+| --- | --- |
+| Crysalis (VX Ace) | 🟡 In-game |
+| Knight-Blade (XP) | 🟡 In-game |
+| Legionwood: Tale of the Two Swords (VX Final Edition) | 🟡 In-game |
+| [Heliotropes](https://vndb.org/v15066) (VX) | ⚪ Unknown |
+| In Search of Immortality (VX Ace) | ⚪ Unknown |
+| [Level Up with Sex!! &#126;Meryl the Sorceress’s Exam&#126;](https://vndb.org/v45400) (VX Ace) | ⚪ Unknown |
 
-Open the directory with `Game.ini`. Keep its `Data` folder or packed
-`Game.rgssad`, `Game.rgss2a` or `Game.rgss3a` archive with the game.
+## References
 
-## What should I expect?
+[RPG Maker games without a known generation](../games/rpg-maker.md)
 
-The December 6 macOS release run tested New Game and fresh-process saves for
-Knight-Blade (XP), Legionwood (VX) and Crysalis (VX Ace); XP and Ace battles
-were also exercised. A later offline Win32 check reached the title in In Search of Immortality. Check the [edition-by-edition member
-inventory](../../../crates/crysirror-rgss/COMPATIBILITY.md) for the scope.
+[Adapter guide](../../../crates/crysirror-rgss/README.md)
 
-## Implementation and references
-
-- [Adapter guide](../../../crates/crysirror-rgss/README.md)
-- [Implementation](../../../crates/crysirror-rgss/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/rgss.rs)
-
+[Game catalog sources](../README.md#vndb-catalog)

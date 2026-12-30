@@ -2,26 +2,31 @@
 //! Runtime Mesh data (`new Mesh()`, `SetVertices`, `SetTriangles`, …) and
 //! `NoAllocHelpers`, which exposes `List<T>` storage to engine calls.
 mod buffers;
+pub(crate) use buffers::release_stale_views;
+pub(crate) use buffers::device::{draw_mesh, write_view};
 mod managed_buffer;
 mod modern_array;
 mod modern_channel_readback;
-mod modern_descriptor_list;
+pub(super) mod modern_descriptor_list;
 mod modern_index_buffer;
 mod modern_index_queries;
 mod modern_indices;
+#[cfg(test)]
+mod index_topology_tests;
 mod modern_mono;
 mod modern_native_geometry;
 mod modern_skin_readback;
 mod modern_skin_rig;
 mod modern_submesh;
 mod modern_submesh_buffer;
+mod lod;
 mod modern_triangle_readback;
 mod modern_vertex_layout;
 mod modern_vertex_upload;
 mod upload;
 pub(crate) use buffers::{VertexImage, vertex_image};
 mod static_batch;
-pub(crate) use buffers::Buffers;
+pub(crate) use buffers::{Buffers, Staged};
 mod skin_channels;
 mod legacy3;
 mod public_api;
@@ -47,6 +52,23 @@ impl Engine {
     pub(crate) fn legacy_channels(&self) -> bool {
         self.unity_version.starts_with("2017") || self.unity_version.starts_with("5.")
     }
+}
+
+/// Always prefer live edits (including a resize to zero) over the import.
+fn submesh_count(e: &Engine, id: i32) -> R<usize> {
+    if let Some(m) = e.gfx()?.meshes.get(&id) {
+        return Ok(m.submeshes.len());
+    }
+    let source = match &e.world()?.obj(id)?.kind {
+        Kind::Asset(asset) if asset.fields.is_none() => asset.source,
+        _ => None,
+    };
+    if let Some(src) = source
+        && let Some(n) = e.files()?.submesh_count(src).map_err(crate::native::anyhow_err)?
+    {
+        return Ok(n);
+    }
+    Ok(mesh(e, id)?.submeshes.len())
 }
 
 /// Mesh data for an instance (decoding a serialized mesh on first use).
@@ -83,6 +105,11 @@ pub(crate) fn mesh(e: &Engine, id: i32) -> R<std::sync::Arc<MeshData>> {
         fields = Some(e.files()?.decode(src).map_err(crate::native::anyhow_err)?);
     }
     let script_access_disabled = fields.as_ref().and_then(|f| f.bool("m_IsReadable")) == Some(false);
+    let uv_metrics = fields.as_ref().and_then(|f| {
+        let a = f.float("m_MeshMetrics[0]");
+        let b = f.float("m_MeshMetrics[1]");
+        (a.is_some() || b.is_some()).then(|| [a.unwrap_or(1.) as f32, b.unwrap_or(1.) as f32])
+    });
     let mut data = match fields {
         Some(f) => {
             let files = e.files()?;
@@ -93,6 +120,7 @@ pub(crate) fn mesh(e: &Engine, id: i32) -> R<std::sync::Arc<MeshData>> {
                 Ok((m, uv)) => {
                     let mut data = from_mesh6(&m);
                     data.uv = uv;
+                    buffers::weights::restore(&mut data, &f)?;
                     data.index_format = f.int("m_IndexFormat").unwrap_or(0) as i32;
                     if modern_vertex_layout::modern_target(e) {
                         data.channel_source = modern_vertex_layout::serialized_layout(&f)
@@ -121,6 +149,9 @@ pub(crate) fn mesh(e: &Engine, id: i32) -> R<std::sync::Arc<MeshData>> {
     data.script_access_disabled = script_access_disabled;
     let mut g = e.gfx()?;
     g.store_mesh(id, data);
+    if uv_metrics.is_some() {
+        g.mesh_buffers.entry(id).or_default().uv_metrics = uv_metrics;
+    }
     g.meshes.get(&id).cloned().ok_or_else(|| host("mesh storage"))
 }
 
@@ -128,6 +159,8 @@ pub(crate) fn from_mesh6(m: &crate::unity6::Mesh6) -> MeshData {
     let mut d = MeshData {
         skin: (!m.bind_poses.is_empty() || !m.weights.is_empty() || !m.blend_shapes.is_empty()).then(|| {
             std::sync::Arc::new(crate::native::gfx::MeshSkin {
+                weight_layout: None,
+                packed_weights: Default::default(),
                 joints: m.joints.clone(), weights: m.weights.clone(),
                 bind_poses: m.bind_poses.clone(), shapes: m.blend_shapes.clone(),
             })
@@ -157,8 +190,15 @@ fn update(e: &Engine, id: i32, f: impl FnOnce(&mut MeshData)) -> R<()> {
     let revision=gfx.revision();
     let m=std::sync::Arc::make_mut(gfx.meshes.get_mut(&id).ok_or_else(||host("mesh storage"))?);
     f(m);
+    if let Some(lods) = &mut m.lods {
+        lods.ranges.truncate(m.submeshes.len());
+    }
     m.channel_source.invalidate();
+    let previous = m.revision;
     m.revision=revision;
+    if let Some(buffer) = gfx.mesh_buffers.get_mut(&id) {
+        buffer.advance_typed(previous, revision);
+    }
     Ok(())
 }
 
@@ -247,11 +287,42 @@ fn channel(e: &Engine, c: i32) -> (u8, usize) {
     }
 }
 
+// UI vertex uploads commonly provide a large Color32[] with an overlapping
+// rgba field. Verify the byte fields before using its packed representation.
+pub(crate) fn rgba_bytes<'a>(vm: &'a Runtime, values: &Value) -> R<Option<&'a [u8]>> {
+    if values.is_null() { return Ok(None); }
+    let ObjectData::Array { elements, element_type, .. } = vm.heap.get(values.as_object()?)? else {
+        return Ok(None);
+    };
+    let Some(p) = elements.packed() else { return Ok(None) };
+    let PackedKind::Fields(fields) = &p.layout().kind else { return Ok(None) };
+    if p.layout().size != 4 || vm.type_name(element_type)? != "UnityEngine.Color32" {
+        return Ok(None);
+    }
+    let mut mask = 0u8;
+    for (field, offset, layout) in fields {
+        let name = &vm.assembly(field.assembly)?.field(field.token)?.name;
+        if matches!(layout.kind, PackedKind::Scalar(PackedScalar::U8))
+            && ["r", "g", "b", "a"].get(*offset).copied() == Some(name.as_str())
+        {
+            mask |= 1 << offset;
+        }
+    }
+    Ok((mask == 15).then(|| p.bytes()))
+}
+
 fn set_channel(e: &Engine, vm: &mut Runtime, id: i32, ch: i32, values: &Value, size: usize, start: usize) -> R<()> {
+    let (kind, set) = channel(e, ch);
+    if kind == 3 && let Some(bytes) = rgba_bytes(vm, values)? {
+        let colors = bytes.chunks_exact(4).skip(start).take(size).map(|c| {
+            [c[0], c[1], c[2], c[3]].map(|x| f32::from(x) * (1. / 255.))
+        });
+        update(e, id, |m| upload::write(&mut m.colors, m.dynamic, colors))?;
+        return buffers::record_channel(e, id, 3, 2, 4, size);
+    }
     let (ty, mut items) = elements(e, vm, values, Some(start + size))?;
     items.drain(..start.min(items.len()));
     let color32 = ty == "UnityEngine.Color32";
-    let (kind, set) = channel(e, ch);
     update(e, id, |m| {
         let v4 = |c: &Vec<f32>| Vec4::new(c.first().copied().unwrap_or(0.0), c.get(1).copied().unwrap_or(0.0), c.get(2).copied().unwrap_or(0.0), c.get(3).copied().unwrap_or(if kind == 3 { 1.0 } else { 0.0 }));
         match kind {
@@ -265,10 +336,22 @@ fn set_channel(e: &Engine, vm: &mut Runtime, id: i32, ch: i32, values: &Value, s
             })),
             _ => upload::write(&mut m.uv[set], m.dynamic, items.iter().map(v4)),
         }
-    })
+    })?;
+    match kind {
+        3 => buffers::record_channel(e, id, 3, if color32 { 2 } else { 0 }, 4, items.len()),
+        4 => {
+            let width = items.first().map_or(0, Vec::len);
+            if !items.is_empty() && !(2..=4).contains(&width) { return Ok(()); }
+            buffers::record_channel(e, id, 4 + set as i32, 0, width as i32, items.len())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn get_channel(e: &Engine, vm: &mut Runtime, id: i32, ch: i32, dim: usize, color: bool) -> R<(String, Vec<Vec<f32>>)> {
+    if !(1..=4).contains(&dim) {
+        return Err(host("invalid Mesh component count"));
+    }
     let m = mesh(e, id)?;
     let (kind, set) = channel(e, ch);
     let rows: Vec<Vec<f32>> = match kind {
@@ -310,6 +393,22 @@ pub(super) fn read_bounds(e: &Engine, vm: &mut Runtime, value: &Value) -> R<(Vec
     Ok((vector(vm, 0)?, vector(vm, 1)?))
 }
 
+#[test]
+fn quad_surface_rebuild_matches_indexed_faces_and_ignores_nonfaces() {
+    let mut m = MeshData {
+        positions: vec![Vec3::Z, Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y],
+        submeshes: vec![
+            SubMesh { topology: 2, base_vertex: 1, indices: vec![0, 1, 2, 3] },
+            SubMesh { topology: 3, base_vertex: 0, indices: vec![0, 1, 2, 3, 4, 0] },
+            // Wrapping these indices would corrupt the first three normals.
+            SubMesh { topology: 0, base_vertex: u32::MAX, indices: vec![1, 2, 3] },
+        ],
+        ..Default::default()
+    };
+    recalculate_surface(&mut m, false);
+    assert_eq!(m.normals, [Vec3::ZERO, Vec3::Z, Vec3::Z, Vec3::Z, Vec3::Z]);
+}
+
 fn recalculate_surface(mesh: &mut MeshData, tangents: bool) {
     use crysirror_asset::pbr::{PbrVertex, generate_normals, generate_tangents};
     let mut vertices: Vec<_> = mesh.positions.iter().enumerate().map(|(i, position)| PbrVertex {
@@ -320,16 +419,11 @@ fn recalculate_surface(mesh: &mut MeshData, tangents: bool) {
     }).collect();
     let mut triangles = Vec::new();
     for sub in &mesh.submeshes {
-        let mut add = |a: u32, b: u32, c: u32| {
-            triangles.extend([a, b, c].map(|i| i.wrapping_add(sub.base_vertex)));
-        };
-        match sub.topology {
-            0 => for tri in sub.indices.chunks_exact(3) { add(tri[0], tri[1], tri[2]); },
-            2 => for quad in sub.indices.chunks_exact(4) {
-                add(quad[0], quad[1], quad[2]);
-                add(quad[2], quad[3], quad[0]);
-            },
-            _ => {}
+        let Some(faces) = sub.triangles() else { continue };
+        for face in faces {
+            if let [Some(a), Some(b), Some(c)] = face.map(|i| i.checked_add(sub.base_vertex)) {
+                triangles.extend([a, b, c]);
+            }
         }
     }
     if tangents {
@@ -361,69 +455,12 @@ pub(super) fn install_tracked_uploads(vm: &mut Runtime, e: &Shared) {
     modern_vertex_upload::install_tracked(vm, e);
 }
 
-/// `CombineMeshes(CombineInstance[], mergeSubMeshes, useMatrices)`.
-fn combine(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
-    let id = e.world()?.id(&a[0])?;
-    let merge = bool_arg(&a[2])?;
-    let use_matrices = bool_arg(&a[3])?;
-    let items = if a[1].is_null() { Vec::new() } else { vm.array_values(&a[1])? };
-    let mut out = MeshData::default();
-    let mut merged = SubMesh { topology: 0, indices: Vec::new(), base_vertex: 0 };
-    for item in items {
-        // Through 4.0 the struct holds the Mesh itself.
-        let source = match super::physics::member(vm, &item, "m_MeshInstanceID") {
-            Ok(id) => id.as_i32()?,
-            Err(_) => {
-                let held = super::physics::member(vm, &item, "m_Mesh")?;
-                e.world()?.try_id(&held).unwrap_or(0)
-            }
-        };
-        let sub = super::physics::member(vm, &item, "m_SubMeshIndex")?.as_i32()?.max(0) as usize;
-        let matrix = if use_matrices { e.layouts.mat4(vm, &super::physics::member(vm, &item, "m_Transform")?)? } else { glam::Mat4::IDENTITY };
-        if source == 0 {
-            continue;
-        }
-        let src = mesh(e, source)?;
-        let Some(s) = src.submeshes.get(sub) else { continue };
-        let base = out.positions.len() as u32;
-        let normal = glam::Mat3::from_mat4(matrix).inverse().transpose();
-        let used: Vec<u32> = s.indices.iter().map(|&i| i + s.base_vertex).collect();
-        let n = src.positions.len();
-        out.positions.extend(src.positions.iter().map(|&p| matrix.transform_point3(p)));
-        // A channel is kept only when every combined mesh has it.
-        let fill = |dst: &mut Vec<Vec4>, srcv: &[Vec4], first: bool| if srcv.len() == n && (first || !dst.is_empty()) { dst.extend_from_slice(srcv) } else { dst.clear() };
-        let first = base == 0;
-        if src.normals.len() == n && (first || !out.normals.is_empty()) {
-            out.normals.extend(src.normals.iter().map(|&v| (normal * v).normalize_or_zero()));
-        } else {
-            out.normals.clear();
-        }
-        if src.tangents.len() == n && (first || !out.tangents.is_empty()) {
-            out.tangents.extend(src.tangents.iter().map(|t| (glam::Mat3::from_mat4(matrix) * t.truncate()).normalize_or_zero().extend(t.w)));
-        } else {
-            out.tangents.clear();
-        }
-        if src.colors.len() == n && (first || !out.colors.is_empty()) { out.colors.extend_from_slice(&src.colors) } else { out.colors.clear() }
-        for k in 0..8 {
-            fill(&mut out.uv[k], &src.uv[k], first);
-        }
-        let indices: Vec<u32> = used.iter().map(|&i| i + base).collect();
-        if merge {
-            merged.topology = s.topology;
-            merged.indices.extend(indices);
-        } else {
-            out.submeshes.push(SubMesh { topology: s.topology, indices, base_vertex: 0 });
-        }
-    }
-    if merge {
-        out.submeshes.push(merged);
-    }
-    out.recalculate_bounds();
-    e.gfx()?.store_mesh(id, out);
-    Ok(None)
-}
+mod combine;
+use combine::combine;
 
-pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+pub(super) use modern_triangle_readback::ArrayCapsule;
+
+pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Option<ArrayCapsule> {
     legacy3::install(vm, e);
     static_batch::install(vm,e);
     skin_channels::install(vm, e);
@@ -434,6 +471,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     modern_index_buffer::install(vm, e);
     let array_capsule = modern_triangle_readback::install(vm, e);
     modern_descriptor_list::install(vm, e, array_capsule.as_ref());
+    if let Some(list) = modern_descriptor_list::vector_list(vm, e, array_capsule.as_ref()) {
+        super::particles::custom::install_wrapped(vm, e, list);
+    }
     modern_skin_readback::install(vm, e, array_capsule.as_ref());
     modern_index_queries::install(vm, e, array_capsule.as_ref());
     modern_native_geometry::install(vm, e);
@@ -442,6 +482,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     modern_vertex_upload::install(vm, e);
     modern_submesh::install(vm, e);
     modern_submesh_buffer::install(vm, e);
+    lod::install(vm, e, array_capsule.as_ref());
     const M: &str = "UnityEngine.Mesh";
     on(vm, e, M, &["Internal_Create"], 1, true, |e, vm, a| {
         let obj = a[0].as_object()?;
@@ -492,6 +533,11 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             let size = a[5].as_i32()?.max(0) as usize;
             let start = if arity >= 7 { a[6].as_i32()?.max(0) as usize } else { 0 };
             let count = if arity >= 7 { a[7].as_i32()?.max(0) as usize } else { size };
+            // From 6000.5 the values arrive as the bytes of their array.
+            if matches!(a[4], Value::Struct(_)) {
+                let bytes = vm.span_image(&a[4])?;
+                return buffers::write_channel(e, id, [ch, a[2].as_i32()?, a[3].as_i32()?], &bytes, start, count).map(|()| None);
+            }
             set_channel(e, vm, id, ch, &a[4], count, start)?;
             Ok(None)
         });
@@ -558,16 +604,33 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     for arity in [6, 8] {
         on(vm, e, M, &["SetIndicesImpl"], arity, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
-            let sub = a[1].as_i32()?.max(0) as usize;
+            // Mesh.set_triangles passes -1 through SetTrianglesImpl. This
+            // replaces the entire index buffer rather than just slot zero.
+            let requested = a[1].as_i32()?;
+            let whole = requested == -1;
             let topology = a[2].as_i32()?;
+            if requested < -1 || (whole && topology != 0) {
+                return Err(host("invalid whole-mesh triangle assignment"));
+            }
+            let sub = requested.max(0) as usize;
             let (array, start, size, base) = if arity == 6 {
                 (&a[3], 0, a[4].as_i32()?, a[6].as_i32()?)
             } else {
                 (&a[4], a[5].as_i32()?.max(0) as usize, a[6].as_i32()?, a[8].as_i32()?)
             };
             let recalculate = bool_arg(&a[if arity == 6 {5} else {7}])?;
-            let indices = if array.is_null() { Vec::new() } else { ints(vm, array, start, size.max(0) as usize)? };
+            let indices = if matches!(array, Value::Struct(_)) {
+                let elem = if a[3].as_i32()? == 0 { 2 } else { 4 };
+                let bytes = vm.span_image(array)?;
+                let from = start * elem;
+                let part = bytes.get(from..from + size.max(0) as usize * elem).ok_or_else(|| host("mesh index span range"))?;
+                buffers::indices_from(part, elem)
+            } else if array.is_null() { Vec::new() } else { ints(vm, array, start, size.max(0) as usize)? };
             update(e, id, |m| {
+                if whole {
+                    m.submeshes.truncate(1);
+                    m.legacy_strips.clear();
+                }
                 if m.submeshes.len() <= sub {
                     m.submeshes.resize(sub + 1, SubMesh::default());
                 }
@@ -575,26 +638,48 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
                 m.index_starts.clear();
                 if recalculate { m.recalculate_bounds(); }
             })?;
+            if whole {
+                buffers::truncate_descriptors(e, id, 0)?;
+            }
             buffers::repack_existing(e,id)?;
             Ok(None)
         });
     }
     for name in ["GetIndicesImpl", "GetTrianglesImpl"] {
-        on(vm, e, M, &[name], 2, false, |e, vm, a| {
+        on(vm, e, M, &[name], 2, false, move |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
-            let sub = a[1].as_i32()?.max(0) as usize;
+            let sub = a[1].as_i32()?;
             let base = bool_arg(&a[2])?;
             let m = mesh(e, id)?;
-            let s = m.submeshes.get(sub).cloned().unwrap_or_default();
-            let values = s.indices.iter().map(|&i| Value::I32((i + if base { s.base_vertex } else { 0 }) as i32)).collect();
+            let values = if sub >= 0 && sub as usize >= m.submeshes.len() {
+                Vec::new()
+            } else {
+                modern_index_queries::rows(e, &m, sub, base, name == "GetTrianglesImpl", 0)?
+                    .into_iter().map(Value::I32).collect()
+            };
             let ty = vm.builtin("System.Int32");
             Ok(Some(Value::Object(vm.new_array(ty, values)?)))
         });
     }
-    on(vm, e, M, &["GetIndexCountImpl", "GetTrianglesCountImpl"], 1, false, |e, _, a| {
+    on(vm, e, M, &["GetIndexCountImpl"], 1, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
         let m = mesh(e, id)?;
         Ok(Some(Value::I32(m.submeshes.get(a[1].as_i32()?.max(0) as usize).map_or(0, |s| s.indices.len()) as i32)))
+    });
+    // The original GetTriangles(List<int/ushort>, ...) multiplies this
+    // result by three before sizing the destination list.
+    on(vm, e, M, &["GetTrianglesCountImpl"], 1, false, |e, _, a| {
+        let id = e.world()?.id(&a[0])?;
+        let m = mesh(e, id)?;
+        let sub = usize::try_from(a[1].as_i32()?).map_err(|_| host("negative Mesh submesh"))?;
+        let count = match m.submeshes.get(sub) {
+            Some(s) => modern_index_queries::triangle_count(
+                s, m.lod_indices(sub, 0).ok_or_else(|| host("invalid Mesh LOD"))?,
+            )?,
+            None if sub == 0 && m.submeshes.is_empty() => 0,
+            _ => return Err(host("Mesh triangle count requires a valid triangle submesh")),
+        };
+        Ok(Some(Value::I32(count as i32)))
     });
     for (name,base) in [("GetIndexStartImpl",false),("GetBaseVertexImpl",true)] {
         on(vm,e,M,&[name],1,false,move |e,_,a| {
@@ -614,7 +699,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, M, &["get_subMeshCount"], 0, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
-        Ok(Some(Value::I32(mesh(e, id)?.submeshes.len().max(1) as i32)))
+        Ok(Some(Value::I32(submesh_count(e, id)?.max(1) as i32)))
     });
     on(vm, e, M, &["set_subMeshCount"], 1, false, |e, _, a| {
         let id = e.world()?.id(&a[0])?;
@@ -650,28 +735,6 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             on(vm, e, M, &[name], arity, false, |_, _, _| Ok(None));
         }
     }
-    // Texture streaming's UV distribution metric: total triangle area over
-    // total area in the UV channel (0 without UV area).
-    on(vm, e, M, &["GetUVDistributionMetric"], 1, false, |e, _, a| {
-        let id = e.world()?.id(&a[0])?;
-        let m = mesh(e, id)?;
-        let channel = a[1].as_i32()?.clamp(0, 7) as usize;
-        let uv = &m.uv[channel];
-        let (mut area, mut uv_area) = (0f64, 0f64);
-        for s in m.submeshes.iter().filter(|s| s.topology == 0) {
-            for t in s.indices.chunks_exact(3) {
-                let i = [t[0], t[1], t[2]].map(|i| (i + s.base_vertex) as usize);
-                let (Some(p0), Some(p1), Some(p2)) = (m.positions.get(i[0]), m.positions.get(i[1]), m.positions.get(i[2])) else { continue };
-                let (p0, p1, p2) = (Vec3::from(*p0), Vec3::from(*p1), Vec3::from(*p2));
-                area += f64::from((p1 - p0).cross(p2 - p0).length() * 0.5);
-                if let (Some(a), Some(b), Some(c)) = (uv.get(i[0]), uv.get(i[1]), uv.get(i[2])) {
-                    let (a, b, c) = (a.truncate().truncate(), b.truncate().truncate(), c.truncate().truncate());
-                    uv_area += f64::from((b - a).perp_dot(c - a).abs() * 0.5);
-                }
-            }
-        }
-        Ok(Some(Value::F32(if uv_area > 0. { (area / uv_area) as f32 } else { 0. })))
-    });
     original(vm, e, &["get_bounds_Injected", "INTERNAL_get_bounds"], 1, |e, vm, a| {
         let id = e.world()?.id(&a[0])?;
         let (c, x) = mesh(e, id)?.bounds;
@@ -700,7 +763,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         let id=e.world()?.id(&a[0])?;let format=a[1].as_i32()?;
         if !matches!(format,0|1){return Err(host("invalid mesh index format"));}
         if mesh(e,id)?.index_format != format {
-            update(e,id,|m| {m.index_format=format; m.submeshes=vec![SubMesh::default()]; m.index_starts.clear();})?;
+            update(e,id,|m| {m.index_format=format; m.lods=None; m.submeshes=vec![SubMesh::default()]; m.index_starts.clear();})?;
             buffers::clear_indices(e,id)?;
         }
         Ok(None)
@@ -722,4 +785,5 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     let _: Option<TypeHandle> = None;
     buffers::install(vm, e);
     public_api::install(vm, e);
+    array_capsule
 }

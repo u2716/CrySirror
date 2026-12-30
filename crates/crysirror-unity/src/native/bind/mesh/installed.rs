@@ -82,7 +82,14 @@ fn installed_skin_channels_round_trip_through_managed_mesh() -> Result<()> {
         args.extend_from_slice(params);
         Ok(vm.invoke(m, &args)?.unwrap_or(Value::Null))
     };
+    let original = e.files()?.decode(src)?.array("m_SubMeshes").context("submesh descriptors")?.len();
+    assert_eq!(call(&mut vm, "get_subMeshCount", &[])?.as_i32()? as usize, original);
+    if !crate::native::assets::retain_serialized() {
+        assert!(!e.gfx()?.meshes.contains_key(&id), "query expanded vertex buffers");
+    }
     let poses = call(&mut vm, "get_bindposes", &[])?;
+    assert_eq!(e.gfx()?.meshes[&id].submeshes.len(), original);
+    assert_eq!(call(&mut vm, "get_subMeshCount", &[])?.as_i32()? as usize, original);
     assert_eq!(vm.array_values(&poses)?.len(), bones);
     assert_eq!(
         call(&mut vm, "GetBindposeCount", &[])?.as_i32()? as usize,

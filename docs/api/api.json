@@ -86,6 +86,416 @@
       ]
     },
     {
+      "adapter": "entisgds",
+      "config": [
+        {
+          "doc": "Asset-relative GDE file containing CLW scenario resources.",
+          "name": "script",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Asset-relative copy of the original EGLD1 image from the installation.",
+          "name": "codec",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
+      "adapter": "entisgls",
+      "config": [
+        {
+          "doc": "Asset-relative path to the CSX program, preserving the installed spelling.",
+          "name": "script",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Initial, separately mounted asset namespaces in search order.",
+          "name": "archives",
+          "rust_type": "Vec<String>"
+        }
+      ]
+    },
+    {
+      "adapter": "kaguya",
+      "config": [
+        {
+          "doc": "Startup script inside the mounted SCR volume.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Adv05 filename table path.",
+          "name": "names",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Adv05 message table path.",
+          "name": "text",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Initial family and given names for the Adv05 name editor.",
+          "name": "defaults",
+          "rust_type": "[String; 2]"
+        },
+        {
+          "doc": "SCR 5.1 parameter file path.",
+          "name": "params",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "SCR 5.1 message database path.",
+          "name": "messages",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "SCR 5.1 logical width and height. Adv05 uses 640 by 480.",
+          "name": "canvas",
+          "rust_type": "Option<[i32; 2]>"
+        }
+      ]
+    },
+    {
+      "adapter": "propeller",
+      "config": [
+        {
+          "doc": "Case-folded Stuff paths mapped to actual MPK entry names.",
+          "name": "assets",
+          "rust_type": "BTreeMap<String, String>"
+        },
+        {
+          "doc": "Text locale for the MSC string pool and host font selection.",
+          "name": "locale",
+          "rust_type": "String"
+        },
+        {
+          "doc": "",
+          "name": "wide",
+          "rust_type": "bool"
+        },
+        {
+          "doc": "",
+          "name": "compact",
+          "rust_type": "bool"
+        }
+      ]
+    },
+    {
+      "adapter": "shiinario",
+      "config": [
+        {
+          "doc": "The game folder in the asset mount. Empty for its root.",
+          "name": "root",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Font aliases for a gothic and a mincho face that is not installed.",
+          "name": "fonts",
+          "rust_type": "[String; 2]"
+        },
+        {
+          "doc": "sjis, gbk, big5 or korean. Without it the program tells.",
+          "name": "encoding",
+          "rust_type": "Option<String>"
+        }
+      ]
+    },
+    {
+      "adapter": "whale",
+      "config": [
+        {
+          "doc": "",
+          "name": "title",
+          "rust_type": "String"
+        },
+        {
+          "doc": "The size of the picture, before the scripts tell in what units they count.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        },
+        {
+          "doc": "",
+          "name": "volumes",
+          "rust_type": "usize"
+        }
+      ]
+    },
+    {
+      "adapter": "tmrhiro",
+      "config": [
+        {
+          "doc": "Directory holding the srp, grd, mus, vic, se and sse mounts.",
+          "name": "root",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Initial entry inside the srp volume.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Profile name substitutions in alpha, beta and gamma order.",
+          "name": "default_names",
+          "rust_type": "[String; 3]"
+        }
+      ]
+    },
+    {
+      "adapter": "cyberworks",
+      "config": [
+        {
+          "doc": "Script ABI. Empty selects 2018. Only an explicit 2005 profile reads uncounted S strings.",
+          "name": "profile",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Mounted directory of a0 scenario records indexed by numeric file ID.",
+          "name": "scripts",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Optional asset-relative paths for numeric .a0 scenes or typed DAT members. When supplied, scene changes never fall back to guessed DAT names.",
+          "name": "script_paths",
+          "rust_type": "std::collections::BTreeMap<i32, String>"
+        },
+        {
+          "doc": "Optional mounted directory of ordinary audio members.",
+          "name": "audio",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Optional volume detection failure, reported only when requested.",
+          "name": "audio_error",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Ordered archive IDs for mixed picture, voice, effects and music banks.",
+          "name": "media_ids",
+          "rust_type": "std::collections::BTreeMap<String, Vec<u32>>"
+        },
+        {
+          "doc": "Dialogue and slot captions are XORed with their length (2018 ABI).",
+          "name": "ciphered_text",
+          "rust_type": "bool"
+        },
+        {
+          "doc": "First and last loop frame of each packed music cue. Two zeros repeat the whole stream.",
+          "name": "music_loops",
+          "rust_type": "Vec<[u32; 2]>"
+        },
+        {
+          "doc": "Indexed k0 file IDs with no supported media profile, for one-shot M#46.",
+          "name": "unavailable_effects",
+          "rust_type": "std::collections::BTreeSet<u32>"
+        },
+        {
+          "doc": "External h0 assets, indexed in native music cue order.",
+          "name": "music_paths",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Paths by native DirectShow movie ID. Empty when no mapping is known.",
+          "name": "movies",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Looping y0 movies shown by layers, in native order.",
+          "name": "layer_movies",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Source f0 file IDs in native layer order.",
+          "name": "layers",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "2005 c0 animation file IDs in native bank order, under the picture root.",
+          "name": "sprites",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "Drawing orders omitted by M#47, loaded from the l0 table.",
+          "name": "masked_orders",
+          "rust_type": "Vec<i32>"
+        },
+        {
+          "doc": "Static integer grids in table, row, column order for M#137.",
+          "name": "grids",
+          "rust_type": "Vec<Vec<Vec<i32>>>"
+        },
+        {
+          "doc": "Optional file ID of the x0 scene-selection table.",
+          "name": "gallery",
+          "rust_type": "Option<u32>"
+        },
+        {
+          "doc": "Source e0 file IDs in native button group order.",
+          "name": "panels",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "Source r0 file IDs in native motion order.",
+          "name": "curves",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "Source m0 file IDs in native timeline order.",
+          "name": "timelines",
+          "rust_type": "Vec<u32>"
+        },
+        {
+          "doc": "Optional mounted directory of numeric PNG members.",
+          "name": "pictures",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Optional volume detection failure, reported only when requested.",
+          "name": "picture_error",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Highest resettable variable address and number of retained positive slots.",
+          "name": "variable_banks",
+          "rust_type": "Option<[i32; 2]>"
+        },
+        {
+          "doc": "v0 callback arguments in archive order, as (kind, value) pairs.",
+          "name": "callback_args",
+          "rust_type": "Vec<[i32; 2]>"
+        },
+        {
+          "doc": "Adventure text x, y, width, height and font size in logical pixels.",
+          "name": "message_layout",
+          "rust_type": "Option<[u32; 5]>"
+        },
+        {
+          "doc": "Logical width and height of the game view.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
+      "adapter": "yuka",
+      "config": [
+        {
+          "doc": "Asset roots, highest priority first; the empty one is the game folder.",
+          "name": "roots",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "YKS001 boot script relative to a mounted volume.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "WindowSize from default.ini in logical pixels.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
+      "adapter": "director",
+      "config": [
+        {
+          "doc": "Director movie relative to the asset root.",
+          "name": "movie",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
+      "adapter": "yuuki",
+      "config": [
+        {
+          "doc": "Asset-relative path of the original Yuuki!Novel WorkFile.",
+          "name": "work",
+          "rust_type": "String"
+        },
+        {
+          "doc": "",
+          "name": "package",
+          "rust_type": "Option<String>"
+        }
+      ]
+    },
+    {
+      "adapter": "lucifen",
+      "config": [
+        {
+          "doc": "First script, without folder and extension.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        },
+        {
+          "doc": "",
+          "name": "generation",
+          "rust_type": "Generation"
+        },
+        {
+          "doc": "File name of the program, which the archive keys depend on.",
+          "name": "program",
+          "rust_type": "String"
+        },
+        {
+          "doc": "What the scripts check the program for.",
+          "name": "identity",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
+      "adapter": "azsystem",
+      "config": [
+        {
+          "doc": "What the program calls itself; the scripts are locked with it.",
+          "name": "identity",
+          "rust_type": "Identity"
+        }
+      ]
+    },
+    {
+      "adapter": "comicmaker",
+      "config": [
+        {
+          "doc": "Name of the package; saves are named after it.",
+          "name": "file",
+          "rust_type": "String"
+        },
+        {
+          "doc": "The script in the package.",
+          "name": "script",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Folders in the order files are looked for.",
+          "name": "roots",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "The script is one of the third generation.",
+          "name": "third",
+          "rust_type": "bool"
+        }
+      ]
+    },
+    {
+      "adapter": "nexas",
+      "config": [
+        {
+          "doc": "Asset-relative root with separately mounted script, config and media PACs.",
+          "name": "root",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
       "adapter": "flash",
       "config": [
         {
@@ -391,6 +801,81 @@
       ]
     },
     {
+      "adapter": "leaf",
+      "config": [
+        {
+          "doc": "The game's folder in the asset mount; empty for its root.",
+          "name": "root",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Font alias of the host, for the menus and for text without the game's own font.",
+          "name": "font",
+          "rust_type": "String"
+        },
+        {
+          "doc": "`sjis` for the Japanese text, `gbk` for the Chinese edition, or `auto`.",
+          "name": "encoding",
+          "rust_type": "Edition"
+        },
+        {
+          "doc": "Goes on past functions of unknown name, and logs each once.",
+          "name": "lenient",
+          "rust_type": "bool"
+        }
+      ]
+    },
+    {
+      "adapter": "luca",
+      "config": [
+        {
+          "doc": "Asset directory containing files/ or the configured direct script archive.",
+          "name": "root",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Select both pictures and dialogue with ja, en or zh-CN.",
+          "name": "language",
+          "rust_type": "Language"
+        },
+        {
+          "doc": "Project font alias for the plain text window.",
+          "name": "font",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Direct LUCA script player. Omit for the native Harmonia FHD profile.",
+          "name": "scenario",
+          "rust_type": "Option<crate::profile::ScriptConfig>"
+        },
+        {
+          "doc": "Show the Harmonia title menu before entering the story.",
+          "name": "title",
+          "rust_type": "bool"
+        },
+        {
+          "doc": "Play the localized warning and studio cards once on a cold title boot.",
+          "name": "intro",
+          "rust_type": "bool"
+        },
+        {
+          "doc": "Timing sliders for MESSAGE auto playback. Press A to activate.",
+          "name": "auto_timing",
+          "rust_type": "AutoTiming"
+        }
+      ]
+    },
+    {
+      "adapter": "mages",
+      "config": [
+        {
+          "doc": "The folder of the archives in the asset mount; empty for its root.",
+          "name": "root",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
       "adapter": "majiro",
       "config": [
         {
@@ -457,6 +942,61 @@
           "doc": "",
           "name": "entry",
           "rust_type": "Entry"
+        }
+      ]
+    },
+    {
+      "adapter": "system3",
+      "config": [
+        {
+          "doc": "The game folder in the asset mount. Empty for its root.",
+          "name": "root",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Font aliases. The second one is not used by these engines.",
+          "name": "fonts",
+          "rust_type": "[String; 2]"
+        },
+        {
+          "doc": "Encoding of the text: `sjis`, `gbk` or `utf8`.",
+          "name": "encoding",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Name of the title, for a changed copy whose files do not tell it.",
+          "name": "title",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Show text letter by letter.",
+          "name": "typing",
+          "rust_type": "bool"
+        }
+      ]
+    },
+    {
+      "adapter": "system35",
+      "config": [
+        {
+          "doc": "The game folder in the asset mount. Empty for its root.",
+          "name": "root",
+          "rust_type": "String"
+        },
+        {
+          "doc": "Font aliases for the gothic and the mincho face.",
+          "name": "fonts",
+          "rust_type": "[String; 2]"
+        },
+        {
+          "doc": "Encoding of the scenario text: `sjis`, `gbk`, `utf8`, or `auto` to judge by the scenario itself.",
+          "name": "encoding",
+          "rust_type": "String"
+        },
+        {
+          "doc": "`toushin2` for the one title whose name does not tell its quirk.",
+          "name": "quirk",
+          "rust_type": "Option<String>"
         }
       ]
     },
@@ -8142,6 +8682,12 @@
           "doc": "Photoshop-like colour blend (krkr `tvpps.c` tables); `hold_alpha` keeps the destination alpha, otherwise alpha is written as zero.",
           "name": "Ps",
           "rust_type": "blend: PsBlend, hold_alpha: bool"
+        },
+        {
+          "default": null,
+          "doc": "Byte-table operation at its own 0..=256 opacity (see `image_blend::ByteTableBlend`); the layer opacity only gates it.",
+          "name": "ByteTable",
+          "rust_type": "blend: crate::image_blend::ByteTableBlend, opacity: u16, alpha_channel: bool"
         }
       ],
       "name": "ImageCompositeMath",
@@ -8526,6 +9072,24 @@
     {
       "doc": "Reusable image operations. All channels are straight RGBA bytes; RGB-only transforms preserve alpha. Effects never silently select a different effect. Variants are tagged by `\"kind\"`.",
       "fields": [
+        {
+          "default": null,
+          "doc": "Replace alpha by RGB inequality. An omitted key uses the first row.",
+          "name": "color_key",
+          "rust_type": "rgb: Option<[u8; 3]>"
+        },
+        {
+          "default": null,
+          "doc": "Select a transparent source index before palette information is lost.",
+          "name": "palette_key",
+          "rust_type": "index: u8"
+        },
+        {
+          "default": null,
+          "doc": "Composite straight alpha on a constant opaque color in byte space.",
+          "name": "alpha_matte",
+          "rust_type": "rgb: [u8; 3]"
+        },
         {
           "default": null,
           "doc": "Remove alpha-marked border and resize nine retained image cells.",
@@ -9008,15 +9572,21 @@
         },
         {
           "default": null,
-          "doc": "Two-input whole-pixel row copy; preserves uncovered destination pixels. Midpoint-circle discs copied from the raster source (second input).",
+          "doc": "Midpoint-circle discs copied from the raster source (second input).",
           "name": "disc_copies",
           "rust_type": "spec: crate::disc_copy::DiscCopies"
         },
         {
           "default": null,
-          "doc": "",
+          "doc": "Two-input whole-pixel row copy, preserving uncovered pixels.",
           "name": "sine_row_copy",
-          "rust_type": "spec: crate::row_copy::SineRowCopy"
+          "rust_type": "spec: crate::row_copy::SineRowCopy, clip: Option<[u32; 4]>"
+        },
+        {
+          "default": null,
+          "doc": "One-input, left-to-right row copy with overlapping reads and writes.",
+          "name": "sine_row_copy_in_place",
+          "rust_type": "spec: crate::row_copy::SineRowCopy, clip: [u32; 4]"
         },
         {
           "default": null,
@@ -9191,6 +9761,18 @@
           "doc": "Separable Gaussian on premultiplied floating RGBA, clamped image edges.",
           "name": "gaussian_blur",
           "rust_type": "sigma: f32"
+        },
+        {
+          "default": null,
+          "doc": "Strength of the difference from a smoothed copy. Alpha is preserved.",
+          "name": "unsharp_mask",
+          "rust_type": "radius: f32, amount: f32"
+        },
+        {
+          "default": null,
+          "doc": "Exclusive right and bottom edges in source pixel coordinates.",
+          "name": "red_eye_correction",
+          "rust_type": "areas: Vec<[i32; 4]>"
         },
         {
           "default": null,
@@ -12386,6 +12968,12 @@
           "doc": "",
           "name": "warnings",
           "rust_type": "Vec<String>"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "code_page",
+          "rust_type": "CodePage"
         }
       ],
       "name": "System4IniDocument",
@@ -12454,6 +13042,12 @@
           "doc": "",
           "name": "mixers",
           "rust_type": "Vec<System4Mixer>"
+        },
+        {
+          "default": null,
+          "doc": "The encoding of the settings.",
+          "name": "code_page",
+          "rust_type": "CodePage"
         }
       ],
       "name": "System4Bootstrap",
@@ -12484,6 +13078,30 @@
           "default": null,
           "doc": "",
           "name": "data",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "voice",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Moving pictures of the interface.",
+          "name": "flat",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Windows of the interface, ready made.",
+          "name": "pact",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "flash",
           "rust_type": ""
         }
       ],
@@ -12632,6 +13250,12 @@
           "doc": "",
           "name": "text_line_height",
           "rust_type": "i32"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "later",
+          "rust_type": "Later"
         }
       ],
       "name": "System4Sprite",
@@ -13414,6 +14038,12 @@
           "default": null,
           "doc": "",
           "name": "Head",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "An HTTP extension verb. The transport validates it again before sending.",
+          "name": "Extension",
           "rust_type": ""
         }
       ],
@@ -16525,7 +17155,7 @@
       "used_by": "Bitmap.transitionAsync options"
     },
     {
-      "doc": "Whole-image copy profile. Unlike sampling distortion, uncovered destination pixels retain their old values. Displacement truncates toward zero; the phase advances per row from -omega*time/cycle*(image_height/2), with integer height/2.",
+      "doc": "Sine row displacement. Unlike sampling distortion, uncovered destination pixels retain their old values. Displacement truncates toward zero; the phase advances per row from -omega*time/cycle*(image_height/2), with integer height/2.",
       "fields": [
         {
           "default": null,
@@ -16618,7 +17248,7 @@
       "used_by": "RegisterScore.writes (output sample clock)"
     },
     {
-      "doc": "One Unicode scalar at an unwrapped floating-point baseline. Synthetic bold does not change this simple layout's advance; shaping has a separate API.",
+      "doc": "One Unicode scalar at a floating-point baseline. Synthetic bold does not change this simple layout's advance; shaping has a separate API.",
       "fields": [
         {
           "default": null,
@@ -17613,6 +18243,12 @@
           "doc": "Independently gained stereo stems (1..=64) of one voice, mixed in lockstep; see [`MultiTrackStem`] and `AudioRequest::SetTrackGains`.",
           "name": "MultiTrack",
           "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Apply codec policy before the ordered filters, independently per stem. Empty stems select the primary source. Empty filters retain streaming.",
+          "name": "WavePipeline",
+          "rust_type": "decode: AudioDecodePolicy, stems: alloc::sync::Arc<[MultiTrackStem]>, filters: alloc::sync::Arc<[WaveFilter]>"
         }
       ],
       "name": "AudioResourceTransform",
@@ -18983,9 +19619,15 @@
       "fields": [
         {
           "default": null,
-          "doc": "",
+          "doc": "A clip at its ordinary decode gain.",
           "name": "Clip",
           "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "A clip with independent attenuation. Silence retains the entire duration.",
+          "name": "ClipWithGain",
+          "rust_type": "index: u16, gain: f32"
         },
         {
           "default": null,
@@ -21805,6 +22447,12 @@
         },
         {
           "default": null,
+          "doc": "Whole-colour operation of the krkr `tvpgl` kernels: the source colour is weighted by the opacity (or, for lighten and darken, the result is) and the source alpha takes no part. Without `hold_alpha` the destination alpha gets the byte those packed kernels leave there.",
+          "name": "whole",
+          "rust_type": "blend: WholeBlend, hold_alpha: bool"
+        },
+        {
+          "default": null,
           "doc": "Encoded-byte scalar opaque-source blend onto straight alpha. Full opacity copies RGB and writes alpha 255; partial opacity uses the scalar opacity-on-opacity lookup table, ignoring source alpha.",
           "name": "opaque_on_alpha_scalar256",
           "rust_type": ""
@@ -21826,6 +22474,12 @@
           "doc": "Premultiplied RGB + byte mask: src + floor((256-mask)*dst/256), saturating; mask zero skips, destination alpha is retained. Only opacity=255 is supported; native fade parameters need a separate operation.",
           "name": "premultiplied_mask256",
           "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Byte-table operation (`rgb_lut::byte_table::pixel`) at its own 0..=256 opacity; the blit opacity only gates the draw.",
+          "name": "byte_table",
+          "rust_type": "blend: crysirror_core::image_blend::ByteTableBlend, opacity: u16, alpha_channel: bool"
         }
       ],
       "name": "PixelMath",
@@ -22450,6 +23104,12 @@
         },
         {
           "default": null,
+          "doc": "",
+          "name": "contact_shadows",
+          "rust_type": "Option<ContactShadows>"
+        },
+        {
+          "default": null,
           "doc": "Key light of toon materials (direction, colour, intensity; shadow fields unused), for scenes that light characters apart from the world (Unity per-layer character lights). `null` lights them with the sun; cast shadows always come from the sun.",
           "name": "toon_light",
           "rust_type": "Option<Sun>"
@@ -22545,6 +23205,12 @@
           "rust_type": "f32"
         },
         {
+          "default": null,
+          "doc": "",
+          "name": "ambient_occlusion_settings",
+          "rust_type": "Option<AmbientOcclusionSettings>"
+        },
+        {
           "default": true,
           "doc": "Temporal anti-aliasing (jittered projection + reprojection).",
           "name": "temporal_aa",
@@ -22552,9 +23218,21 @@
         },
         {
           "default": null,
-          "doc": "Post-tonemap SMAA 1x on the world only. 0 low, 1 medium, 2 high.",
+          "doc": "Include blended world surfaces in the temporal history. Screen UI remains outside the world pass. Disabled for opaque-only pipelines.",
+          "name": "temporal_transparency",
+          "rust_type": "bool"
+        },
+        {
+          "default": null,
+          "doc": "SMAA 1x on the world only. 0 low, 1 medium, 2 high.",
           "name": "smaa",
           "rust_type": "Option<u8>"
+        },
+        {
+          "default": null,
+          "doc": "Filter the linear HDR image before bloom and grading. The default retains post-tonemap SMAA for clients using the display-space pass.",
+          "name": "smaa_before_post",
+          "rust_type": "bool"
         },
         {
           "default": null,
@@ -22624,6 +23302,12 @@
       "doc": "",
       "fields": [
         {
+          "default": null,
+          "doc": "",
+          "name": "filter",
+          "rust_type": "Option<SunFilter>"
+        },
+        {
           "default": [
             -0.4,
             -1.0,
@@ -22648,6 +23332,24 @@
           "doc": "Illuminance (lux-like renderer units).",
           "name": "intensity",
           "rust_type": "f32"
+        },
+        {
+          "default": 0.0,
+          "doc": "Minimum GGX alpha for direct specular lighting from this source. Independent of the shadow-ray disc and the material's IBL roughness.",
+          "name": "direct_min_roughness",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "RGBA channel of this sun's baked visibility on each receiver.",
+          "name": "shadowmask_channel",
+          "rust_type": "Option<u8>"
+        },
+        {
+          "default": null,
+          "doc": "Limit realtime shadow casters to objects without a baked lightmap.",
+          "name": "shadowmask_non_lightmapped_only",
+          "rust_type": "bool"
         },
         {
           "default": true,
@@ -23085,6 +23787,18 @@
           "doc": "World-direction cosine-convolved RGB irradiance polynomial (Y,Z,X order). Per entity, not a new copy of the material or of the skinned mesh.",
           "name": "diffuse_probe",
           "rust_type": "Option<Box<[[f32; 3]; 9]>>"
+        },
+        {
+          "default": null,
+          "doc": "Interpolated baked visibility by RGBA shadowmask channel, in [0, 1]. One is fully visible. Independent of the diffuse probe coefficients.",
+          "name": "probe_occlusion",
+          "rust_type": "Option<[f32; 4]>"
+        },
+        {
+          "default": null,
+          "doc": "Optional object and rendering layer masks. Local lights and receivers must overlap on both masks. Legacy entities participate in every layer.",
+          "name": "light_layers",
+          "rust_type": "Option<[u32; 2]>"
         },
         {
           "default": null,
@@ -23762,6 +24476,12 @@
         },
         {
           "default": null,
+          "doc": "Opacity and specular bindings carry linear radiance and direction. Without a shadowmask, occlusion remains surface AO on the base UV.",
+          "name": "surface_irradiance_atlas",
+          "rust_type": "scale: [f32; 2], offset: [f32; 2], directional: bool, secondary_uv: bool, shadowmask: Option<AtlasShadowMask>"
+        },
+        {
+          "default": null,
           "doc": "Multiply the base by an RGB lightmap in the emissive slot. Secondary UVs are stored in `_AUX.xy`; the sun's shadow blends toward `shadow_color`.",
           "name": "rgb_lightmap",
           "rust_type": "scale: [f32; 2], offset: [f32; 2], shadow_color: [f32; 3]"
@@ -24087,6 +24807,44 @@
           "rust_type": "bool"
         },
         {
+          "default": 1.0,
+          "doc": "Fraction of a local light removed by complete occlusion.",
+          "name": "shadow_strength",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "Optional rendering-layer mask for casters independent of receivers.",
+          "name": "shadow_rendering_mask",
+          "rust_type": "Option<u32>"
+        },
+        {
+          "default": null,
+          "doc": "Override the default virtual eye and clip planes for raster shadows.",
+          "name": "shadow_frustum",
+          "rust_type": "Option<ShadowFrustum>"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "response",
+          "rust_type": "LightResponse"
+        },
+        {
+          "default": 0.0,
+          "doc": "Soften inverse-square attenuation independently of shadow penumbra.",
+          "name": "attenuation_radius",
+          "rust_type": "f32"
+        },
+        {
+          "default": {
+            "kind": "cone"
+          },
+          "doc": "",
+          "name": "projection",
+          "rust_type": "SpotProjection"
+        },
+        {
           "default": true,
           "doc": "Turn the light off without removing it.",
           "name": "enabled",
@@ -24152,6 +24910,12 @@
           "default": null,
           "doc": "Total luminous flux. Point and spot lights use lm / 4π (as UE does, so narrowing a cone does not brighten it); rect lights use lm / π.",
           "name": "lumens",
+          "rust_type": ""
+        },
+        {
+          "default": null,
+          "doc": "Luminance of a one-sided rectangular emitter in cd/m².",
+          "name": "nits",
           "rust_type": ""
         }
       ],
@@ -24231,10 +24995,65 @@
           "doc": "Box-projected (true) or infinitely distant (false) reflections.",
           "name": "parallax",
           "rust_type": "bool"
+        },
+        {
+          "default": null,
+          "doc": "Omit for a centered, axis-aligned capture visible to every layer.",
+          "name": "influence",
+          "rust_type": "Option<ReflectionInfluence>"
         }
       ],
       "name": "ReflectionProbeSpec",
       "used_by": "`EntitySpec.reflection_probe`, `Entity.setReflectionProbe` (ADR 0024/0025)"
+    },
+    {
+      "doc": "Parameters independent of the authored cubemap. Moving the volume or changing its weight does not invalidate a prefiltered source.",
+      "fields": [
+        {
+          "default": null,
+          "doc": "Local to world rotation, XYZW. Capture offset is in world axes.",
+          "name": "rotation",
+          "rust_type": "[f32; 4]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "capture_offset",
+          "rust_type": "[f32; 3]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "blend_positive",
+          "rust_type": "[f32; 3]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "blend_negative",
+          "rust_type": "[f32; 3]"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "rendering_mask",
+          "rust_type": "u32"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "weight",
+          "rust_type": "f32"
+        },
+        {
+          "default": null,
+          "doc": "",
+          "name": "sphere",
+          "rust_type": "bool"
+        }
+      ],
+      "name": "ReflectionInfluence",
+      "used_by": "`ReflectionProbeSpec.influence`"
     },
     {
       "doc": "Dynamic diffuse global illumination volume (ADR 0028): a grid of irradiance probes centred on the entity, refreshed a few per frame by rendering the lit scene around each probe. Each refresh sees the previous result, so bounces accumulate over updates.",
@@ -27520,6 +28339,12 @@
           "doc": "Centered zoom of the old and new subtrees with a byte-domain dissolve.",
           "name": "zoom_fade",
           "rust_type": "outgoing_percent: u32, incoming_percent: u32"
+        },
+        {
+          "default": null,
+          "doc": "A divisible scanline program (wave, mosaic, turn, rotate, ripple, row slide, channel fade, column spin) evaluated into a per-frame integer table over the destination root rectangle.",
+          "name": "scanline",
+          "rust_type": "program: ScanlineProgram"
         }
       ],
       "name": "SubtreeTransitionEffect",
@@ -28102,7 +28927,7 @@
           "default": null,
           "doc": "Copy `rect` of `source` through an affine map of source-surface coordinates (`[a, b, c, d, tx, ty]`: x' = a·x + c·y + tx, y' = b·x + d·y + ty) without skew. `replace` replaces the covered destination region; it requires an axis-aligned result.",
           "name": "transform_copy",
-          "rust_type": "source: u32, destination: u32, rect: [f32; 4], matrix: [f32; 6], replace: bool, clip: Option<[f32; 4]>, opacity: u8"
+          "rust_type": "source: u32, destination: u32, rect: [f32; 4], matrix: [f32; 6], replace: bool, clip: Option<[f32; 4]>, opacity: u8, atop: Option<AtopMode>"
         },
         {
           "default": null,
@@ -28210,6 +29035,12 @@
         },
         {
           "default": null,
+          "doc": "Decode colour in the left half and alpha from the blue channel of the right half of each picture (KiriKiri layerExMovie alpha movies). Geometry is half the encoded width.",
+          "name": "PlaySideAlpha",
+          "rust_type": "id: u32, asset: String, looping: bool, audio: bool, gain: f32"
+        },
+        {
+          "default": null,
           "doc": "",
           "name": "Stop",
           "rust_type": "id: u32"
@@ -28249,6 +29080,12 @@
           "doc": "Restart decoding and present the picture at `position_ms` on the stream's own timeline; a paused resource stays paused there.",
           "name": "Seek",
           "rust_type": "id: u32, position_ms: u64"
+        },
+        {
+          "default": null,
+          "doc": "Change the AVI audio ordinal without moving the presentation clock.",
+          "name": "SelectAudioStream",
+          "rust_type": "id: u32, stream: u32"
         },
         {
           "default": null,
@@ -28353,6 +29190,12 @@
           "default": false,
           "doc": "Top colour/bottom green-channel alpha packed pictures. Disabled by default; applies before publication and survives seek/loop/restart.",
           "name": "packed_alpha",
+          "rust_type": "bool"
+        },
+        {
+          "default": false,
+          "doc": "Left colour/right blue-channel alpha pictures; exclusive with `packed_alpha`.",
+          "name": "side_alpha",
           "rust_type": "bool"
         },
         {
@@ -28927,6 +29770,24 @@
       "fields": [
         {
           "default": null,
+          "doc": "Parallel slats, optionally staggered by position, or interleaved one-pixel combs. Directions are down, up, right, left.",
+          "name": "band_reveal",
+          "rust_type": "direction: u8, width: u16, stagger: bool, sequential: bool, comb: bool"
+        },
+        {
+          "default": null,
+          "doc": "Move either or both scenes along a normalized cardinal vector. Scale and rotation apply at the displaced endpoint. Mosaic sizes and horizontal scanline noise are in logical pixels.",
+          "name": "scene_motion",
+          "rust_type": "incoming: bool, outgoing: bool, direction: [i8; 2], fade: bool, zoom_percent: u16, degrees: i16, mosaic: u8, jitter: u8"
+        },
+        {
+          "default": null,
+          "doc": "Hold the incoming scene with a changing camera offset, overscan in thousandths, or a temporary photographic negative.",
+          "name": "camera_hold",
+          "rust_type": "amplitude: u16, overscan: u16, negative: bool"
+        },
+        {
+          "default": null,
           "doc": "Plain cross-dissolve.",
           "name": "crossfade",
           "rust_type": ""
@@ -28942,6 +29803,12 @@
           "doc": "An integer-clock reveal over an 8-bit grayscale rule. In hard mode a pixel is replaced when its rule is at or below the current phase. Soft mode uses (rule + phase - 256), clamped to a byte, as a /256 blend weight over stored color bytes.",
           "name": "byte_rule",
           "rust_type": "asset: String, invert: bool, soft: bool, numerator: u32, denominator: u32, step_ms: u32"
+        },
+        {
+          "default": null,
+          "doc": "An integer-percent wipe. Dark mask bytes reveal first over a ramp measured in byte levels. RGB mode truncates each source contribution independently. Blue mode uses one weight, truncates after summing and updates alternate rows on successive ticks.",
+          "name": "percent_rule",
+          "rust_type": "asset: String, feather: i16, per_channel: bool"
         },
         {
           "default": null,
@@ -29065,6 +29932,12 @@
     {
       "doc": "",
       "fields": [
+        {
+          "default": null,
+          "doc": "Image content in the widget box, clipped along with the control.",
+          "name": "bitmap",
+          "rust_type": "Option<menu::MenuBitmap>"
+        },
         {
           "default": [],
           "doc": "Optional retained key events. Only the topmost eligible binding widget receives them, within the current modal subtree and client owner.",
@@ -29244,6 +30117,12 @@
           "default": false,
           "doc": "Display committed text without accepting edits.",
           "name": "read_only",
+          "rust_type": "bool"
+        },
+        {
+          "default": false,
+          "doc": "Paint one bullet per grapheme and keep the original edit buffer.",
+          "name": "password",
           "rust_type": "bool"
         },
         {
@@ -30366,9 +31245,27 @@
         },
         {
           "default": null,
+          "doc": "Replace the words of existing constant blocks of a program draw, by index into its `uniforms`. Each block keeps its binding and size; per-frame constants change without resending the whole program.",
+          "name": "set_program_uniforms",
+          "rust_type": "id: u32, blocks: Vec<(u32, Vec<u32>)>"
+        },
+        {
+          "default": null,
+          "doc": "Set (or remove) data that program draws of this client read through [`crate::program::SharedData`]. A block keeps its size while it exists.",
+          "name": "set_program_block",
+          "rust_type": "block: u32, words: Option<std::sync::Arc<Vec<u32>>>"
+        },
+        {
+          "default": null,
           "doc": "",
           "name": "set_diffuse_probe",
           "rust_type": "id: u32, probe: Option<Box<[[f32; 3]; 9]>>"
+        },
+        {
+          "default": null,
+          "doc": "Update or clear the receiver's baked visibility without replacing its mesh.",
+          "name": "set_probe_occlusion",
+          "rust_type": "id: u32, occlusion: Option<[f32; 4]>"
         },
         {
           "default": null,
@@ -30736,7 +31633,7 @@
           "default": null,
           "doc": "Open a modal message dialog; its choice arrives as `dialog_result`.",
           "name": "open_dialog",
-          "rust_type": "dialog: dialog::DialogSpec"
+          "rust_type": "dialog: dialog::DialogSpec, help: Option<u32>"
         },
         {
           "default": null,
@@ -30845,6 +31742,12 @@
           "doc": "",
           "name": "set_title",
           "rust_type": "text: String"
+        },
+        {
+          "default": null,
+          "doc": "Request platform presentation for an owned modal root. Removing the root ends the request without destroying the game window.",
+          "name": "show_panel_window",
+          "rust_type": "id: u32, title: String"
         },
         {
           "default": null,
@@ -30963,6 +31866,12 @@
         {
           "default": null,
           "doc": "",
+          "name": "set_bitmap",
+          "rust_type": "id: u32, bitmap: Option<menu::MenuBitmap>"
+        },
+        {
+          "default": null,
+          "doc": "",
           "name": "set_text",
           "rust_type": "id: u32, text: String, font: Option<String>"
         },
@@ -31062,6 +31971,12 @@
           "doc": "Display text without native platform mnemonics.",
           "name": "label",
           "rust_type": "String"
+        },
+        {
+          "default": null,
+          "doc": "Optional client asset or 14 by 14 RGBA menu preview.",
+          "name": "bitmap",
+          "rust_type": "Option<MenuBitmap>"
         },
         {
           "default": true,
@@ -31906,7 +32821,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "34ad7e6f29287421",
+  "fingerprint": "7cb2c3503c90d077",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

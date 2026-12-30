@@ -1,12 +1,14 @@
 # Silky MES
 
-Mode: `adopt`. The single supported profile is `kimaten-patch-title`.
-Select the supported local installation with `crysirror play PATH/kimaten_patch.exe`.
+Mode: `adopt`. Reviewed profiles are `kimaten-patch-title` and [`fuyukuru-101`](FUYUKURU.md).
+Use `crysirror play PATH/kimaten_patch.exe` for Kimagure Temptation.
+For Fuyukuru, pass the selected Japanese executable
+as described in the [1.01 installation guide](FUYUKURU.md).
 The executable is read as data. Detection checks the digest and startup marker,
 respects explicit executable selection and mounts each required ARC separately.
 Unsupported revisions fail visibly. No installed game is included.
 
-## Implemented profile
+## Kimaten profile
 
 Title, opening, settings, slots, portrait viewer, CG gallery and authored scene recall.
 After the opening, the bounded MES interpreter runs the first investigation,

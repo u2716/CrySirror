@@ -25,7 +25,7 @@ validation reports when reviewing later implementation changes.
 | crysirror-runtime | Schema-2 data, capability VFS/assets, factories, scheduler, snapshots |
 | crysirror-image | Shared safe CPU surfaces, content/extension decoder registry, scoped dependency/key contexts and bitmap operations; explicit native pixel-math profiles |
 | crysirror-resource | CPU archive/file/audio contracts, bounded decode tasks and streams, transform/key/companion capabilities, WAVE containers and VFS mounts |
-| crysirror-formats-arc | GPL Rust format plugins, linked by the desktop; pinned arc_unpacker inventory and variants are recorded in the resource support ledgers; explicit partial-format ledger (ADR 0065) |
+| crysirror-formats-arc | GPL Rust format plugins linked by the desktop. ADR 0065 covers supported variants and remaining limits. |
 | crysirror-physics | Persistent Rapier 3D CPU backend; rigid bodies, CCD, joints, queries, event queues and scoped handles (ADR 0045) |
 | crysirror-wgpu | GPU uploads, clipped/blended 2D/text, extracted dynamic 3D and readback |
 | crysirror-gamepad | Shared controller event types and optional asynchronous desktop discovery, mapping and hotplug |

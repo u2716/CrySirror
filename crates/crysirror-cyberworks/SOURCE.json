@@ -1,0 +1,16 @@
+{
+  "profile": "cyberworks-win32-m-2018",
+  "program": "Tngg.exe",
+  "release": "Grand Guignol no Yoru (2018)",
+  "sha256": "073b1523a9e2f8e1345d7befa97b3ffd7c987ddac5a38dd63a4d1ea5a8ea4d98",
+  "dispatch": "414960 (record kind), 45F3E0 (M#), 458940 (M$)",
+  "additional_profiles": [
+    {
+      "profile": "cyberworks-win32-m-2005",
+      "program": "tyou.exe",
+      "release": "Chou no Yume (2005)",
+      "sha256": "431098175eb558f7108b70228725cba8b666df0d7935774c382a7f22254c7a55",
+      "dispatch": "4013D0 (record kind), 431780 (M#), 43FFB0 (M$)"
+    }
+  ]
+}

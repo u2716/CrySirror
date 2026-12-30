@@ -10,7 +10,7 @@ Original N2System slots are five NPF files per slot (`script`, `frames`, `bklg`,
 `sub_44DC20` copy process-memory structures verbatim, including host pointer
 values and per-object heap layouts. Those bytes cannot be reproduced or
 validated by this adopted VM, and the adopter must not serialize process memory
-or pointers (ADR 0099, native-save skill).
+or pointers ([ADR 0099](0099-staged-original-save-restore.md)).
 
 `Save(0)` (common variables, NPSF encoding and read history) remains native-
 compatible and unchanged. Only slots 1..9999 are affected.

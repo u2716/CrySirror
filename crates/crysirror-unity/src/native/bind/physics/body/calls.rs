@@ -23,6 +23,8 @@ fn original(
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     install_mass(vm, e);
+    super::events::install(vm, e);
+    super::joints::install(vm, e);
     props::table(
         vm,
         e,
@@ -124,6 +126,14 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     install_bounds_and_explosions(vm, e);
     simulation::install(vm, e);
     for (get, set, oldget, oldset, angular) in [
+        // Renamed by Unity 6.
+        (
+            "get_linearVelocity_Injected",
+            "set_linearVelocity_Injected",
+            "INTERNAL_get_linearVelocity",
+            "INTERNAL_set_linearVelocity",
+            false,
+        ),
         (
             "get_velocity_Injected",
             "set_velocity_Injected",
@@ -342,6 +352,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         });
     }
+    super::articulation::install(vm, e);
+    super::commands::install(vm, e);
 }
 
 /// Mass distribution: script-set centre of mass and inertia replace the
@@ -368,7 +380,7 @@ fn install_mass(vm: &mut Runtime, e: &Shared) {
         let r = access(e, vm, id, |w, b, _| w.local_mass(b.handle).map_err(anyhow_err))?.inertia_rotation;
         props::update_fields(e, id, |f| {
             props::set_field(f, "m_InertiaTensor", floats(&i.to_array()));
-            if props::field(f, "m_InertiaRotation").is_none() {
+            if f.bool("m_ImplicitTensor") != Some(false) || props::field(f, "m_InertiaRotation").is_none() {
                 props::set_field(f, "m_InertiaRotation", floats(&r.to_array()));
             }
             props::set_field(f, "m_ImplicitTensor", M::Bool(false));
@@ -381,7 +393,7 @@ fn install_mass(vm: &mut Runtime, e: &Shared) {
         let i = access(e, vm, id, |w, b, _| w.local_mass(b.handle).map_err(anyhow_err))?.inertia;
         props::update_fields(e, id, |f| {
             props::set_field(f, "m_InertiaRotation", floats(&r.to_array()));
-            if props::field(f, "m_InertiaTensor").is_none() {
+            if f.bool("m_ImplicitTensor") != Some(false) || props::field(f, "m_InertiaTensor").is_none() {
                 props::set_field(f, "m_InertiaTensor", floats(&i.to_array()));
             }
             props::set_field(f, "m_ImplicitTensor", M::Bool(false));

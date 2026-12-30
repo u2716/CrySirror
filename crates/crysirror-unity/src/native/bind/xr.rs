@@ -13,7 +13,13 @@
 //! nothing. Device lists, node states and feature queries are empty or
 //! false, and bone, hand and eye queries fail because no device data exists.
 //!
-//! The 2018 input subsystem is discoverable after a test provider registers a node.
+//! The named SDK list comes from BuildSettings. A VRTestMock registration
+//! exposes input poses and the input subsystem under the descriptor registry
+//! ABI. A display, output channels and compositor timing require a provider.
+mod devices;
+mod origin;
+pub(crate) mod output;
+mod settings;
 mod subsystems;
 mod subsystems_2019;
 mod tracking;
@@ -23,13 +29,6 @@ use crate::native::math::boolean;
 use crate::native::{Engine, R, Shared, host};
 use crysirror_dotnet::clr::{Runtime, Value};
 use glam::{Quat, Vec3};
-
-fn empty_list(vm: &mut Runtime, list: &Value) -> R<()> {
-    if let Value::Object(l) = list {
-        vm.list_assign(*l, Vec::new())?;
-    }
-    Ok(())
-}
 
 fn singleton_node(e: &Engine, node: i32, what: &str) -> bool {
     if node > 5 {
@@ -42,6 +41,24 @@ fn singleton_node(e: &Engine, node: i32, what: &str) -> bool {
 }
 
 pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
+    settings::install(vm, e);
+    let native_timing = vm.assemblies().any(|(id, asm)| {
+        asm.name.starts_with("UnityEngine")
+            && !super::native_entries(vm, id, "UnityEngine.VR.VRStats", "get_gpuTimeLastFrame", 0).is_empty()
+    });
+    if native_timing {
+        // VRStats in 5.4 at 6fd840 returns zero when the timing
+        // provider is missing. Do not report the desktop frame time.
+        on(
+            vm,
+            e,
+            "UnityEngine.VR.VRStats",
+            &["get_gpuTimeLastFrame"],
+            0,
+            true,
+            |_, _, _| Ok(Some(Value::F32(0.0))),
+        );
+    }
     // ---- XRSettings ----
     const S: &str = "UnityEngine.XR.XRSettings";
     on(vm, e, S, &["get_enabled", "get_isDeviceActive", "get_showDeviceView", "get_useOcclusionMesh"], 0, true, |_, _, _| Ok(boolean(false)));
@@ -49,11 +66,9 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, S, &["get_eyeTextureResolutionScale", "get_renderViewportScaleInternal", "get_occlusionMaskScale", "get_renderScale"], 0, true, |_, _, _| Ok(Some(Value::F32(0.0))));
     on(vm, e, S, &[
         "set_enabled", "set_eyeTextureResolutionScale", "set_renderViewportScaleInternal", "set_occlusionMaskScale", "set_renderScale",
-        "set_showDeviceView", "set_useOcclusionMesh", "set_gameViewRenderMode", "LoadDeviceByName",
+        "set_showDeviceView", "set_useOcclusionMesh", "set_gameViewRenderMode",
     ], 1, true, |_, _, _| Ok(None));
     on(vm, e, S, &["get_loadedDeviceName"], 0, true, |e, vm, _| e.string(vm, ""));
-    // Non-VR builds list no supported devices.
-    on(vm, e, S, &["get_supportedDevices"], 0, true, |_, vm, _| Ok(Some(crate::player_bindings::string_array(vm, std::iter::empty())?)));
     // The eye texture descriptor output is left as passed.
     on(vm, e, S, &["get_eyeTextureDesc_Injected", "INTERNAL_get_eyeTextureDesc"], 1, true, |_, _, _| Ok(None));
 
@@ -63,8 +78,8 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, D, &["get_family", "get_model"], 0, true, |e, vm, _| e.string(vm, ""));
     on(vm, e, D, &["get_refreshRate"], 0, true, |_, _, _| Ok(Some(Value::F32(0.0))));
     on(vm, e, D, &["get_fovZoomFactor"], 0, true, |_, _, _| Ok(Some(Value::F32(1.0))));
-    on(vm, e, D, &["set_fovZoomFactor", "SetTrackingSpaceType"], 1, true, |_, _, _| Ok(None));
-    on(vm, e, D, &["get_trackingOriginMode"], 0, true, |_, _, _| Ok(Some(Value::I32(2))));
+    on(vm, e, D, &["set_fovZoomFactor"], 1, true, |_, _, _| Ok(None));
+    origin::install(vm, e);
     on(vm, e, D, &["get_userPresence"], 0, true, |_, _, _| Ok(Some(Value::I32(-1))));
     on(vm, e, D, &["GetTrackingSpaceType"], 0, true, |_, _, _| Ok(Some(Value::I32(0))));
     on(vm, e, D, &["GetNativePtr"], 0, true, |_, _, _| Ok(Some(Value::NativeInt(0))));
@@ -73,17 +88,13 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
     on(vm, e, D, &["DisableAutoXRCameraTracking", "DisableAutoXRCameraTrackingInternal"], 2, true, |_, _, _| Ok(None));
 
     // ---- Boundary and stats ----
-    const B: &str = "UnityEngine.Experimental.XR.Boundary";
-    on(vm, e, B, &["get_configured", "get_visible"], 0, true, |_, _, _| Ok(boolean(false)));
-    on(vm, e, B, &["set_visible"], 1, true, |_, _, _| Ok(None));
-    on(vm, e, B, &["TryGetDimensionsInternal"], 2, true, |_, _, _| Ok(boolean(false)));
-    on(vm, e, B, &["TryGetGeometryInternal", "TryGetGeometryScriptingInternal"], 2, true, |_, vm, a| { empty_list(vm, &a[0])?; Ok(boolean(false)) });
+    output::boundary(vm, e);
     for owner in ["UnityEngine.XR.XRStats", "UnityEngine.XR.Provider.XRStats"] {
         on(vm, e, owner, &["TryGetDroppedFrameCount", "TryGetFramePresentCount", "TryGetGPUTimeLastFrame"], 1, true, |_, _, _| Ok(boolean(false)));
     }
 
     tracking::install(vm, e);
-    subsystems::install(vm,e);
+    subsystems::install(vm, e);
     subsystems_2019::install(vm, e);
     // CCB280: a live anchor reads its located flag, which only the
     // holographic tracker sets; this player has none.
@@ -92,23 +103,15 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(boolean(false))
     });
 
-
-    // ---- InputDevices: the device list is empty ----
+    devices::install(vm, e);
     const I: &str = "UnityEngine.XR.InputDevices";
-    on(vm, e, I, &["GetDevices_Internal"], 1, true, |_, vm, a| { empty_list(vm, &a[0])?; Ok(None) });
-    on(vm, e, I, &["IsDeviceValid"], 1, true, |_, _, _| Ok(boolean(false)));
-    on(vm, e, I, &["GetDeviceName", "GetDeviceManufacturer", "GetDeviceSerialNumber"], 1, true, |_, _, _| Ok(Some(Value::Null)));
-    on(vm, e, I, &["GetDeviceCharacteristics", "GetDeviceRole"], 1, true, |_, _, _| Ok(Some(Value::I32(0))));
-    on(vm, e, I, &["StopHaptics"], 1, true, |_, _, _| Ok(None));
-    on(vm, e, I, &["SendHapticImpulse"], 4, true, |_, _, _| Ok(boolean(false)));
-    on(vm, e, I, &["SendHapticBuffer"], 3, true, |_, _, _| Ok(boolean(false)));
-    on(vm, e, I, &["TryGetHapticCapabilities"], 2, true, |_, _, _| Ok(boolean(false)));
-    on(vm, e, I, &["TryGetFeatureUsages"], 2, true, |_, vm, a| { empty_list(vm, &a[1])?; Ok(boolean(false)) });
-    for kind in ["bool", "UInt32", "float", "Vector2f", "Vector3f", "Quaternionf", "Custom", "XRHand", "XRBone", "XREyes", "InputTrackingState"] {
-        let now: &'static str = Box::leak(format!("TryGetFeatureValue_{kind}").into_boxed_str());
-        let at: &'static str = Box::leak(format!("TryGetFeatureValueAtTime_{kind}").into_boxed_str());
-        on(vm, e, I, &[now], 3, true, |_, _, _| Ok(boolean(false)));
-        on(vm, e, I, &[at], 4, true, |_, _, _| Ok(boolean(false)));
+    // VRTestMock has no manufacturer or serial number.
+    on(vm, e, I, &["GetDeviceManufacturer", "GetDeviceSerialNumber"], 1, true, |_, _, _| Ok(Some(Value::Null)));
+    for kind in ["float", "Vector2f", "Custom", "XRHand", "XRBone", "XREyes"] {
+        on(vm, e, I, &[&format!("TryGetFeatureValue_{kind}")], 3, true, |_, _, _| Ok(boolean(false)));
+        if matches!(kind, "float" | "Vector2f") {
+            on(vm, e, I, &[&format!("TryGetFeatureValueAtTime_{kind}")], 4, true, |_, _, _| Ok(boolean(false)));
+        }
     }
     // Bone, hand and eye data come only from devices.
     for (owner, names, arity) in [

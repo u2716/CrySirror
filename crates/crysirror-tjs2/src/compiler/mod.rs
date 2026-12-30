@@ -860,6 +860,47 @@ mod tests {
     }
 
     #[test]
+    fn regexp_class_angles_are_literal_but_word_boundaries_still_work() {
+        assert_eq!(
+            execute_source(
+                "regexp_class_angles.tjs",
+                r#"
+                var re = /[\/\\\:\?\*\<\>\| ]/g;
+                var clean = "a<b>c/d\\e:f?g*h|i j".replace(re, "");
+                var word = /\<([ab]+)\>[\<\>]/i;
+                return clean + ":" + word.match("cab< BA>")[1] + ":" +
+                    "a<b>".replace(/[\<\>]/, "$1");
+                "#,
+            )
+            .expect("execute"),
+            Variant::String("abcdefghij:BA:a$1b>".into())
+        );
+        let error = execute_source("bad_class.tjs", r#"return /[\<\q]/.test("a");"#)
+            .expect_err("unrelated invalid escapes still fail");
+        assert!(error.message.contains("RegExp compile failed"));
+    }
+
+    #[test]
+    fn regexp_class_angles_keep_escaped_brackets_and_the_script_pattern() {
+        assert_eq!(
+            execute_source(
+                "regexp_class_literal.tjs",
+                r#"
+                var re = new RegExp();
+                var pattern = "[]\\<\\>\\\\]+";
+                re._compile("//g/" + pattern);
+                if (re.pattern != pattern) throw "pattern changed";
+                var clean = "]a<b>c\\d".replace(re, "");
+                var marker = /\[\<x\>[\]\<]/;
+                return clean + ":" + marker.test("[x]") + ":" + marker.test("[x<");
+                "#,
+            )
+            .expect("execute"),
+            Variant::String("abcd:1:1".into())
+        );
+    }
+
+    #[test]
     fn regexp_values_report_regexp_class_identity() {
         assert_eq!(
             execute_source(

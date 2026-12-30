@@ -12,6 +12,11 @@ shared runtime and the unchanged shared renderer on
 [`crysirror-wgpu-gxm`](../../crates/crysirror-wgpu-gxm/README.md), the GXM
 driver under the wgpu custom backend.
 
+Before running Cargo in `player/`, prepare the shared newlib SQLite dependencies
+with `python3 ../../console-sqlite/prepare.py target/console-sqlite`. Repeat after
+cleaning the target directory. The shared pager supplies file access. The console
+builds use heap-backed arenas and private journals without a host shared WAL.
+
 The player reserves a 300 MiB newlib heap (`_newlib_heap_size_user`).
 The rest of user memory backs GPU buffers, staging and the textures
 that do not fit CDRAM. Allocation failures are written allocation-free to

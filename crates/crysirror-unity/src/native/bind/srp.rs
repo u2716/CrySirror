@@ -2,8 +2,14 @@
 //! 2018.2 experimental scriptable pipeline. A render-loop epoch owns culls,
 //! mutable light maps, attachments and the submitted camera draw order.
 mod context;
+pub(crate) mod light_filter;
+#[cfg(test)]
+mod request_tests;
 mod modern;
+mod prepare;
+pub(crate) mod memory;
 mod shadows;
+pub(super) mod targets;
 pub(crate) mod legacy2017;
 use super::{
     auto, camera, commandbuffer, compute,
@@ -30,20 +36,41 @@ const MAN_2019: &str = "UnityEngine.Rendering.RenderPipelineManager";
 pub(crate) struct Pipeline {
     epoch: isize,
     pub(crate) active: bool,
+    /// The managed loop still owns camera callbacks. Only screen geometry
+    /// may use the shared material renderer when HDRP cannot initialize.
+    pub(crate) hd_material_view: bool,
+    pub(crate) hd_perfect_lens: bool,
+    /// HDRP 10's ordered AfterPostProcess registrations. Only admitted
+    /// component types can participate in the material-view fallback.
+    pub(crate) hd_after_post: Vec<String>,
+    pub(crate) hd_post: HdPostSettings,
+    pub(crate) hd_light_layers: HdLightLayers,
     running: bool,
     serial: isize,
-    shadow: Option<(isize, usize, Mat4, Vec4)>,
+    shadow: Option<(isize, usize, shadows::Split)>,
     culls: BTreeMap<isize, Cull>,
     draws: context::Commands,
     pub(crate) submitted: context::Commands,
     pass: Option<context::Pass>,
+    output: targets::Output,
+    region: graphics::offscreen::RasterRegion,
+    /// The render pass a command buffer has open.
+    native_pass: Option<targets::NativePass>,
+    temporaries: std::collections::HashMap<String, targets::Temporary>,
     stereo: Option<i32>,
     camera: Option<i32>,
     cameras_2019: Vec<i32>,
+    /// The camera `Camera.Render` runs the pipeline for.
+    alone: Option<i32>,
     legacy2017: legacy2017::Results,
     pending_2019: Vec<context::Queued2019>,
+    /// `RendererList`s of this render loop, by index.
+    lists: Vec<modern::RendererList>,
+    preparation_pool: Option<crysirror_tasks::TaskPool>,
     /// Guest rows of 2019 culls, released when the render loop returns.
     native_2019: Vec<usize>,
+    #[cfg(feature = "il2cpp-guest")]
+    guest_rows: Vec<u64>,
 }
 struct Cull {
     camera: i32,
@@ -51,7 +78,7 @@ struct Cull {
     origin: Vec3,
     far: f32,
     lights: Vec<Light>,
-    objects: Vec<Item>,
+    objects: std::sync::Arc<[Item]>,
     map: Vec<i32>,
     probes: Vec<Probe>,
     probe_map: Vec<i32>,
@@ -70,6 +97,7 @@ struct Light {
     range: f32,
     angle: f32,
     near: f32,
+    shadow_projection: Option<Mat4>,
     mask: u32,
 }
 struct Item {
@@ -112,6 +140,10 @@ impl Cull {
     }
 }
 impl Pipeline {
+    pub(super) fn has_pending_commands(&self) -> bool {
+        self.running && !self.pending_2019.is_empty()
+    }
+
     fn get(&self, id: isize) -> R<&Cull> {
         self.culls
             .get(&id)
@@ -126,35 +158,534 @@ impl Pipeline {
         Ok(self.serial)
     }
 }
+fn release(version: &str) -> (u32, u32) {
+    let mut parts = version.split('.').map(|n| n.parse().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+/// 2019.1 moved the pipeline types out of `Experimental`.
+fn modern(version: &str) -> bool {
+    release(version).0 >= 2019
+}
+/// The experimental types of the 2018 line.
+fn experimental(version: &str) -> bool {
+    release(version).0 == 2018
+}
+// Up to 2019.2 the native loop passes a Camera array to
+// DoRenderLoop_Internal. 2018.4 and 2019.3 made the manager pull the
+// cameras through its context.
+fn pulls_cameras(version: &str) -> bool {
+    let release = release(version);
+    release == (2018, 4) || release >= (2019, 3)
+}
+
+/// The pipeline asset in force: the quality level's own, else the default.
+fn configured(e: &Engine) -> R<Option<(crate::PPtr, Option<usize>)>> {
+    for (owner, name) in [("UnityEngine.QualitySettings", "customRenderPipeline"), ("UnityEngine.Rendering.GraphicsSettings", "m_CustomRenderPipeline")] {
+        let (f, file) = auto::static_fields(e, owner)?;
+        if let Some(p) = f.pptr(name).filter(|p| !p.is_null()) {
+            return Ok(Some((p, file)));
+        }
+    }
+    Ok(None)
+}
+
+fn install_settings(vm: &mut Runtime, e: &Shared) {
+    on(vm, e, "UnityEngine.Camera", &["SubmitRenderRequestsInternal"], 1, false, |e, vm, a| {
+        let camera = e.world()?.id(&a[0])?;
+        if a[1].is_null() {
+            return Err(host("null camera render request"));
+        }
+        render_single(e, vm, camera, Some(a[1].clone()))?;
+        Ok(None)
+    });
+    on(vm, e, "UnityEngine.Rendering.GraphicsSettings", &["get_INTERNAL_currentRenderPipeline"], 0, true, |e, vm, _| {
+        Ok(Some(match configured(e)? {
+            Some((p, file)) => props::resolve_pointer(e, vm, file, Some(p))?,
+            None => Value::Null,
+        }))
+    });
+}
+
 pub(crate) fn run(e: &Engine, vm: &mut Runtime) -> R<()> {
-    let modern = e.unity_version == "2019.4.9f1";
-    if !modern && !e.unity_version.starts_with("2018.2.") {
+    let modern = modern(&e.unity_version);
+    let legacy56 = camera::sorting_2017::active(e) && e.unity_version.starts_with("5.6.");
+    if !modern && !legacy56 && !experimental(&e.unity_version) {
         return Ok(());
     }
-    let (f, file) = auto::static_fields(e, "UnityEngine.Rendering.GraphicsSettings")?;
-    let ptr = f.pptr("m_CustomRenderPipeline").filter(|p| !p.is_null());
-    if ptr.is_none() {
+    let Some((ptr, file)) = configured(e)? else {
         let mut g = e.gfx()?;
         if g.srp.active {
             g.srp.active = false;
+            g.srp.hd_material_view = false;
+            g.srp.hd_after_post.clear();
+            g.srp.hd_post = HdPostSettings::default();
             g.srp.submitted = Default::default();
             g.srp.culls.clear();
+            if legacy56 {
+                drop(g);
+                let module=e.managed_type(vm,MAN)?.assembly;
+                vm.invoke_static(module,MAN,"CleanupRenderPipeline",&[])?;
+            }
         }
         return Ok(());
-    }
-    let pipe = props::resolve_pointer(e, vm, file, ptr)?;
+    };
+    let pipe = props::resolve_pointer(e, vm, file, Some(ptr))?;
     if pipe.is_null() {
         return Err(host("unresolved custom render pipeline"));
     }
-    invoke_pipeline(e, vm, pipe, camera::cameras(e)?, modern)
+    if legacy56 {
+        return legacy2017::run_automatic(e,vm,pipe);
+    }
+    let ty = vm.runtime_type(&pipe)?;
+    let name = vm.type_name(&ty)?;
+    let perfect_lens = name == HD_ASSET && vm.get_field(pipe.as_object()?, "m_LensAttenuation")
+        .and_then(|v| v.as_i32()).is_ok_and(|mode| mode == 1);
+    let (after_post, hd_post, light_layers) = if name == HD_ASSET {
+        let asset = pipe.as_object()?;
+        let post = HdPostSettings::read(vm, asset, ty.assembly);
+        (after_post_types(vm, asset)?, post, HdLightLayers::read(vm, asset, post))
+    } else {
+        Default::default()
+    };
+    let serial = e.gfx()?.srp.serial;
+    invoke_pipeline(e, vm, pipe, camera::cameras(e)?, modern)?;
+    let mut g = e.gfx()?;
+    let p = &mut g.srp;
+    p.hd_after_post = after_post;
+    p.hd_post = hd_post;
+    p.hd_perfect_lens = perfect_lens;
+    p.hd_light_layers = light_layers;
+    p.hd_material_view = needs_hd_material_view(&name, compute::GENERAL_COMPUTE, serial, p);
+    Ok(())
+}
+
+fn after_post_types(vm: &mut Runtime, asset: crysirror_dotnet::clr::ObjectRef) -> R<Vec<String>> {
+    let Ok(list) = vm.get_field(asset, "afterPostProcessCustomPostProcesses") else {
+        // Different generations store these registrations in global settings.
+        return Ok(Vec::new());
+    };
+    if list.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in vm.list_values(list.as_object()?)? {
+        if entry.is_null() { continue; }
+        let registered = vm.get_string(entry.as_object()?)?;
+        let ty = registered.split(',').next().unwrap_or_default().trim();
+        if !ty.is_empty() {
+            names.push(ty.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+const HD_ASSET: &str = "UnityEngine.Rendering.HighDefinition.HDRenderPipelineAsset";
+
+// HDRP's FrameSettings.aggregate applies a camera override mask to a
+// BitArray128. Keep a missing word unknown, never zero out all of its bits.
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameWords([Option<i64>; 2]);
+
+impl FrameWords {
+    fn read(vm: &Runtime, settings: &Value, field: &str) -> Option<Self> {
+        let bits = super::extras::get_field(vm, settings, field).ok()?;
+        Some(Self(["data1", "data2"].map(|name|
+            super::extras::get_field(vm, &bits, name).ok()?.as_i64().ok())))
+    }
+
+    fn flag(self, index: Option<u8>) -> Option<bool> {
+        let bit = index?;
+        let word = self.0.get(usize::from(bit / 64)).copied().flatten()?;
+        Some(word & (1i64 << (bit % 64)) != 0)
+    }
+
+    fn enabled(self, index: Option<u8>) -> bool {
+        self.flag(index).unwrap_or(true)
+    }
+
+    fn apply(&mut self, mask: Self, values: Self) {
+        for i in 0..2 {
+            if let (Some(base), Some(m), Some(v)) = (self.0[i], mask.0[i], values.0[i]) {
+                self.0[i] = Some((base & !m) | (v & m));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HdPostLayout {
+    post: Option<u8>,
+    custom: Option<u8>,
+    exposure: Option<u8>,
+    occlusion: Option<u8>,
+    antialiasing: Option<u8>,
+    bloom: Option<u8>,
+    vignette: Option<u8>,
+    grading: Option<u8>,
+    tone: Option<u8>,
+    light_layers: Option<u8>,
+}
+
+impl HdPostLayout {
+    // Fixture only. Runtime bit positions come exclusively from literal values.
+    #[cfg(test)]
+    const HDRP10: Self = Self {
+        post: Some(15), custom: Some(39), exposure: Some(32), occlusion: Some(24),
+        antialiasing: Some(91), bloom: Some(84), vignette: Some(87),
+        grading: Some(88), tone: Some(93), light_layers: Some(30),
+    };
+
+    fn read(vm: &Runtime, assembly: usize) -> Option<Self> {
+        Self::from_assembly(vm.assembly(assembly).ok()?)
+    }
+
+    fn from_assembly(asm: &crysirror_dotnet::clr::Assembly) -> Option<Self> {
+        use crysirror_dotnet::clr::metadata::Constant;
+        let token = asm.type_def_by_name("UnityEngine.Rendering.HighDefinition.FrameSettingsField")?;
+        let fields = &asm.type_def(token).ok()?.fields;
+        let mut layout = Self::default();
+        for &token in fields {
+            let field = asm.field(token).ok()?;
+            if field.flags & 0x50 != 0x50 { continue; }
+            let Some(constant) = &field.constant else { continue };
+            let bit = match constant {
+                Constant::I4(n) => u8::try_from(*n).ok(),
+                Constant::U4(n) => u8::try_from(*n).ok(),
+                _ => None,
+            }.filter(|&n| n < 128);
+            match field.name.as_str() {
+                "Postprocess" => layout.post = bit,
+                "CustomPostProcess" => layout.custom = bit,
+                "ExposureControl" => layout.exposure = bit,
+                "SSAO" => layout.occlusion = bit,
+                "Antialiasing" => layout.antialiasing = bit,
+                "Bloom" => layout.bloom = bit,
+                "Vignette" => layout.vignette = bit,
+                "ColorGrading" => layout.grading = bit,
+                "Tonemapping" => layout.tone = bit,
+                "LightLayers" => layout.light_layers = bit,
+                _ => {}
+            }
+        }
+        Some(layout)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HdPostSettings {
+    bits: FrameWords,
+    layout: HdPostLayout,
+}
+
+impl HdPostSettings {
+    fn read(vm: &mut Runtime, asset: crysirror_dotnet::clr::ObjectRef, assembly: usize) -> Self {
+        let bits = vm.get_field(asset, "m_RenderingPathDefaultCameraFrameSettings").ok()
+            .and_then(|s| FrameWords::read(vm, &s, "bitDatas")).unwrap_or_default();
+        Self { bits, layout: HdPostLayout::read(vm, assembly).unwrap_or_default() }
+    }
+
+    fn resolve(mut self, overrides: Option<(FrameWords, FrameWords)>) -> Self {
+        if let Some((mask, values)) = overrides {
+            self.bits.apply(mask, values);
+        }
+        self
+    }
+
+    pub(crate) fn camera(self, vm: &mut Runtime, data: crysirror_dotnet::clr::ObjectRef) -> Self {
+        let custom = vm.get_field(data, "customRenderingSettings")
+            .and_then(|v| v.as_i32()).is_ok_and(|v| v != 0);
+        if !custom {
+            return self;
+        }
+        let mask = vm.get_field(data, "renderingPathCustomFrameSettingsOverrideMask").ok()
+            .and_then(|s| FrameWords::read(vm, &s, "mask"));
+        let values = vm.get_field(data, "m_RenderingPathCustomFrameSettings").ok()
+            .and_then(|s| FrameWords::read(vm, &s, "bitDatas"));
+        self.resolve(mask.zip(values))
+    }
+
+    pub(crate) fn enabled(self) -> bool { self.bits.enabled(self.layout.post) }
+    pub(crate) fn custom(self) -> bool { self.enabled() && self.bits.enabled(self.layout.custom) }
+    pub(crate) fn antialiasing(self) -> bool { self.enabled() && self.bits.enabled(self.layout.antialiasing) }
+    pub(crate) fn bloom(self) -> bool { self.enabled() && self.bits.enabled(self.layout.bloom) }
+    pub(crate) fn vignette(self) -> bool { self.enabled() && self.bits.enabled(self.layout.vignette) }
+    pub(crate) fn grading(self) -> bool { self.enabled() && self.bits.enabled(self.layout.grading) }
+    pub(crate) fn tone(self) -> bool { self.enabled() && self.bits.enabled(self.layout.tone) }
+
+    // Camera exposure and ambient occlusion precede the post-processing branch.
+    pub(crate) fn exposure(self) -> bool { self.bits.enabled(self.layout.exposure) }
+    pub(crate) fn occlusion(self) -> bool { self.bits.enabled(self.layout.occlusion) }
+
+    #[cfg(test)]
+    pub(crate) fn hdrp10(low: i64, high: i64) -> Self {
+        Self { bits: FrameWords([Some(low), Some(high)]), layout: HdPostLayout::HDRP10 }
+    }
+}
+
+#[test]
+fn hd_post_uses_only_declared_literals_even_for_familiar_field_order() {
+    use crysirror_dotnet::clr::{Assembly, metadata::{Constant, FieldDef, TypeDef, TypeSig}};
+    let mut asm = Assembly::metadata_only("Pipeline");
+    let owner = 0x0200_0002;
+    for i in 0..84 {
+        let name = match i {
+            0 => "value__", 24 => "Postprocess", 25 => "CustomPostProcess",
+            30 => "Bloom", 33 => "Vignette", 34 => "ColorGrading",
+            35 => "Tonemapping", 38 => "Antialiasing", 39 => "AfterPostprocess",
+            54 => "SSAO", 64 => "LightLayers", 65 => "ExposureControl", 83 => "ProbeVolume",
+            _ => "",
+        };
+        asm.fields.push(FieldDef {
+            token: 0x0400_0001 + i, owner, constant: None, rva: None,
+            name: if name.is_empty() { format!("Other{i}") } else { name.into() },
+            flags: if i == 0 { 0x606 } else { 0x8056 },
+            ty: if i == 0 { TypeSig::I4 } else { TypeSig::ValueType(owner) },
+        });
+    }
+    asm.types.push(TypeDef {
+        token: owner, flags: 1, namespace: "UnityEngine.Rendering.HighDefinition".into(),
+        name: "FrameSettingsField".into(), extends: None, methods: vec![], interfaces: vec![],
+        fields: asm.fields.iter().map(|f| f.token).collect(),
+    });
+    let unknown = HdPostLayout::from_assembly(&asm).unwrap();
+    assert_eq!((unknown.post, unknown.bloom, unknown.light_layers), (None, None, None));
+    asm.fields[24].constant = Some(Constant::I4(63));
+    asm.fields[30].constant = Some(Constant::U4(64));
+    asm.fields[33].constant = Some(Constant::I4(-1));
+    asm.fields[34].constant = Some(Constant::I4(128));
+    asm.fields[64].constant = Some(Constant::I4(127));
+    let layout = HdPostLayout::from_assembly(&asm).unwrap();
+    let bits = FrameWords([Some(i64::MIN), Some(i64::MIN)]);
+    let settings = HdPostSettings { bits, layout };
+    assert!(settings.enabled() && !settings.bloom());
+    assert_eq!((layout.grading, layout.vignette), (None, None));
+    assert_eq!(bits.flag(layout.light_layers), Some(true));
+    assert_eq!(bits.flag(unknown.light_layers), None);
+}
+
+#[test]
+fn hd_post_camera_mask_overrides_only_selected_stages() {
+    let post = 1 << 15;
+    let custom = 1 << 39;
+    let words = |low| FrameWords([Some(low), None]);
+    let base = HdPostSettings::hdrp10(post | custom, -1);
+    assert!(base.resolve(None).custom());
+    let native_only = base.resolve(Some((words(custom), words(0))));
+    assert!(native_only.enabled() && !native_only.custom());
+    assert!(!native_only.resolve(Some((words(1 << 17), words(-1)))).custom());
+    assert!(native_only.resolve(Some((words(custom), words(custom)))).custom());
+    let off = base.resolve(Some((words(post), words(custom))));
+    assert!(!off.enabled() && !off.custom());
+    assert!(off.resolve(Some((words(post), words(post)))).custom());
+    let legacy = HdPostSettings::default().resolve(Some((words(-1), words(0))));
+    assert!(legacy.enabled() && legacy.custom());
+}
+
+#[test]
+fn hd_post_camera_high_word_independent_masks_and_unknown_layout() {
+    let base = HdPostSettings::hdrp10(-1, -1);
+    let mask = FrameWords([Some(1 << 32), Some((1 << 20) | (1 << 27) | (1 << 29))]);
+    let values = FrameWords([Some(0), Some(1 << 29)]);
+    let camera = base.resolve(Some((mask, values)));
+    assert!(!camera.exposure() && !camera.bloom() && !camera.antialiasing());
+    assert!(camera.occlusion() && camera.custom() && camera.vignette() && camera.grading() && camera.tone());
+    let missing = base.resolve(Some((mask, FrameWords([Some(0), None]))));
+    assert!(!missing.exposure() && missing.bloom() && missing.antialiasing());
+    let old = HdPostSettings { bits: FrameWords([Some(-1), None]), layout: HdPostLayout::HDRP10 };
+    assert!(old.bloom() && old.vignette() && old.antialiasing());
+    let unknown = HdPostSettings { layout: HdPostLayout::default(), ..HdPostSettings::hdrp10(0, 0) };
+    assert!(unknown.enabled() && unknown.bloom() && unknown.exposure());
+}
+
+// HDRP FrameSettings.AggregateFrameSettings: apply the per-camera override
+// before sanitizing against the pipeline asset. Preserve unknown layouts.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HdLightLayers {
+    support: Option<bool>,
+    default_camera: Option<bool>,
+    index: Option<u8>,
+}
+
+impl HdLightLayers {
+    fn read(vm: &mut Runtime, asset: crysirror_dotnet::clr::ObjectRef, settings: HdPostSettings) -> Self {
+        let support = vm.get_field(asset, "m_RenderPipelineSettings").ok()
+            .and_then(|s| super::extras::get_field(vm, &s, "supportLightLayers").ok())
+            .and_then(|v| v.as_i32().ok()).map(|v| v != 0);
+        let index = settings.layout.light_layers;
+        Self { support, default_camera: settings.bits.flag(index), index }
+    }
+
+    fn flag(self, vm: &Runtime, settings: &Value, field: &str) -> Option<bool> {
+        FrameWords::read(vm, settings, field)?.flag(self.index)
+    }
+
+    fn resolve(self, custom: bool, overridden: bool, value: Option<bool>) -> Option<bool> {
+        if self.support == Some(false) { return Some(false); }
+        if custom && overridden { value } else { self.default_camera }
+    }
+
+    pub(crate) fn camera(self, e: &Engine, vm: &mut Runtime, camera: i32) -> R<Option<bool>> {
+        let w = e.world()?;
+        for &id in &w.go(w.owner(camera)?)?.components {
+            let o = w.obj(id)?;
+            if !matches!(&o.kind, Kind::Script(s) if s.enabled && !s.destroying)
+                || vm.type_name(&o.ty)? != "UnityEngine.Rendering.HighDefinition.HDAdditionalCameraData"
+            { continue; }
+            let obj = o.wrapper.object();
+            let custom = vm.get_field(obj, "customRenderingSettings")
+                .and_then(|v| v.as_i32()).is_ok_and(|v| v != 0);
+            let overridden = custom && vm.get_field(obj, "renderingPathCustomFrameSettingsOverrideMask")
+                .ok().and_then(|s| self.flag(vm, &s, "mask")) == Some(true);
+            let value = if overridden {
+                vm.get_field(obj, "m_RenderingPathCustomFrameSettings").ok()
+                    .and_then(|s| self.flag(vm, &s, "bitDatas"))
+            } else { None };
+            return Ok(self.resolve(custom, overridden, value));
+        }
+        Ok(self.resolve(false, false, None))
+    }
+}
+
+#[test]
+fn hd_light_layers_camera_override_obeys_asset_capability() {
+    let base = HdLightLayers { support: Some(true), default_camera: Some(false), index: Some(30) };
+    assert_eq!(base.resolve(false, true, Some(true)), Some(false));
+    assert_eq!(base.resolve(true, false, Some(true)), Some(false));
+    assert_eq!(base.resolve(true, true, Some(true)), Some(true));
+    let off = HdLightLayers { support: Some(false), ..base };
+    assert_eq!(off.resolve(true, true, Some(true)), Some(false));
+    assert_eq!(HdLightLayers::default().resolve(false, false, None), None);
+}
+
+fn needs_hd_material_view(name: &str, compute: bool, before: isize, p: &Pipeline) -> bool {
+    // An intentionally empty custom pipeline, or a cull returning no objects,
+    // must stay empty. Never mix the material path with actual SRP draws.
+    !compute && name == HD_ASSET && p.active && p.serial == before
+        && p.submitted.order.is_empty() && p.submitted.sky.is_empty()
+        && p.submitted.post.is_empty() && p.submitted.modes.is_empty()
+        && p.submitted.lights.is_empty()
+}
+
+#[test]
+fn unsupported_hd_only_admits_geometry_without_pipeline_work() {
+    let mut p = Pipeline { active: true, ..Default::default() };
+    assert!(needs_hd_material_view(HD_ASSET, false, 0, &p));
+    assert!(!needs_hd_material_view("CustomPipeline", false, 0, &p));
+    assert!(!needs_hd_material_view(HD_ASSET, true, 0, &p));
+    p.serial = 1;
+    assert!(!needs_hd_material_view(HD_ASSET, false, 0, &p));
+    p.submitted.sky.insert(2);
+    assert!(!needs_hd_material_view(HD_ASSET, false, 1, &p));
+    p.submitted.sky.clear();
+    p.submitted.order.insert(2, vec![9]);
+    assert!(!needs_hd_material_view(HD_ASSET, false, 1, &p));
+}
+
+#[cfg(test)]
+pub(super) fn render_once(e: &Engine, vm: &mut Runtime, pipe: Value) -> R<()> {
+    let cameras = camera::cameras(e)?;
+    invoke_pipeline(e, vm, pipe, cameras, modern(&e.unity_version))
+}
+
+/// `Camera.Render`: the current pipeline renders this camera alone into its
+/// target now. The frame's own recorded commands stay as they were.
+pub(super) fn render_camera(e: &Engine, vm: &mut Runtime, camera: i32) -> R<()> {
+    render_single(e, vm, camera, None)
+}
+
+fn render_single(e: &Engine, vm: &mut Runtime, camera: i32, request: Option<Value>) -> R<()> {
+    let modern = modern(&e.unity_version);
+    let pipeline = if modern || experimental(&e.unity_version) { configured(e)? } else { None };
+    let Some((ptr, file)) = pipeline else {
+        if request.is_some() {
+            return Err(host("camera render request requires a scriptable pipeline"));
+        }
+        return camera::render_target(e, vm, camera);
+    };
+    let pipe = props::resolve_pointer(e, vm, file, Some(ptr))?;
+    if pipe.is_null() {
+        return Err(host("unresolved custom render pipeline"));
+    }
+    let (active, submitted) = {
+        let mut g = e.gfx()?;
+        if g.srp.running {
+            drop(g);
+            e.warn("Camera.Render: recursive rendering is not supported in a scriptable render pipeline");
+            return Ok(());
+        }
+        g.srp.alone = Some(camera);
+        (g.srp.active, std::mem::take(&mut g.srp.submitted))
+    };
+    // Only ordinary Camera.Render writes the camera's own target. A request
+    // gives the pipeline control over its destination, including mip and face.
+    let result = match request {
+        Some(payload) => invoke_loop(e, vm, pipe, vec![camera], modern, Some(payload)),
+        None => invoke_pipeline(e, vm, pipe, vec![camera], modern)
+            .and_then(|()| camera::render_target(e, vm, camera)),
+    };
+    let mut g = e.gfx()?;
+    g.srp.alone = None;
+    g.srp.active = active;
+    g.srp.submitted = submitted;
+    result
 }
 
 /// Version-specific managed call boundary: 2018 passes the camera array,
-/// 2019 lets the manager pull cameras through its context.
+/// 2019.3+ lets the manager pull cameras through its context.
 fn invoke_pipeline(e: &Engine, vm: &mut Runtime, pipe: Value, cameras: Vec<i32>, modern: bool) -> R<()> {
+    invoke_loop(e, vm, pipe, cameras, modern, None)
+}
+
+// Through 6000.3 the managed manager declares the boxed payload as
+// UnityEngine.Object, then reads its m_CachedPtr to test for null. Plain
+// request classes have no such field. Enter that manager's non-null arm
+// with its actual camera and context, keeping the user's object intact.
+fn process_managed_request(
+    e: &Engine, vm: &mut Runtime, asset: Value, epoch: isize, request: Value,
+) -> R<()> {
+    let module = e.managed_type(vm, MAN_2019)?.assembly;
+    let ready = vm.invoke_static(module, MAN_2019, "TryPrepareRenderPipeline", &[asset])?
+        .ok_or_else(|| host("missing pipeline preparation result"))?;
+    if ready.as_i32()? == 0 {
+        return Ok(());
+    }
+    let current = vm.invoke_static(module, MAN_2019, "get_currentPipeline", &[])?
+        .ok_or_else(|| host("missing current pipeline"))?;
+    let context = named(e, vm, "UnityEngine.Rendering.ScriptableRenderContext",
+        &[("m_Ptr", Value::NativeInt(epoch))])?;
+    let camera = *e.gfx()?.srp.cameras_2019.first().ok_or_else(|| host("request without camera"))?;
+    let mut method = vm.find_method(module, "UnityEngine.Rendering.RenderPipeline",
+        "InternalProcessRenderRequests", 3)?;
+    method.method_args = vec![vm.builtin("System.Object")].into();
+    let wrapper = e.world()?.wrapper(camera)?;
+    vm.invoke(method, &[current, context, wrapper, request])?;
+    Ok(())
+}
+
+fn invoke_loop(
+    e: &Engine, vm: &mut Runtime, pipe: Value, cameras: Vec<i32>, modern: bool,
+    request: Option<Value>,
+) -> R<()> {
     let manager = if modern { MAN_2019 } else { MAN };
     let module = e.managed_type(vm, manager)?.assembly;
-    let camera_array = if modern {
+    let pull = pulls_cameras(&e.unity_version);
+    let accepts_request = pull && vm.find_method(module, manager, "DoRenderLoop_Internal", 3).is_ok();
+    if request.is_some() && !accepts_request {
+        return Err(host("render pipeline has no request entry point"));
+    }
+    let plain_payload = if let Some(payload) = &request {
+        let method = vm.find_method(module, manager, "DoRenderLoop_Internal", 3)?;
+        let def = vm.assembly(module)?.method(method.token)?;
+        let sig = def.signature.params[2].clone();
+        let managed = def.body.is_some();
+        let param = vm.signature_type(module, &sig, &[], &[])?;
+        let actual = vm.runtime_type(payload)?;
+        managed && vm.type_name(&param)? == "UnityEngine.Object"
+            && !vm.type_assignable(&actual, &param)?
+    } else {
+        false
+    };
+    let camera_array = if pull {
         None
     } else {
         let ty = e.managed_type(vm, "UnityEngine.Camera")?;
@@ -177,17 +708,30 @@ fn invoke_pipeline(e: &Engine, vm: &mut Runtime, pipe: Value, cameras: Vec<i32>,
         p.running = true;
         p.active = true;
         p.camera = None;
-        p.cameras_2019 = if modern { cameras } else { Vec::new() };
+        p.output = Default::default();
+        p.region = Default::default();
+        p.cameras_2019 = if pull { cameras } else { Vec::new() };
         p.pending_2019.clear();
+        p.lists.clear();
         p.culls.clear();
         p.draws = Default::default();
         p.submitted = Default::default();
         p.epoch
     };
-    let mut args = vec![pipe];
-    if let Some(array) = camera_array { args.push(Value::Object(array)); }
-    args.push(Value::NativeInt(epoch));
-    let result = vm.invoke_static(module, manager, "DoRenderLoop_Internal", &args);
+    let result = match request {
+        Some(payload) if plain_payload => process_managed_request(e, vm, pipe, epoch, payload),
+        payload => {
+            let mut args = vec![pipe];
+            if let Some(array) = camera_array { args.push(Value::Object(array)); }
+            args.push(Value::NativeInt(epoch));
+            if accepts_request {
+                args.push(payload.unwrap_or(Value::Null));
+            }
+            vm.invoke_static(module, manager, "DoRenderLoop_Internal", &args).map(|_| ())
+        }
+    };
+    #[cfg(feature = "il2cpp-guest")]
+    memory::release_rows(e)?;
     let rows = std::mem::take(&mut e.gfx()?.srp.native_2019);
     for ptr in rows {
         vm.release_domain_storage(ptr)?;
@@ -197,16 +741,25 @@ fn invoke_pipeline(e: &Engine, vm: &mut Runtime, pipe: Value, cameras: Vec<i32>,
     p.running = false;
     p.cameras_2019.clear();
     p.pending_2019.clear();
+    p.lists.clear();
     p.culls.clear();
     p.stereo = None;
     let pass = p.pass.take();
     drop(g);
+    rendertexture::finish_submission(e, vm)?;
     if let Some(pass) = pass {
         rendertexture::bind_target(e, pass.previous)?;
         return Err(host("SRP render pass left open"));
     }
     result?;
     Ok(())
+}
+/// Replays a `RendererList` recorded in a command buffer.
+pub(super) fn draw_list(e: &Engine, vm: &mut Runtime, handle: &Value) -> R<()> {
+    match modern::capture_list(e, vm, handle)? {
+        Some(command) => context::replay(e, vm, command),
+        None => Ok(()),
+    }
 }
 fn matrix(e: &Engine, vm: &mut Runtime, m: Mat4) -> R<Value> {
     e.layouts
@@ -215,12 +768,12 @@ fn matrix(e: &Engine, vm: &mut Runtime, m: Mat4) -> R<Value> {
 fn vector(e: &Engine, vm: &mut Runtime, v: Vec4) -> R<Value> {
     e.layouts.make(vm, "UnityEngine.Vector4", &v.to_array())
 }
-fn test(planes: &[Vec4], c: Vec3, b: Vec3) -> bool {
+pub(super) fn test(planes: &[Vec4], c: Vec3, b: Vec3) -> bool {
     planes
         .iter()
         .all(|v| v.dot(c.extend(1.)) + v.truncate().abs().dot(b) >= 0.)
 }
-fn mask(f: &crate::managed::Fields, name: &str) -> u32 {
+pub(super) fn mask(f: &crate::managed::Fields, name: &str) -> u32 {
     f.fields(name)
         .and_then(|m| m.int("m_Bits"))
         .or_else(|| f.int(name))
@@ -239,13 +792,15 @@ fn parameters(e: &Engine, vm: &mut Runtime, a: &[Value], sort: bool) -> R<Option
     let w2p = matrix(e, vm, vp)?;
     let position = e.layouts.new_vec3(vm, pos)?;
     if sort {
+        // 2018.3 renamed the sort metric; both number orthographic as 1.
+        let metric = if release(&e.unity_version) >= (2018, 3) { "sortMode" } else { "_sortOrthographic" };
         put_fields(
             vm,
             &a[1],
             &[
                 ("worldToCameraMatrix", wtc),
                 ("cameraPosition", position),
-                ("_sortOrthographic", Value::I32(ortho as i32)),
+                (metric, Value::I32(ortho as i32)),
                 ("_nonJitteredVPMatrix", w2p),
             ],
         )?;
@@ -342,12 +897,7 @@ fn visible(e: &Engine, class: i32, layers: u32) -> R<Vec<i32>> {
             let Kind::Component(c) = &obj.kind else {
                 return false;
             };
-            c.enabled
-                && w.active_in_hierarchy(c.go)
-                && w.go(c.go).is_ok_and(|go| {
-                    go.scene != crate::native::loader::ASSET_SCENE
-                        && layers & (1u32.wrapping_shl(go.layer as u32)) != 0
-                })
+            light_filter::visible_mask(&w, class, c, layers).is_some()
         })
         .collect())
 }
@@ -376,6 +926,8 @@ fn gather(e: &Engine, vm: &mut Runtime, planes: &[Vec4], vp: Mat4, layers: u32, 
     let mut lights = vec![];
     let mut probes = vec![];
     if flags & 4 != 0 {
+        let linear = e.settings()?.quality.color_space == 1;
+        let light_color = crate::native::light_color::LightColor::read(e)?;
         for id in visible(e, 108, layers)? {
             let (f, _) = props::component_fields(e, id)?;
             let kind = f.int("m_Type").unwrap_or(2) as i32;
@@ -386,15 +938,7 @@ fn gather(e: &Engine, vm: &mut Runtime, planes: &[Vec4], vp: Mat4, layers: u32, 
                 continue;
             }
             let angle = f.float("m_SpotAngle").unwrap_or(30.) as f32;
-            let mut color = [1.; 4];
-            if let Some(c) = f.components("m_Color") {
-                for (v, a) in color.iter_mut().zip(c) {
-                    *v = a
-                }
-            }
-            for c in &mut color[..3] {
-                *c *= f.float("m_Intensity").unwrap_or(1.) as f32
-            }
+            let color = light_filter::final_color(&f, light_color, linear)?;
             let q = vp * pos.extend(1.);
             let rect = if kind == 1 || q.w.abs() <= range {
                 [0., 0., 1., 1.]
@@ -417,7 +961,8 @@ fn gather(e: &Engine, vm: &mut Runtime, planes: &[Vec4], vp: Mat4, layers: u32, 
                     matrix: matrix_w,
                     range,
                     angle,
-                    near: f.float("m_ShadowNearPlane").unwrap_or(0.2) as f32,
+                    near: shadows::near(&f),
+                    shadow_projection: shadows::projection(&f)?,
                     mask: mask(&f, "m_CullingMask"),
                 },
             });
@@ -427,27 +972,18 @@ fn gather(e: &Engine, vm: &mut Runtime, planes: &[Vec4], vp: Mat4, layers: u32, 
         for id in visible(e, 215, layers)? {
             let (f, _) = props::component_fields(e, id)?;
             let m = transform(e, id)?;
-            let center = m.transform_point3(
-                f.components("m_BoxOffset")
-                    .filter(|c| c.len() == 3)
-                    .map_or(Vec3::ZERO, |c| Vec3::from_slice(&c)),
-            );
-            let ext = f
-                .components("m_BoxSize")
-                .filter(|c| c.len() == 3)
-                .map_or(Vec3::splat(5.), |c| Vec3::from_slice(&c) * 0.5);
-            if !test(planes, center, ext) {
+            let (center, ext) = super::probes::bounds(&f, m)?;
+            if ext.min_element() <= 0. || !test(planes, center, ext) {
                 continue;
             }
-            let texture = props::object_id(e, vm, id, "m_CustomBakedTexture")?
-                .or(props::object_id(e, vm, id, "m_BakedTexture")?)
-                .unwrap_or(0);
+            let slot = super::probes::texture_slot(f.int("m_Mode").unwrap_or(0))?;
+            let texture = props::object_id(e, vm, id, slot)?.unwrap_or(0);
             probes.push(ProbeRow {
                 id,
                 texture,
                 matrix: m,
                 blend: f.float("m_BlendDistance").unwrap_or(1.) as f32,
-                intensity: f.float("m_Intensity").unwrap_or(1.) as f32,
+                intensity: super::probes::intensity(&f),
                 box_projection: f.bool("m_BoxProjection").unwrap_or(false),
                 probe: Probe { center, extents: ext, importance: f.int("m_Importance").unwrap_or(1) as i32 },
             });
@@ -500,10 +1036,12 @@ fn gather(e: &Engine, vm: &mut Runtime, planes: &[Vec4], vp: Mat4, layers: u32, 
     }
     Ok((lights, probes, objects))
 }
-/// The active camera whose world-to-camera matrix produced a cull.
+/// The rendering camera whose world-to-camera matrix produced a cull.
 fn cull_camera(e: &Engine, view: Mat4) -> R<i32> {
-    camera::cameras(e)?
+    let alone = e.gfx()?.srp.alone;
+    alone
         .into_iter()
+        .chain(camera::cameras(e)?)
         .find(|&id| camera::view(e, id).is_ok_and(|v| v.world_to_camera.abs_diff_eq(view, 1e-5)))
         .ok_or_else(|| host("no active camera for cull"))
 }
@@ -582,7 +1120,7 @@ fn cull(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
         lights: light_rows.into_iter().map(|r| r.light).collect(),
         probe_map: (0..probe_rows.len() as i32).collect(),
         probes: probe_rows.into_iter().map(|r| r.probe).collect(),
-        objects,
+        objects: objects.into(),
     })?;
     let filter = named(
         e,
@@ -601,14 +1139,16 @@ fn cull(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
     Ok(None)
 }
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if e.unity_version == "2017.4.24f1" {
+    shadows::install_light(vm, e);
+    if camera::sorting_2017::active(e) {
         legacy2017::install(vm, e);
     }
-    if e.unity_version == "2019.4.9f1" {
+    if modern(&e.unity_version) {
+        install_settings(vm, e);
         context::install_2019_frontend(vm, e);
         modern::install(vm, e);
     }
-    if !e.unity_version.starts_with("2018.2.") {
+    if !experimental(&e.unity_version) {
         return;
     }
     on(
@@ -629,7 +1169,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         true,
         |e, vm, a| parameters(e, vm, a, false),
     );
-    on(vm, e, CULL, &["INTERNAL_CALL_Internal_Cull"], 3, true, cull);
+    on(vm, e, CULL, &["INTERNAL_CALL_Internal_Cull", "Internal_Cull_Injected"], 3, true, cull);
     on(
         vm,
         e,
@@ -667,7 +1207,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, CULL, &["FillLightIndices"], 2, true, |e, vm, a| {
         let indices = e.gfx()?.srp.get(a[0].as_native_int()?)?.indices();
-        compute::fill_indices(vm, &a[1], &indices)?;
+        compute::fill_indices(e, vm, &a[1], &indices)?;
         Ok(None)
     });
     shadows::install(vm, e);

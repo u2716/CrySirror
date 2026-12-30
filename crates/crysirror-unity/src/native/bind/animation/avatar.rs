@@ -11,23 +11,22 @@ use super::super::physics::member;
 use glam::{Quat, Vec3};
 mod zy2017;
 
-fn ints(v: Option<&managed::Value>) -> Vec<i64> {
-    match v {
-        Some(managed::Value::Array(items)) => items.iter().map(|i| props::num(Some(i)).unwrap_or(-1.0) as i64).collect(),
-        _ => Vec::new(),
-    }
+// A single bone query reads only three slots, even on a large skeleton.
+pub(super) fn slot(f: &managed::Fields, path: &str, index: usize) -> Option<i64> {
+    let managed::Value::Array(values) = props::field(f, path)? else { return None };
+    props::num(values.get(index)).map(|n| n as i64)
 }
 
 /// The axes record of a native human bone.
-pub(super) fn axes(f: &managed::Fields, bone: usize) -> Option<managed::Fields> {
-    let node = *ints(props::field(f, "m_Avatar.m_Human.data.m_HumanBoneIndex")).get(bone)?;
+pub(super) fn axes(f: &managed::Fields, bone: usize) -> Option<&managed::Fields> {
+    let node = slot(f, "m_Avatar.m_Human.data.m_HumanBoneIndex", bone)?;
     let node = usize::try_from(node).ok()?;
     let Some(managed::Value::Array(nodes)) = props::field(f, "m_Avatar.m_Human.data.m_Skeleton.data.m_Node") else { return None };
     let managed::Value::Struct(n) = nodes.get(node)? else { return None };
     let axes_id = usize::try_from(props::num(props::field(n, "m_AxesId"))? as i64).ok()?;
     let Some(managed::Value::Array(all)) = props::field(f, "m_Avatar.m_Human.data.m_Skeleton.data.m_AxesArray") else { return None };
     match all.get(axes_id)? {
-        managed::Value::Struct(a) => Some(a.clone()),
+        managed::Value::Struct(a) => Some(a),
         _ => None,
     }
 }
@@ -197,12 +196,12 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     });
     on(vm, e, AV, &["get_isHuman"], 0, false, |e, _, a| {
-        Ok(Some(Value::I32(i32::from(!ints(props::field(&fields(e, &a[0])?, "m_Avatar.m_HumanSkeletonIndexArray")).is_empty()))))
+        Ok(Some(Value::I32(i32::from(super::runtime_state::is_human(&fields(e, &a[0])?)))))
     });
     for (name, mono) in [("Internal_GetAxisLength", false), ("GetAxisLength", true)] {
         on(vm, e, AV, &[name], 1, false, move |e, _, a| {
             let f = fields(e, &a[0])?;
-            let len = bone(a[1].as_i32()?, mono).and_then(|b| axes(&f, b)).and_then(|x| props::num(props::field(&x, "m_Length")));
+            let len = bone(a[1].as_i32()?, mono).and_then(|b| axes(&f, b)).and_then(|x| props::num(props::field(x, "m_Length")));
             Ok(Some(Value::F32(len.unwrap_or(0.0) as f32)))
         });
     }
@@ -210,7 +209,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     for (field, modern, legacy) in [("m_PreQ", "Internal_GetPreRotation_Injected", "INTERNAL_CALL_GetPreRotation"), ("m_PostQ", "Internal_GetPostRotation_Injected", "INTERNAL_CALL_GetPostRotation")] {
         let get = move |e: &Engine, vm: &mut Runtime, this: &Value, human: &Value, out: &Value, mono: bool| -> R<()> {
             let f = fields(e, this)?;
-            let q = bone(human.as_i32()?, mono).and_then(|b| axes(&f, b)).map_or(Quat::IDENTITY, |x| quat(&x, field));
+            let q = bone(human.as_i32()?, mono).and_then(|b| axes(&f, b)).map_or(Quat::IDENTITY, |x| quat(x, field));
             let v = e.layouts.make(vm, "UnityEngine.Quaternion", &q.to_array())?;
             crate::native::math::put(vm, out, v)
         };
@@ -219,7 +218,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     }
     let sign = |e: &Engine, vm: &mut Runtime, this: &Value, human: &Value, out: &Value, mono: bool| -> R<()> {
         let f = fields(e, this)?;
-        let s = bone(human.as_i32()?, mono).and_then(|b| axes(&f, b)).and_then(|x| props::floats(props::field(&x, "m_Sgn"), 3)).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
+        let s = bone(human.as_i32()?, mono).and_then(|b| axes(&f, b)).and_then(|x| props::floats(props::field(x, "m_Sgn"), 3)).map_or(Vec3::ZERO, |v| Vec3::new(v[0], v[1], v[2]));
         e.layouts.put_vec3(vm, out, s)
     };
     on(vm, e, AV, &["Internal_GetLimitSign_Injected"], 2, false, move |e, vm, a| { sign(e, vm, &a[0], &a[1], &a[2], false)?; Ok(None) });

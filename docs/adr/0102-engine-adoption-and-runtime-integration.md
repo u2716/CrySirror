@@ -15,8 +15,8 @@ engine's mode requires a deliberate migration, not relabelling its package.
 | `adopt` | First-class VM and native semantic/resource/wait/save policy over shared CrySirror capabilities. Implement from scratch through authorized source/binary analysis, or adopt maintainable interpreter source with provenance. | Native semantics plus independently usable engine capabilities; a factory or matching screenshot alone is insufficient. |
 | `integrated` | An existing runtime, including its native composition where needed, maintained inside workspace crates and connected to CrySirror's host services. | Managed lifecycle, bounded frame/PCM output, input/storage integration, documented platform capabilities and actual scoped behavior evidence. This does not establish capability extraction. |
 
-Siglus, BGI, SoftPAL and RFVP use `integrated`. Other engines retain
-their current `adopt` boundary unless explicitly migrated. Both modes preserve
+See the [integrated engines](../INTEGRATED_ENGINES.md) for current assignments.
+Other engines retain `adopt` unless explicitly migrated. Both modes preserve
 source provenance, original instruction/value/wait/save behavior and visible
 failure for unknown operations or layouts. Original no-op operations stay
 identified as such; unfinished functionality cannot be counted as a no-op.
@@ -82,6 +82,4 @@ ADR 0050 (async execution), ADR 0099 (staged original restore), ADR 0100 (browse
 and ADR 0101 (native packages/console seams) retain their scope.
 
 Operational requirements and documentation ownership are maintained in
-[engine onboarding](../ENGINE_ONBOARDING.md). Authorized source/binary analysis
-is guided by the repository's
-[onboarding skill](../../.agents/skills/crysirror-engine-onboarding/SKILL.md).
+[engine onboarding](../ENGINE_ONBOARDING.md).

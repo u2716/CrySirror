@@ -593,7 +593,7 @@ fn mages_mpk(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
         if offset != 0 && size != 0 {
             rows.push(
                 Row::raw(sjis(zstr(&r[32..]))?, offset, size)
-                    .meta(serde_json::json!({"version": [version.0, version.1]})),
+                    .meta(serde_json::json!({"version": [version.0, version.1], "mpk_id": le32(r, 4)?})),
             );
         }
     }

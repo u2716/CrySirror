@@ -1,5 +1,5 @@
 //! Self-authored archives for the table-driven legacy plugins. Layouts follow
-//! the pinned arc_unpacker readers; no game or upstream fixture bytes are used.
+//! the pinned upstream readers; no game or upstream fixture bytes are used.
 use crysirror_core::{
     service::{AssetReader, MemoryAssetReader},
     state::ClientId,
@@ -1167,5 +1167,50 @@ fn kiss_warc_walks_the_hash_tree_and_inflates_chunks() {
     assert_eq!(
         extract("kiss/warc", arc, true),
         pairs(&[("script/a.ks", b"[playvoice]"), ("script/b.txt", b"raw")])
+    );
+}
+
+#[test]
+fn ykc_names_and_directories() {
+    for (magic, name) in [
+        (b"YKC001", sjis("yks\\冒頭.yks")),
+        (b"YKC002", "yks\\冒頭.yks".as_bytes().to_vec()),
+    ] {
+        let mut file = fixed(magic, 16);
+        for word in [24, 20, 48, name.len() as u32, 44, 4, 0] {
+            file.extend(le(word));
+        }
+        file.extend(b"data");
+        file.extend(name);
+        assert_eq!(
+            extract("yuka-script/ykc", file.clone(), true),
+            [("yks/冒頭.yks".into(), b"data".to_vec())]
+        );
+        file[20] = 21;
+        assert!(
+            registry()
+                .open(
+                    memory(file),
+                    Some("yuka-script/ykc"),
+                    &DecodeContext::new(ClientId(1))
+                )
+                .is_err()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires external upstream checkout"]
+fn ykc_external_reference() {
+    let root = std::env::var_os("ARC_UNPACKER_REFERENCE")
+        .map(std::path::PathBuf::from)
+        .expect("set ARC_UNPACKER_REFERENCE to the pinned fixture checkout");
+    let file = std::fs::read(root.join("tests/dec/yuka_script/files/ykc/test.ykc")).unwrap();
+    assert_eq!(
+        extract("yuka-script/ykc", file, true),
+        [
+            ("abc.txt".into(), b"123".to_vec()),
+            ("another.txt".into(), b"abcdefghij".to_vec())
+        ]
     );
 }

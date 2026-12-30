@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Whole-mesh triangle readback on the original recent Linux Mono routes.
+//! Whole-mesh triangle readback on the original recent x64 Mono routes.
 //! Array outputs retain their actual managed marshaller and owner lifetime.
 use super::{CLASS_MESH, mesh};
 use crate::native::{
@@ -175,9 +175,9 @@ fn write_out(
 }
 
 #[derive(Clone)]
-pub(super) struct ArrayCapsule {
+pub(in crate::native::bind) struct ArrayCapsule {
     owners: NativeArrayOwners,
-    pub(super) ty: TypeHandle,
+    pub(in crate::native::bind) ty: TypeHandle,
     nested: bool,
 }
 
@@ -199,7 +199,7 @@ impl ArrayCapsule {
         result
     }
 
-    pub(super) fn write_words(
+    pub(in crate::native::bind) fn write_words(
         &self,
         vm: &mut Runtime,
         out: &Value,
@@ -214,17 +214,49 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) -> Option<ArrayCapsule> {
     install_with_owners(vm, e, NativeArrayOwners::default())
 }
 
+// GetChildren, ScanAddedNodes and Mesh share this out-array ABI. An
+// unfamiliar owner tag must never be sent to the managed deallocator.
+fn array_layout(vm: &Runtime, ty: &TypeHandle, nested: bool) -> Option<()> {
+    use crysirror_dotnet::clr::metadata::Constant;
+    let module = vm.assembly(ty.assembly).ok()?;
+    let field = |token, name: &str| {
+        module.type_def(token).ok()?.fields.iter()
+            .filter_map(|&id| module.field(id).ok())
+            .find(|f| f.name == name)
+    };
+    let value_type = |token, name| match &field(token, name)?.ty {
+        TypeSig::ValueType(id) => Some(*id),
+        _ => None,
+    };
+    let record = if nested { value_type(ty.token, "arrayWrapper")? } else { ty.token };
+    if field(record, "data")?.ty != TypeSig::Ptr(Box::new(TypeSig::Void))
+        || field(record, "size")?.ty != TypeSig::I4
+        || (nested && field(record, "capacity")?.ty != TypeSig::I4)
+    {
+        return None;
+    }
+    let (flags, owned, empty, tag) = if nested {
+        ("dataOwner", "NativeOwnedMemory", "Empty", 4)
+    } else {
+        ("updateFlags", "DataIsNativeOwnedMemory", "DataIsEmpty", 3)
+    };
+    let owner = value_type(record, flags)?;
+    let constant = |name| match &field(owner, name)?.constant {
+        Some(Constant::I4(value)) => Some(*value),
+        _ => None,
+    };
+    (constant(owned)? == tag && constant(empty)? == tag + 1).then_some(())
+}
+
 fn install_with_owners(
     vm: &mut Runtime,
     e: &Shared,
     owners: NativeArrayOwners,
 ) -> Option<ArrayCapsule> {
-    let Some((asm, _)) = vm
-        .assemblies()
-        .find(|(_, a)| a.name == CORE && mono6::verified_linux_core(e, a.module_version_id))
-    else {
-        return None;
-    };
+    let windows = e.build_target == Some(19) && !mono6::conflicting_core_target(vm, e);
+    let (asm, _) = vm.assemblies().find(|(_, a)| {
+        a.name == CORE && (windows || mono6::verified_linux_core(e, a.module_version_id))
+    })?;
     let (has_lod, shape) = match e.unity_version.as_str() {
         "2023.1.22f1" => (false, None),
         "2023.2.22f1" | "6000.0.85f2" | "6000.1.17f1" => (false, Some(false)),
@@ -262,6 +294,7 @@ fn install_with_owners(
         if vm.type_name(&ty).ok().as_deref() != Some(WRAPPER) {
             return None;
         }
+        array_layout(vm, &ty, nested)?;
         let Ok(free) = vm.find_method(ty.assembly, ALLOC, FREE, 1) else {
             return None;
         };
@@ -319,16 +352,16 @@ fn install_with_owners(
             return Err(host("unexpected Mesh triangle array arguments"));
         };
         let apply = bool_arg(apply)?;
-        let out = match (has_lod, &route, rest) {
-            (false, Return::Direct, []) => None,
-            (false, Return::Wrapper(_, _), [out]) => Some(out),
-            (true, Return::Wrapper(_, _), [Value::I32(0), out]) => Some(out),
+        let (out, level) = match (has_lod, &route, rest) {
+            (false, Return::Direct, []) => (None, 0),
+            (false, Return::Wrapper(_, _), [out]) => (Some(out), 0),
+            (true, Return::Wrapper(_, _), [Value::I32(level), out]) => (Some(out), *level),
             _ => return Err(host("unsupported Mesh triangle output or LOD")),
         };
         let object = mono6::asset_receiver(&engine, vm, &owner, CLASS_MESH, raw)?;
         let id = engine.world()?.id(&object)?;
         let data = mesh(&engine, id)?;
-        let words = super::modern_index_queries::rows(&data, *submesh, apply, true)?;
+        let words = super::modern_index_queries::rows(&engine, &data, *submesh, apply, true, level)?;
         if let (Some(out), Return::Wrapper(ty, nested)) = (out, &route) {
             write_out(vm, &owners, out, ty, *nested, 1, &words)?;
             return Ok(None);
@@ -374,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the exact original 2023.1/2 or Unity 6.0–6.7 Linux Mono framework"]
+    #[ignore = "requires the exact original 2023.1/2 or Unity 6.0–6.7 Win64 or Linux Mono framework"]
     fn original_mesh_triangles_readback_retires_owned_output() -> anyhow::Result<()> {
         let path = PathBuf::from(env::var("UNITY_FRAMEWORK_DIR")?);
         let version = env::var("UNITY_FRAMEWORK_VERSION")?;
@@ -390,7 +423,12 @@ mod tests {
                 vm.load_assembly(&fs::read(scripting)?)?;
             }
         }
-        let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+        let target = match env::var("UNITY_FRAMEWORK_TARGET").as_deref() {
+            Ok("win64") => 19,
+            Ok("linux64") | Err(env::VarError::NotPresent) => 24,
+            _ => anyhow::bail!("expected win64 or linux64 mesh modules"),
+        };
+        let e = session::empty_engine_for_target(&version, [320, 180], Some(target));
         bind::install(&mut vm, &e);
         let owners = NativeArrayOwners::default();
         let _capsule = install_with_owners(&mut vm, &e, owners.clone());

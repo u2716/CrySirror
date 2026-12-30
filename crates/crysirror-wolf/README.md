@@ -102,8 +102,8 @@ pictures at rest and the screen tone. 221 reads values (database cells
 included, flag 1 for an address held in a variable) from a record,
 Sys24 reports existence, and 222 writes values into one. A load parses
 the whole record before changing the live play. The original `.sav`
-body is not implemented, so original saves cannot be imported; the wiki page's known gaps record the
-native formats and why 3.x saves stay unsupported.
+body is not implemented. The [adapter notes](../../docs/native-api/guides/wolf.md#known-gaps)
+describe the native formats and why 3.x saves cannot be imported.
 
 ## Platforms
 

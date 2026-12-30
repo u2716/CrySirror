@@ -6,7 +6,7 @@ use crate::{
 };
 use glam::{Mat4, Quat, Vec3};
 
-pub(super) fn collider_class(class: i32) -> bool {
+pub(in crate::native::bind) fn collider_class(class: i32) -> bool {
     matches!(class, 64 | 65 | 135 | 136 | 143 | 146 | 154)
 }
 
@@ -66,14 +66,15 @@ pub(super) fn primitive_desc(class: i32, f: &Fields, matrix: Mat4, rotation: Qua
     Ok((shape, pose))
 }
 
-pub(super) fn eligible(e: &Engine, mask: i32, triggers: bool) -> R<Vec<i32>> {
+pub(in crate::native::bind) fn eligible(e: &Engine, mask: i32, triggers: bool) -> R<Vec<i32>> {
     let w = e.world()?;
     let mut ids = Vec::new();
     for &id in w.ordered_colliders() {
         let Some(obj) = w.objects.get(&id) else {
             continue;
         };
-        if !collider_class(obj.class) {
+        // WheelCollider is a suspension ray, not a solid query volume.
+        if !collider_class(obj.class) || obj.class == 146 {
             continue;
         }
         let Kind::Component(c) = &obj.kind else {
@@ -86,6 +87,7 @@ pub(super) fn eligible(e: &Engine, mask: i32, triggers: bool) -> R<Vec<i32>> {
             && c.fields.bool("m_Enabled").unwrap_or(c.enabled)
             && w.active_in_hierarchy(c.go)
             && (triggers || !c.fields.bool("m_IsTrigger").unwrap_or(false))
+            && body::query_enabled(&w, c.go)?
         {
             ids.push(id);
         }
@@ -93,7 +95,7 @@ pub(super) fn eligible(e: &Engine, mask: i32, triggers: bool) -> R<Vec<i32>> {
     Ok(ids)
 }
 
-pub(super) fn placed(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<ShapeQuery>> {
+pub(in crate::native::bind) fn placed(e: &Engine, vm: &mut Runtime, id: i32) -> R<Option<ShapeQuery>> {
     at_pose(e, vm, id, None)
 }
 
@@ -102,6 +104,49 @@ pub(super) fn at_pose(
     vm: &mut Runtime,
     id: i32,
     overridden: Option<Pose>,
+) -> R<Option<ShapeQuery>> {
+    place(e, vm, id, overridden.map(Placement::Pose))
+}
+
+enum Placement {
+    Pose(Pose),
+    Command(Pose, Vec3),
+}
+
+pub(super) fn at_scale(
+    e: &Engine,
+    vm: &mut Runtime,
+    id: i32,
+    pose: Pose,
+    scale: Vec3,
+) -> R<Option<ShapeQuery>> {
+    place(e, vm, id, Some(Placement::Command(pose, scale)))
+}
+
+// Both explicit-pose query entry points reach Mat4::from_quat before
+// ShapeQuery can validate the pose. Check the same invariants here.
+fn validate_pose(pose: Pose) -> R<()> {
+    if !pose.translation.is_finite() || !pose.rotation.is_normalized() {
+        return Err(host("invalid collider query pose"));
+    }
+    Ok(())
+}
+
+fn command_matrix(pose: Pose, scale: Vec3) -> R<Mat4> {
+    validate_pose(pose)?;
+    if !scale.is_finite() {
+        return Err(host("invalid closest-point command scale"));
+    }
+    // Preserve signs when placing the local center and mesh vertices.
+    // Primitive extents are lengths of the transformed basis vectors.
+    Ok(Mat4::from_scale_rotation_translation(scale, pose.rotation, pose.translation))
+}
+
+fn place(
+    e: &Engine,
+    vm: &mut Runtime,
+    id: i32,
+    overridden: Option<Placement>,
 ) -> R<Option<ShapeQuery>> {
     let w = e.world()?;
     let obj = w.obj(id)?;
@@ -113,15 +158,22 @@ pub(super) fn at_pose(
     {
         return Ok(None);
     }
-    let tr = w.transform_of(c.go)?;
-    let mut matrix = w.world_matrix(tr)?;
-    let mut rotation = w.world_rotation(tr)?;
-    if let Some(p) = overridden {
-        let delta = Mat4::from_quat(p.rotation * rotation.inverse());
-        matrix = delta * matrix;
-        matrix.w_axis = p.translation.extend(1.);
-        rotation = p.rotation;
-    }
+    let (matrix, rotation) = match overridden {
+        Some(Placement::Command(p, scale)) => (command_matrix(p, scale)?, p.rotation),
+        placement => {
+            let tr = w.transform_of(c.go)?;
+            let mut matrix = w.world_matrix(tr)?;
+            let mut rotation = w.world_rotation(tr)?;
+            if let Some(Placement::Pose(p)) = placement {
+                validate_pose(p)?;
+                let delta = Mat4::from_quat(p.rotation * rotation.inverse());
+                matrix = delta * matrix;
+                matrix.w_axis = p.translation.extend(1.);
+                rotation = p.rotation;
+            }
+            (matrix, rotation)
+        }
+    };
     if obj.class == 64 {
         let convex = c.fields.bool("m_Convex").unwrap_or(false);
         drop(w);
@@ -155,6 +207,30 @@ pub(super) fn capsule(a: Vec3, b: Vec3, radius: f32) -> R<ShapeQuery> {
 mod tests {
     use super::*;
     use crate::managed::Value as Field;
+    #[test]
+    fn closest_command_preserves_signed_center_and_absolute_extents() {
+        let fields = Fields(vec![
+            ("m_Center".into(), Field::Floats(vec![1., 0., 0.])),
+            ("m_Size".into(), Field::Floats(vec![2., 2., 2.])),
+        ]);
+        let pose = Pose {
+            translation: Vec3::new(5., 4., 0.),
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        };
+        let matrix = command_matrix(pose, Vec3::new(-2., 1., 1.)).unwrap();
+        let query = primitive(65, &fields, matrix, pose.rotation).unwrap();
+        let outside = query.closest_point(Vec3::new(9., 8., 0.));
+        assert!(outside.abs_diff_eq(Vec3::new(6., 4., 0.), 1e-5));
+        let inside = Vec3::new(5., 1., 0.);
+        assert!(query.closest_point(inside).abs_diff_eq(inside, 1e-5));
+        assert!(command_matrix(pose, Vec3::NAN).is_err());
+        assert!(validate_pose(Pose::at(Vec3::NAN)).is_err());
+        assert!(validate_pose(Pose {
+            rotation: Quat::from_xyzw(0., 0., 0., 0.),
+            ..pose
+        }).is_err());
+    }
+
     #[test]
     fn offset_rotated_box_produces_world_hit_and_bounds() {
         let f = Fields(vec![

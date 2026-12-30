@@ -9,6 +9,16 @@
 //! is the decoded channels as Float32 (blend indices as UInt32) in stream 0.
 //! Optimize* keep the data order, which is a valid result of those calls.
 use super::*;
+mod plugin;
+mod blend;
+mod metrics;
+mod managed_views;
+pub(crate) mod device;
+pub(crate) mod weights;
+mod staged;
+pub(crate) use staged::Staged;
+pub(crate) use plugin::release_stale_views;
+use plugin::plugin_view;
 use crate::native::gfx::{MeshSkin, SubMesh};
 use std::collections::HashMap;
 
@@ -37,6 +47,22 @@ struct Descriptor {
 }
 
 impl Descriptor {
+    // GetSubMesh copies baseVertex and firstVertex independently.
+    // 2019.4 Win64 0x702d83/0x702df4 and 6000.7 Linux 0x2ebd5a0
+    // take the minimum of raw indices. Only addressing vertices (and
+    // validating a supplied range) adds the base, exactly once.
+    fn vertex_range(&self, capacity: usize) -> R<std::ops::Range<usize>> {
+        let first = u64::from(self.base_vertex as u32) + u64::from(self.first_vertex as u32);
+        let end = first + u64::from(self.vertex_count as u32);
+        if end > capacity as u64 {
+            return Err(super::lod::invalid(format!(
+                "Invalid submesh vertex range: vertex buffer has {capacity} vertices (baseVertex={}, firstVertex={}, vertexCount={})",
+                self.base_vertex, self.first_vertex, self.vertex_count
+            )));
+        }
+        Ok(first as usize..end as usize)
+    }
+
     fn recalculate(&mut self, positions: &[Vec3], indices: &[u32]) {
         let mut first = i64::MAX;
         let mut last = i64::MIN;
@@ -44,8 +70,8 @@ impl Descriptor {
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for &index in indices {
             let vertex = i64::from(index) + i64::from(self.base_vertex);
-            first = first.min(vertex);
-            last = last.max(vertex);
+            first = first.min(i64::from(index));
+            last = last.max(i64::from(index));
             if let Some(position) = usize::try_from(vertex).ok().and_then(|i| positions.get(i)) {
                 min = min.min(*position);
                 max = max.max(*position);
@@ -64,9 +90,54 @@ impl Descriptor {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Buffers {
     layout: Vec<Attr>,
+    pub(super) uv_metrics: Option<[f32; 2]>,
+    typed: Option<TypedChannels>,
     indices: Vec<u32>,
     explicit_index: bool,
     descriptors: HashMap<i32, Descriptor>,
+}
+
+/// High-level writes lose the original lane count/format once expanded
+/// to floats. Keep those facts alongside the mesh's existing CPU staging
+/// state, never infer dimensions from zero lanes or the values of colors.
+#[derive(Clone, Copy, Debug, Default)]
+struct TypedChannels {
+    revision: u64,
+    color_format: Option<i32>,
+    uv_dimensions: [u8; 8],
+}
+
+impl Buffers {
+    pub(super) fn advance_typed(&mut self, previous: u64, current: u64) {
+        if let Some(state) = &mut self.typed {
+            if state.revision == previous {
+                state.revision = current;
+            } else {
+                // The id was replaced by a different geometry.
+                self.typed = None;
+            }
+        }
+    }
+}
+
+pub(super) fn record_channel(
+    e: &Engine, id: i32, attr: i32, format: i32, dim: i32, count: usize,
+) -> R<()> {
+    if !(3..=11).contains(&attr) { return Ok(()); }
+    let mut gfx = e.gfx()?;
+    let revision = gfx.meshes.get(&id).ok_or_else(|| host("missing typed Mesh"))?.revision;
+    let b = gfx.mesh_buffers.entry(id).or_default();
+    if !b.layout.is_empty() { return Ok(()); }
+    let typed = b.typed.get_or_insert_with(TypedChannels::default);
+    if typed.revision != revision {
+        *typed = TypedChannels { revision, ..Default::default() };
+    }
+    if attr == 3 {
+        typed.color_format = (count != 0).then_some(format);
+    } else {
+        typed.uv_dimensions[(attr - 4) as usize] = if count == 0 { 0 } else { dim as u8 };
+    }
+    Ok(())
 }
 
 pub(super) fn repack_existing(e:&Engine,id:i32) -> R<()> {
@@ -114,14 +185,14 @@ pub(super) fn allocate_index_buffer(
     id: i32,
     count: usize,
     format: i32,
-    explicit_index: bool,
+    checked: bool,
 ) -> R<()> {
     if !matches!(format, 0 | 1)
         || vm.resource_limits().max_native_allocation_bytes.is_some_and(|limit| count > limit / 4)
     {
         return Err(host("mesh index buffer format or size out of range"));
     }
-    if explicit_index {
+    if checked {
         let data = mesh(e, id)?;
         if data.script_access_disabled || count > crate::MAX_OBJECTS {
             return Err(host("inaccessible Mesh or excessive index buffer count"));
@@ -137,6 +208,7 @@ pub(super) fn allocate_index_buffer(
     indices.resize(count, 0);
     update(e, id, |m| {
         m.index_format = format;
+        m.lods = None;
         m.index_starts.clear();
         m.submeshes.clear();
         m.submeshes.push(SubMesh::default());
@@ -144,8 +216,23 @@ pub(super) fn allocate_index_buffer(
     let mut gfx = e.gfx()?;
     let b = gfx.mesh_buffers.entry(id).or_default();
     b.indices = indices;
-    b.explicit_index = explicit_index;
+    b.explicit_index = true;
     b.descriptors.clear();
+    Ok(())
+}
+
+/// Narrowing a multi-level Mesh changes the visible descriptor, not
+/// the backing allocation, vertex bounds, topology or base vertex.
+pub(super) fn collapse_descriptors(e: &Engine, id: i32) -> R<()> {
+    let data = mesh(e, id)?;
+    if let Some(b) = e.gfx()?.mesh_buffers.get_mut(&id) {
+        for (&idx, d) in &mut b.descriptors {
+            if let Some(sub) = data.submeshes.get(idx as usize) {
+                d.index_start = data.index_start(idx as usize) as i32;
+                d.index_count = sub.indices.len() as i32;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -225,7 +312,12 @@ pub(super) fn explicit_layout(e: &Engine, id: i32) -> R<Option<Vec<Attr>>> {
 /// Use the same decoded channels and buffer state as the old managed API.
 /// Validation of a specific ABI and of descriptor bytes belongs to its caller.
 pub(super) fn set_layout(e: &Engine, id: i32, count: usize, attrs: Vec<Attr>) -> R<()> {
-    e.gfx()?.mesh_buffers.entry(id).or_default().layout = attrs.clone();
+    {
+        let mut gfx = e.gfx()?;
+        let b = gfx.mesh_buffers.entry(id).or_default();
+        b.layout = attrs.clone();
+        b.typed = None;
+    }
     update(e, id, |m| {
         m.positions.resize(count, Vec3::ZERO);
         let has = |x: i32| attrs.iter().any(|a| a.attr == x);
@@ -237,6 +329,8 @@ pub(super) fn set_layout(e: &Engine, id: i32, count: usize, attrs: Vec<Attr>) ->
         }
         if has(12) || has(13) {
             let skin = std::sync::Arc::make_mut(m.skin.get_or_insert_with(Default::default));
+            skin.weight_layout = None;
+            skin.packed_weights = Default::default();
             skin.weights.resize(count, [0.0; 4]);
             skin.joints.resize(count, [0; 4]);
         }
@@ -267,7 +361,24 @@ pub(super) fn layout(e: &Engine, id: i32) -> R<Vec<Attr>> {
         return Ok(b.layout.clone());
     }
     let m = mesh(e, id)?;
-    Ok(default_layout(&m))
+    runtime_layout(e, id, &m, false)
+}
+
+pub(super) fn runtime_layout(e: &Engine, id: i32, m: &MeshData, strict: bool) -> R<Vec<Attr>> {
+    let typed = e.gfx()?.mesh_buffers.get(&id)
+        .and_then(|b| b.typed).filter(|t| t.revision == m.revision).unwrap_or_default();
+    let mut attrs = default_layout(m);
+    for a in &mut attrs {
+        match a.attr {
+            3 if typed.color_format.is_some() => a.format = typed.color_format.unwrap(),
+            4..=11 if typed.uv_dimensions[(a.attr - 4) as usize] != 0 => {
+                a.dim = i32::from(typed.uv_dimensions[(a.attr - 4) as usize]);
+            }
+            3..=13 if strict => return Err(host("Mesh vertex channel has no verified storage layout")),
+            _ => {}
+        }
+    }
+    Ok(attrs)
 }
 
 fn write_component(out: &mut Vec<u8>, format: i32, v: f32) {
@@ -361,6 +472,8 @@ fn decode_stream(m: &mut MeshData, layout: &[Attr], stream: i32, bytes: &[u8], f
                 4..=11 => { let set = &mut m.uv[(a.attr - 4) as usize]; set.resize(n, Vec4::ZERO); set[i] = Vec4::new(get(0, 0.0), get(1, 0.0), get(2, 0.0), get(3, 0.0)) }
                 12 | 13 => {
                     let skin = std::sync::Arc::make_mut(m.skin.get_or_insert_with(Default::default));
+                    skin.weight_layout = None;
+                    skin.packed_weights = Default::default();
                     skin.weights.resize(n, [0.0; 4]);
                     skin.joints.resize(n, [0; 4]);
                     for k in 0..(a.dim as usize).min(4) {
@@ -481,7 +594,7 @@ fn native_bytes(vm: &mut Runtime, ptr: &Value, start: i32, count: i32, elem: i32
     Ok(vm.read_native(base + offset, count.max(0) as usize * elem.max(0) as usize)?)
 }
 
-fn indices_from(bytes: &[u8], elem: usize) -> Vec<u32> {
+pub(super) fn indices_from(bytes: &[u8], elem: usize) -> Vec<u32> {
     if elem == 2 {
         bytes.chunks_exact(2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]]))).collect()
     } else {
@@ -516,15 +629,9 @@ pub(super) fn set_index_data(e: &Engine, id: i32, values: Vec<u32>, first: i32) 
 }
 
 /// A submesh's indices, optionally with its base vertex applied.
-fn submesh_indices(e: &Engine, id: i32, submesh: i32, base: bool) -> R<Vec<u32>> {
-    let m = mesh(e, id)?;
-    let s = usize::try_from(submesh).ok().and_then(|i| m.submeshes.get(i)).ok_or_else(|| host(format!("submesh index {submesh} out of range")))?;
-    Ok(s.indices.iter().map(|i| if base { i + s.base_vertex } else { *i }).collect())
-}
-
-fn fill_ints(vm: &mut Runtime, target: &Value, values: &[u32], u16_out: bool) -> R<()> {
+fn fill_ints(vm: &mut Runtime, target: &Value, values: &[i32], u16_out: bool) -> R<()> {
     let element = vm.builtin(if u16_out { "System.UInt16" } else { "System.Int32" });
-    let items: Vec<Value> = values.iter().map(|&v| Value::I32(if u16_out { (v & 0xffff) as i32 } else { v as i32 })).collect();
+    let items: Vec<Value> = values.iter().map(|&v| Value::I32(if u16_out { v & 0xffff } else { v })).collect();
     match target {
         // 2018 `out T[]`: a new array.
         Value::ByRef(_) => {
@@ -590,6 +697,33 @@ fn descriptor_from(e: &Engine, vm: &mut Runtime, v: &Value) -> R<Descriptor> {
     Ok(d)
 }
 
+// 6000.7 Linux: single descriptor at 0x2d04913/0x2d049d0, whole
+// table at 0x2d0abd9/0x2d0ad67. A descriptor can invalidate existing
+// LODs even when the slice itself is valid within the index buffer.
+fn validate_descriptor_lods(
+    m: &MeshData, index: usize, topology: i32, count: i32, flags: i32,
+) -> R<()> {
+    if m.lod_count() < 2 {
+        return Ok(());
+    }
+    if topology != 0 {
+        return Err(super::lod::invalid("Only triangle topology is supported with mesh LOD"));
+    }
+    // DontValidateLodRanges is independent of DontValidateIndices.
+    // A new submesh which has no prior table defaults to its entire range.
+    if flags & 16 == 0 && let Some(row) = m.lods.as_ref().and_then(|t| t.ranges.get(index)) {
+        let n = u32::try_from(count).map_err(|_| super::lod::invalid("Negative submesh count"))?;
+        for &[start, len] in row {
+            if start > n || len > n - start {
+                return Err(super::lod::invalid(format!(
+                    "Lod Range outside of submesh indices - got startIndex = {start} indexCount = {len} should be [0,{n})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn set_submesh_from_staged_indices(
     e: &Engine,
     vm: &mut Runtime,
@@ -608,11 +742,18 @@ pub(super) fn set_submesh_from_staged_indices(
     let index = usize::try_from(index).ok().filter(|i| *i < current.submeshes.len())
         .ok_or_else(|| host("submesh is out of range"))?;
     if modern
-        && (current.script_access_disabled || flags != 0 || d.topology != 0 || count % 3 != 0
-            || d.base_vertex < 0)
+        && (current.script_access_disabled || !(0..=5).contains(&d.topology) || d.topology == 1
+            || d.topology == 0 && count % 3 != 0 || d.base_vertex < 0)
     {
-        return Err(host("only accessible default-flag staged triangle submeshes are verified"));
+        return Err(host("inaccessible Mesh or malformed submesh descriptor"));
     }
+    validate_descriptor_lods(&current, index, d.topology, d.index_count, flags)?;
+    let vertex_count = current.positions.len();
+    if modern && !recalculate && flags & 1 == 0 {
+        d.vertex_range(vertex_count)?;
+    }
+    drop(current);
+    publish_indices(e, id)?;
     let indices = {
         let gfx = e.gfx()?;
         let b = gfx.mesh_buffers.get(&id).filter(|b| !modern || b.explicit_index)
@@ -620,11 +761,10 @@ pub(super) fn set_submesh_from_staged_indices(
         b.indices.get(start..end).ok_or_else(|| host("submesh index range exceeds the index buffer"))?.to_vec()
     };
     if modern && indices.iter().any(|&n| (n as usize).checked_add(d.base_vertex as usize)
-            .is_none_or(|vertex| vertex >= current.positions.len()))
+            .is_none_or(|vertex| vertex >= vertex_count))
     {
         return Err(host("published triangle index exceeds the vertex buffer"));
     }
-    drop(current);
     update(e, id, |m| {
         if recalculate {
             d.recalculate(&m.positions, &indices);
@@ -639,6 +779,37 @@ pub(super) fn set_submesh_from_staged_indices(
     Ok(())
 }
 
+/// Give a mesh whose indices came through the managed setters the explicit
+/// index buffer submesh descriptors address: its submeshes back to back.
+fn publish_indices(e: &Engine, id: i32) -> R<()> {
+    if e.gfx()?.mesh_buffers.get(&id).is_some_and(|b| b.explicit_index) {
+        return Ok(());
+    }
+    let m = mesh(e, id)?;
+    let (mut indices, mut starts, mut descriptors) = (Vec::new(), Vec::new(), HashMap::new());
+    for (i, sub) in m.submeshes.iter().enumerate() {
+        let mut d = Descriptor {
+            index_start: indices.len() as i32,
+            index_count: sub.indices.len() as i32,
+            topology: sub.topology,
+            base_vertex: sub.base_vertex as i32,
+            ..Descriptor::default()
+        };
+        d.recalculate(&m.positions, &sub.indices);
+        starts.push(indices.len() as u32);
+        descriptors.insert(i as i32, d);
+        indices.extend_from_slice(&sub.indices);
+    }
+    drop(m);
+    update(e, id, |m| m.index_starts = starts)?;
+    let mut gfx = e.gfx()?;
+    let b = gfx.mesh_buffers.entry(id).or_default();
+    b.indices = indices;
+    b.descriptors = descriptors;
+    b.explicit_index = true;
+    Ok(())
+}
+
 /// Replace the whole descriptor table after validating *all* slices of
 /// the existing explicit index buffer. A malformed second entry does not
 /// publish the otherwise valid first entry or erase the earlier table.
@@ -646,11 +817,21 @@ pub(super) fn replace_staged_submeshes(
     e: &Engine,
     id: i32,
     incoming: &[[u8; 48]],
+    flags: i32,
 ) -> R<()> {
     let m = mesh(e, id)?;
     if m.script_access_disabled || incoming.len() > 65_536 {
         return Err(host("invalid or inaccessible Mesh submesh table"));
     }
+    if m.lod_count() > 1 {
+        for (index, record) in incoming.iter().enumerate() {
+            let field = |p: usize| i32::from_le_bytes(record[p..p+4].try_into().expect("descriptor field width"));
+            validate_descriptor_lods(&m, index, field(24), field(32), flags)?;
+        }
+    }
+    drop(m);
+    publish_indices(e, id)?;
+    let m = mesh(e, id)?;
     let (ranges, descs, parts) = {
         let gfx = e.gfx()?;
         let b = gfx.mesh_buffers.get(&id).filter(|b| b.explicit_index)
@@ -672,8 +853,9 @@ pub(super) fn replace_staged_submeshes(
             let start = usize::try_from(desc.index_start).map_err(|_| host("negative submesh start"))?;
             let count = usize::try_from(desc.index_count).map_err(|_| host("negative submesh count"))?;
             let end = start.checked_add(count).ok_or_else(|| host("submesh index extent overflow"))?;
-            if desc.topology != 0 || desc.base_vertex < 0 || count % 3 != 0 {
-                return Err(host("only verified staged triangle descriptors are accepted"));
+            if !(0..=5).contains(&desc.topology) || desc.topology == 1 || desc.base_vertex < 0
+                || desc.topology == 0 && count % 3 != 0 {
+                return Err(host("malformed submesh descriptor"));
             }
             let indices = b.indices.get(start..end).ok_or_else(|| host("submesh index extent exceeds stage"))?;
             if indices.iter().any(|&n| (n as usize).checked_add(desc.base_vertex as usize)
@@ -685,11 +867,25 @@ pub(super) fn replace_staged_submeshes(
             if count > 0 {
                 intervals.push((start, end));
             }
-            if intervals.len() > b.indices.len() / 3 {
-                return Err(host("too many staged triangle ranges"));
-            }
+            // A non-empty point range can consume just one index. The
+            // assigned-index budget and disjointness check cover all
+            // topologies, including submeshes shorter than a triangle.
             starts.push(desc.index_start as u32);
-            desc.recalculate(&m.positions, indices);
+            // DontRecalculateBounds preserves all three supplied fields,
+            // including the raw firstVertex and caller-defined extents.
+            if flags & 8 == 0 {
+                desc.recalculate(&m.positions, indices);
+            } else {
+                let v = |p| Vec3::new(
+                    f32::from_bits(field(p) as u32),
+                    f32::from_bits(field(p + 4) as u32),
+                    f32::from_bits(field(p + 8) as u32),
+                );
+                desc.bounds = (v(0), v(12));
+                desc.first_vertex = field(40);
+                desc.vertex_count = field(44);
+                desc.vertex_range(m.positions.len())?;
+            }
             descs.insert(i as i32, desc);
             parts.push(SubMesh { topology: desc.topology, indices: indices.to_vec(), base_vertex: desc.base_vertex as u32 });
         }
@@ -708,26 +904,73 @@ pub(super) fn replace_staged_submeshes(
     Ok(())
 }
 
+pub(super) fn combined_range(
+    e: &Engine, id: i32, m: &MeshData, sub: usize,
+) -> R<std::ops::Range<usize>> {
+    let stored = e.gfx()?.mesh_buffers.get(&id).and_then(|b| b.descriptors.get(&(sub as i32)).copied());
+    let d = stored.unwrap_or_else(|| derived(m, sub));
+    d.vertex_range(m.positions.len())
+}
+
 pub(super) fn read_submesh_descriptor(e: &Engine, vm: &mut Runtime, id: i32, index: i32) -> R<Value> {
     let m = mesh(e, id)?;
-    let s = m.submeshes.get(index as usize).ok_or_else(|| host(format!("submesh index {index} out of range")))?;
+    if index < 0 || index as usize >= m.submeshes.len() {
+        return Err(host(format!("submesh index {index} out of range")));
+    }
     let stored = e.gfx()?.mesh_buffers.get(&id).and_then(|b| b.descriptors.get(&index).copied());
-    let start = m.index_start(index as usize);
-    let d = stored.unwrap_or_else(|| {
-        let mut d = Descriptor {
-            index_start: start as i32,
-            index_count: s.indices.len() as i32,
-            topology: s.topology,
-            base_vertex: s.base_vertex as i32,
-            ..Descriptor::default()
-        };
-        d.recalculate(&m.positions, &s.indices);
-        d
-    });
+    let d = stored.unwrap_or_else(|| derived(&m, index as usize));
     descriptor_value(e, vm, d)
 }
 
+fn index_arg(v: &Value) -> R<usize> {
+    usize::try_from(v.as_i32()?).ok().filter(|n| *n <= 1 << 24).ok_or_else(|| host("submesh range"))
+}
+
+fn managed_layout(e: &Engine, vm: &mut Runtime, array: &Value) -> R<Vec<Attr>> {
+    let items = if array.is_null() { Vec::new() } else { vm.array_values(array)? };
+    let mut attrs = Vec::with_capacity(items.len());
+    for item in &items {
+        let f = e.layouts.read(vm, "UnityEngine.Rendering.VertexAttributeDescriptor", item)?;
+        attrs.push(Attr { attr: f[0] as i32, format: f[1] as i32, dim: f[2] as i32, stream: f[3] as i32 });
+    }
+    Ok(attrs)
+}
+
+/// The descriptor of a submesh which no script described.
+fn derived(m: &MeshData, index: usize) -> Descriptor {
+    let s = &m.submeshes[index];
+    let mut d = Descriptor {
+        index_start: m.index_start(index) as i32,
+        index_count: s.indices.len() as i32,
+        topology: s.topology,
+        base_vertex: s.base_vertex as i32,
+        ..Descriptor::default()
+    };
+    d.recalculate(&m.positions, &s.indices);
+    d
+}
+
+/// Replace one channel {attribute, format, dimension} from packed values.
+pub(super) fn write_channel(e: &Engine, id: i32, [attr, format, dim]: [i32; 3], bytes: &[u8], start: usize, count: usize) -> R<()> {
+    let elem = format_size(format)? * usize::try_from(dim).map_err(|_| host("mesh channel dimension"))?;
+    let bytes = bytes.get(start * elem..(start + count) * elem).ok_or_else(|| host("mesh channel range"))?;
+    let layout = [Attr { attr, format, dim, stream: 0 }];
+    let mut result = Ok(());
+    update(e, id, |m| {
+        if attr == 0 {
+            m.positions.resize(count, Vec3::ZERO);
+        }
+        result = decode_stream(m, &layout, 0, bytes, 0, count);
+    })?;
+    result
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    staged::install(vm, e);
+    device::install(vm, e);
+    weights::install(vm, e);
+    blend::install(vm, e);
+    managed_views::install(vm,e);
     const M: &str = "UnityEngine.Mesh";
     fn me(e: &Engine, a: &[Value]) -> R<i32> { e.world()?.id(&a[0]) }
     on(vm, e, M, &["FromInstanceID"], 1, true, |e, _, a| {
@@ -737,20 +980,28 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     });
     on(vm, e, M, &["MarkModified"], 0, false, |e, _, a| { let id = me(e, a)?; update(e, id, |_| {})?; Ok(None) });
     on(vm, e, M, &["OptimizeImpl", "OptimizeIndexBuffersImpl", "OptimizeReorderVertexBufferImpl"], 0, false, |_, _, _| Ok(None));
-    // No native graphics buffers are exposed.
-    on(vm, e, M, &["GetNativeIndexBufferPtr"], 0, false, |_, _, _| Ok(Some(Value::NativeInt(0))));
-    on(vm, e, M, &["GetNativeVertexBufferPtr"], 1, false, |_, _, _| Ok(Some(Value::NativeInt(0))));
+    for (name, old, arity) in [
+        ("GetNativeIndexBufferPtr","INTERNAL_CALL_GetNativeIndexBufferPtr",0),
+        ("GetNativeVertexBufferPtr","INTERNAL_CALL_GetNativeVertexBufferPtr",1),
+    ] {
+        let read=move |e:&Engine,vm:&mut Runtime,a:&[Value]| {
+            let id=me(e,a)?;
+            let stream=if arity==1 { Some(a[1].as_i32()?) } else { None };
+            plugin_view(e,vm,id,stream)
+        };
+        on(vm,e,M,&[name],arity,false,move |e,vm,a| read(e,vm,a).map(Some));
+        on(vm,e,M,&[old],arity+2,true,move |e,vm,a| {
+            let value=read(e,vm,a)?;
+            crate::native::math::put(vm,&a[arity+1],value)?;
+            Ok(None)
+        });
+    }
 
     // ---- Layout ----
     on(vm, e, M, &["SetVertexBufferParams", "SetVertexBufferParamsFromArray"], 2, false, |e, vm, a| {
         let id = me(e, a)?;
         let count = a[1].as_i32()?.max(0) as usize;
-        let items = if a[2].is_null() { Vec::new() } else { vm.array_values(&a[2])? };
-        let mut attrs = Vec::with_capacity(items.len());
-        for item in &items {
-            let f = e.layouts.read(vm, "UnityEngine.Rendering.VertexAttributeDescriptor", item)?;
-            attrs.push(Attr { attr: f[0] as i32, format: f[1] as i32, dim: f[2] as i32, stream: f[3] as i32 });
-        }
+        let attrs = managed_layout(e, vm, &a[2])?;
         for a in &attrs {
             format_size(a.format)?;
             if !(1..=4).contains(&a.dim) {
@@ -866,6 +1117,56 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         set_index_data(e, id, indices_from(&bytes, elem as usize), a[3].as_i32()?)?;
         Ok(None)
     });
+    on(vm, e, M, &["SetVertexBufferParamsFromPtr"], 3, false, |e, vm, a| {
+        let id = me(e, a)?;
+        let (count, n) = (a[1].as_i32()?.max(0) as usize, a[3].as_i32()?.clamp(0, 14) as usize);
+        let bytes = if n == 0 { Vec::new() } else { vm.read_native(a[2].as_native_int()? as usize, n * 16)? };
+        let word = |b: &[u8], i: usize| i32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        let attrs: Vec<Attr> = bytes
+            .chunks_exact(16)
+            .map(|b| Attr { attr: word(b, 0), format: word(b, 1), dim: word(b, 2), stream: word(b, 3) })
+            .collect();
+        for a in &attrs {
+            format_size(a.format)?;
+            if !(1..=4).contains(&a.dim) {
+                return Err(host(format!("vertex attribute dimension {} out of range", a.dim)));
+            }
+        }
+        set_layout(e, id, count, attrs)?;
+        Ok(None)
+    });
+    // `SetSubMeshes`: the listed descriptors replace every submesh.
+    for native in [false, true] {
+        let name = if native { "SetAllSubMeshesAtOnceFromNativeArray" } else { "SetAllSubMeshesAtOnceFromArray" };
+        on(vm, e, M, &[name], 4, false, move |e, vm, a| {
+            let id = me(e, a)?;
+            let (start, count) = (index_arg(&a[2])?, index_arg(&a[3])?);
+            let values: Vec<Value> = if native {
+                let ty = e.managed_type(vm, "UnityEngine.Rendering.SubMeshDescriptor")?;
+                let size = vm.unmanaged_size(&ty)?.ok_or_else(|| host("SubMeshDescriptor layout"))?;
+                let base = a[1].as_native_int()? as usize;
+                (start..start + count).map(|i| vm.native_typed_read(base + i * size, &ty)).collect::<R<_>>()?
+            } else {
+                let all = vm.array_values(&a[1])?;
+                all.get(start..start + count).ok_or_else(|| host("submesh descriptor range"))?.to_vec()
+            };
+            publish_indices(e, id)?;
+            update(e, id, |m| {
+                m.submeshes = vec![super::SubMesh::default(); count];
+                m.index_starts.clear();
+            })?;
+            for (i, v) in values.iter().enumerate() {
+                set_submesh_from_staged_indices(e, vm, id, i as i32, v, a[4].as_i32()?, false)?;
+            }
+            Ok(None)
+        });
+    }
+    metrics::install(vm, e);
+    // GraphicsBuffer.Target: Vertex 1, Index 2.
+    crate::native::bind::props::table(vm, e, M, &[
+        ("vertexBufferTarget", "crysirror.vertexBufferTarget", crate::native::bind::props::P::Int(1)),
+        ("indexBufferTarget", "crysirror.indexBufferTarget", crate::native::bind::props::P::Int(2)),
+    ]);
     // A submesh takes its indices from the index buffer range it names.
     on(vm, e, M, &["SetSubMesh_Injected"], 3, false, |e, vm, a| {
         let id = me(e, a)?;
@@ -879,10 +1180,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         crate::native::math::put(vm, &a[2], v)?;
         Ok(None)
     });
-    for (names, u16_out) in [(&["GetIndicesNonAllocImpl", "GetTrianglesNonAllocImpl"][..], false), (&["GetIndicesNonAllocImpl16", "GetTrianglesNonAllocImpl16"], true)] {
-        on(vm, e, M, names, 3, false, move |e, vm, a| {
+    for (name, triangles, u16_out) in [
+        ("GetIndicesNonAllocImpl", false, false),
+        ("GetTrianglesNonAllocImpl", true, false),
+        ("GetIndicesNonAllocImpl16", false, true),
+        ("GetTrianglesNonAllocImpl16", true, true),
+    ] {
+        on(vm, e, M, &[name], 3, false, move |e, vm, a| {
             let id = me(e, a)?;
-            let values = submesh_indices(e, id, a[2].as_i32()?, bool_arg(&a[3])?)?;
+            let data = mesh(e, id)?;
+            let values = modern_index_queries::rows(e, &data, a[2].as_i32()?, bool_arg(&a[3])?, triangles, 0)?;
             fill_ints(vm, &a[1], &values, u16_out)?;
             Ok(None)
         });
@@ -896,15 +1203,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         let elem = format_size(format)? as i32 * dim;
         let (start, count) = (a[6].as_i32()?, a[7].as_i32()?);
         let bytes = native_bytes(vm, &a[4], start, count, elem)?;
-        let layout = [Attr { attr, format, dim, stream: 0 }];
-        let mut result = Ok(());
-        update(e, id, |m| {
-            if attr == 0 {
-                m.positions.resize(count.max(0) as usize, Vec3::ZERO);
-            }
-            result = decode_stream(m, &layout, 0, &bytes, 0, count.max(0) as usize);
-        })?;
-        result?;
+        write_channel(e, id, [attr, format, dim], &bytes, 0, count.max(0) as usize)?;
         Ok(None)
     });
     }
@@ -930,36 +1229,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         repack_existing(e,id)?;
         Ok(None)
     });
-    // InternalSetBoneWeights: a byte count per vertex and BoneWeight1
-    // records (float weight, int index); the four largest are kept.
+    // The earlier instance call and the newer IntPtr call both consume
+    // one byte per vertex followed by a separate array of BoneWeight1.
     on(vm, e, M, &["InternalSetBoneWeights"], 4, false, |e, vm, a| {
-        let id = me(e, a)?;
-        let counts = native_bytes(vm, &a[1], 0, a[2].as_i32()?, 1)?;
-        let weights = native_bytes(vm, &a[3], 0, a[4].as_i32()?, 8)?;
-        let mut joints = Vec::with_capacity(counts.len());
-        let mut w4 = Vec::with_capacity(counts.len());
-        let mut at = 0usize;
-        for &n in &counts {
-            let mut list: Vec<(f32, u16)> = (0..n as usize)
-                .filter_map(|k| weights.get((at + k) * 8..(at + k) * 8 + 8))
-                .map(|b| (f32::from_le_bytes(b[..4].try_into().unwrap()), i32::from_le_bytes(b[4..].try_into().unwrap()) as u16))
-                .collect();
-            at += n as usize;
-            list.sort_by(|x, y| y.0.total_cmp(&x.0));
-            let mut j = [0u16; 4];
-            let mut w = [0f32; 4];
-            for (k, (weight, bone)) in list.into_iter().take(4).enumerate() {
-                j[k] = bone;
-                w[k] = weight;
-            }
-            joints.push(j);
-            w4.push(w);
-        }
-        update(e, id, |m| {
-            let skin: &mut MeshSkin = std::sync::Arc::make_mut(m.skin.get_or_insert_with(Default::default));
-            skin.joints = joints;
-            skin.weights = w4;
-        })?;
+        weights::set_weights(e, vm, me(e, a)?, &a[1..])?;
         Ok(None)
     });
 }

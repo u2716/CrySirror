@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Unity's fixed simulation consumes forces once; scene transforms and
 //! managed Rigidbody getters share the persistent CrySirror physics world.
+mod articulation;
 mod calls;
+mod commands;
+mod events;
+pub(in crate::native) mod joints;
 mod scene;
 mod simulation;
 pub(super) mod wheels;
@@ -40,6 +44,9 @@ pub(crate) struct Dynamics {
     bodies: BTreeMap<i32, Tracked>,
     pending: Vec<(i32, Effort)>,
     meshes: BTreeMap<i32, scene::LiveMesh>,
+    contacts: crysirror_physics::ContactTracker,
+    joints: BTreeMap<i32, joints::Linked>,
+    ground: Option<BodyHandle>,
 }
 
 fn key(id: i32) -> BodyKey {
@@ -52,17 +59,23 @@ fn same(a: Pose, b: Pose) -> bool {
     a.translation.abs_diff_eq(b.translation, 1e-6) && a.rotation.dot(b.rotation).abs() > 1. - 1e-6
 }
 
-/// Collider pairs passed to Physics.IgnoreCollision, applied to new worlds.
-fn ignored_pairs() -> R<MutexGuard<'static, std::collections::BTreeSet<(i32, i32)>>> {
-    static PAIRS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<(i32, i32)>>> = std::sync::OnceLock::new();
-    PAIRS.get_or_init(Default::default).lock().map_err(|_| host("ignored collider pairs lock"))
-}
-
 /// The rigidbody a collider belongs to (its own or an ancestor's).
 pub(super) fn body_of(e: &Engine, collider: i32) -> R<Option<i32>> {
     let w = e.world()?;
     let tr = w.transform_of(w.owner(collider)?)?;
     scene::owning_body(&w, tr)
+}
+
+/// Keep the same actor-level collision gate as scene::actors for casts,
+/// overlaps and ray queries, including colliders on nested child objects.
+pub(super) fn query_enabled(w: &crate::native::world::World, go: i32) -> R<bool> {
+    let Some(owner) = scene::owning_body(w, w.transform_of(go)?)? else {
+        return Ok(true);
+    };
+    let crate::native::world::Kind::Component(c) = &w.obj(owner)?.kind else {
+        return Err(host("invalid collider owner"));
+    };
+    Ok(c.fields.bool("m_DetectCollisions") != Some(false))
 }
 
 /// Layers the given layer collides with (the layer collision matrix row).
@@ -72,12 +85,29 @@ pub(super) fn collision_mask(e: &Engine, layer: u32) -> R<u32> {
 }
 
 pub(super) fn ignore_collision(e: &Engine, a: i32, b: i32, ignore: bool) -> R<()> {
-    let pair = (a.min(b), a.max(b));
-    if ignore { ignored_pairs()?.insert(pair); } else { ignored_pairs()?.remove(&pair); }
-    if let Some(d) = lock(e)?.as_mut() {
-        d.world.set_pair_ignored(a as u32, b as u32, ignore);
+    // Component generations are local to an engine. The world's tagged
+    // pair table exists even before the first actor has been inserted.
+    let mut slot = lock(e)?;
+    if ignore && slot.is_none() {
+        let (settings, _) = auto::static_fields(e, "UnityEngine.Physics")?;
+        ensure_world(&mut slot, gravity(&settings), e.clock()?.fixed_delta)?;
+    }
+    if let Some(sim) = slot.as_mut() {
+        sim.world.set_pair_ignored(a as u32, b as u32, ignore);
     }
     Ok(())
+}
+
+pub(super) fn pair_ignored(e: &Engine, a: i32, b: i32) -> R<bool> {
+    Ok(lock(e)?.as_ref().is_some_and(|sim| sim.world.pair_ignored(a as u32, b as u32)))
+}
+
+/// Read the fixed-step result without instantiating physics during AI update.
+pub(in crate::native::bind) fn simulated_velocity(e: &Engine, id: i32) -> R<Option<Vec3>> {
+    let slot = lock(e)?;
+    let Some(d) = slot.as_ref() else { return Ok(None) };
+    let Some(body) = d.bodies.get(&id) else { return Ok(None) };
+    Ok(Some(d.world.state(body.handle).map_err(anyhow_err)?.linear_velocity))
 }
 
 fn lock(e: &Engine) -> R<MutexGuard<'_, Option<Dynamics>>> {
@@ -87,8 +117,8 @@ fn lock(e: &Engine) -> R<MutexGuard<'_, Option<Dynamics>>> {
 }
 
 impl Dynamics {
-    fn sync(&mut self, e: &Engine, vm: &mut Runtime, settings: &crate::managed::Fields) -> R<()> {
-        let actors = scene::actors(e, vm, settings, &mut self.meshes)?;
+    fn sync(&mut self, e: &Engine, vm: &mut Runtime, settings: &crate::managed::Fields, settings_file: Option<usize>) -> R<()> {
+        let actors = scene::actors(e, vm, settings, settings_file, &mut self.meshes)?;
         let removed: Vec<_> = self
             .bodies
             .keys()
@@ -137,7 +167,8 @@ impl Dynamics {
         }
         Ok(())
     }
-    fn step(&mut self, dt: f32) -> R<()> {
+    /// Advance one step, returning the velocities the solver started from.
+    fn step(&mut self, dt: f32) -> R<events::Motion> {
         for (id, effort) in std::mem::take(&mut self.pending) {
             let Some(b) = self.bodies.get(&id) else {
                 continue;
@@ -176,24 +207,26 @@ impl Dynamics {
             };
             result.map_err(anyhow_err)?;
         }
+        let mut motion = events::Motion::new();
+        for (&id, b) in self.bodies.iter().filter(|(_, b)| b.desc.kind != BodyKind::Fixed) {
+            let state = self.world.state(b.handle).map_err(anyhow_err)?;
+            motion.insert(id, (state.linear_velocity, state.angular_velocity));
+        }
         self.world.step_fixed(dt).map_err(anyhow_err)?;
-        // Contact messages require their own Unity Collision payload and routing.
+        // Contacts are read from the touching pairs, not the event queue.
         self.world.drain_events();
-        Ok(())
+        Ok(motion)
     }
 }
 
-fn prepare<'a>(
-    slot: &'a mut Option<Dynamics>,
-    e: &Engine,
-    vm: &mut Runtime,
-    dt: f32,
-) -> R<&'a mut Dynamics> {
-    let (settings, _) = auto::static_fields(e, "UnityEngine.Physics")?;
-    let gravity = settings
+fn gravity(settings: &crate::managed::Fields) -> Vec3 {
+    settings
         .components("m_Gravity")
         .filter(|s| s.len() == 3)
-        .map_or(Vec3::new(0., -9.81, 0.), |s| Vec3::from_slice(&s));
+        .map_or(Vec3::new(0., -9.81, 0.), |s| Vec3::from_slice(&s))
+}
+
+fn ensure_world(slot: &mut Option<Dynamics>, gravity: Vec3, dt: f32) -> R<&mut Dynamics> {
     if slot.is_none() {
         let world = PhysicsWorld::new(
             1,
@@ -204,25 +237,36 @@ fn prepare<'a>(
             },
         )
         .map_err(anyhow_err)?;
-        let mut world = world;
-        for &(a, b) in ignored_pairs()?.iter() {
-            world.set_pair_ignored(a as u32, b as u32, true);
-        }
         *slot = Some(Dynamics {
             world,
             bodies: BTreeMap::new(),
             pending: vec![],
             meshes: BTreeMap::new(),
+            contacts: Default::default(),
+            joints: BTreeMap::new(),
+            ground: None,
         });
     }
-    let sim = slot.as_mut().unwrap();
+    Ok(slot.as_mut().unwrap())
+}
+
+fn prepare<'a>(
+    slot: &'a mut Option<Dynamics>,
+    e: &Engine,
+    vm: &mut Runtime,
+    dt: f32,
+) -> R<&'a mut Dynamics> {
+    let (settings, settings_file) = auto::static_fields(e, "UnityEngine.Physics")?;
+    let gravity = gravity(&settings);
+    let sim = ensure_world(slot, gravity, dt)?;
     sim.world.configure(gravity, dt).map_err(anyhow_err)?;
-    sim.sync(e, vm, &settings)?;
+    sim.sync(e, vm, &settings, settings_file)?;
+    sim.sync_joints(e, vm)?;
     Ok(sim)
 }
 
 pub(crate) fn fixed(e: &Engine, vm: &mut Runtime) -> R<()> {
-    if e.world()?.rigidbodies.is_empty() && lock(e)?.is_none() {
+    if idle(e, vm)? {
         return Ok(());
     }
     if auto::physics_flag(e, vm, "m_AutoSimulation", true)? {
@@ -231,18 +275,26 @@ pub(crate) fn fixed(e: &Engine, vm: &mut Runtime) -> R<()> {
     Ok(())
 }
 
+/// Nothing in the scene can move or raise physics events.
+fn idle(e: &Engine, vm: &mut Runtime) -> R<bool> {
+    let (bodies, simulated) = (!e.world()?.rigidbodies.is_empty(), lock(e)?.is_some());
+    Ok(!bodies && !simulated && !events::controllers_trigger(e, vm)?)
+}
+
 fn simulate(e: &Engine, vm: &mut Runtime, dt: f32) -> R<()> {
-    let mut slot = lock(e)?;
-    if slot.is_none() && e.world()?.rigidbodies.is_empty() {
+    if idle(e, vm)? {
         return Ok(());
     }
+    let mut slot = lock(e)?;
     let sim = prepare(&mut slot, e, vm, dt)?;
     if sim.bodies.is_empty() {
         return Ok(());
     }
     constant_forces(e, sim)?;
     wheels::step(e, vm, sim, dt)?;
-    sim.step(dt)?;
+    let before = articulation::prepare_step(sim)?;
+    let motion = sim.step(dt)?;
+    articulation::publish_step(sim, before, dt)?;
     let mut w = e.world()?;
     let mut poses = Vec::new();
     for b in sim
@@ -268,7 +320,12 @@ fn simulate(e: &Engine, vm: &mut Runtime, dt: f32) -> R<()> {
         w.set_world_position(tr, pose.translation)?;
         w.set_world_rotation(tr, pose.rotation)?;
     }
-    Ok(())
+    drop(w);
+    let events = events::collect(e, vm, sim, &motion)?;
+    let broken = sim.broken()?;
+    drop(slot);
+    events::dispatch(e, vm, events)?;
+    joints::release_broken(e, vm, broken)
 }
 
 const CLASS_CONSTANT_FORCE: i32 = 75;
@@ -305,6 +362,19 @@ fn constant_forces(e: &Engine, sim: &mut Dynamics) -> R<()> {
     Ok(())
 }
 
+pub(in crate::native::bind) fn cloth_reaction(e: &Engine, vm: &mut Runtime, collider: i32, vector: Vec3, point: Vec3) -> R<()> {
+    let Some(id) = body_of(e, collider)? else {return Ok(())};
+    if vector == Vec3::ZERO || !vector.is_finite() || !point.is_finite() {return Ok(())}
+    access(e, vm, id, |w, b, pending| {
+        if b.desc.kind == BodyKind::Dynamic && b.desc.enabled {
+            if pending.len() >= crate::MAX_OBJECTS {return Err(host("pending Unity rigidbody force limit"));}
+            pending.push((id, Effort {vector, mode: 1, torque: false, position: Some(point)}));
+            w.wake(b.handle).map_err(anyhow_err)?;
+        }
+        Ok(())
+    })
+}
+
 fn access<T>(
     e: &Engine,
     vm: &mut Runtime,
@@ -312,19 +382,24 @@ fn access<T>(
     f: impl FnOnce(&mut PhysicsWorld, &mut Tracked, &mut Vec<(i32, Effort)>) -> R<T>,
 ) -> R<T> {
     let mut slot = lock(e)?;
-    let current = {
+    let (current, mass, mass_override) = {
         let w = e.world()?;
         let crate::native::world::Kind::Component(c) = &w.obj(id)?.kind else {
             return Err(host("Rigidbody receiver must be a component"));
         };
-        let kinematic = c.fields.bool("m_IsKinematic").unwrap_or(false);
+        let kinematic = if w.obj(id)?.class == crate::native::world::ARTICULATION {
+            articulation::kinematic(&w, id)?
+        } else {
+            c.fields.bool("m_IsKinematic").unwrap_or(false)
+        };
         let enabled = w.active_in_hierarchy(c.go);
-        slot.as_ref()
+        let current = slot.as_ref()
             .and_then(|s| s.bodies.get(&id))
             .is_some_and(|b| {
                 (b.desc.kind == BodyKind::KinematicPosition) == kinematic
                     && b.desc.enabled == enabled
-            })
+            });
+        (current, Some(scene::mass(&c.fields)), scene::mass_override(&c.fields))
     };
     if !current {
         prepare(&mut slot, e, vm, e.clock()?.fixed_delta)?;
@@ -334,5 +409,15 @@ fn access<T>(
         .bodies
         .get_mut(&id)
         .ok_or_else(|| host("Rigidbody is outside an active physics scene"))?;
+    // A script can change mass, COM or inertia and query point velocity
+    // in the same frame. Recompute only this body's mass properties, keeping
+    // its simulated pose and any pending kinematic target intact.
+    if b.desc.mass != mass || b.desc.mass_override != mass_override {
+        let mut desc = b.desc.clone();
+        desc.mass = mass;
+        desc.mass_override = mass_override;
+        b.handle = sim.world.upsert(key(id), &desc, &b.colliders).map_err(anyhow_err)?;
+        b.desc = desc;
+    }
     f(&mut sim.world, b, &mut sim.pending)
 }

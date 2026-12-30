@@ -9,12 +9,9 @@ const PAINTER: &str = "UnityEngine.StylePainter";
 // m_Ptr for initialization. In the interpreter this is a VM-private tag,
 // not an address, and has no external allocation or lifetime.
 const LEGACY_PAINTER: isize = -1;
-fn legacy(e: &Engine) -> bool {
-    e.unity_version == "2017.4.24f1"
-}
-fn check(e: &Engine, vm: &mut Runtime, v: &Value) -> R<()> {
+fn check(e: &Engine, vm: &mut Runtime, v: &Value, stateless: bool) -> R<()> {
     let key = ptr(vm, v)?;
-    if legacy(e) && key == LEGACY_PAINTER {
+    if stateless && key == LEGACY_PAINTER {
         return Ok(());
     }
     if e.bags()?.painters.get(&key) != Some(&PAINTER) {
@@ -150,7 +147,8 @@ fn shape(
     out
 }
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if legacy(e) {
+    let receiver = text::element::painter(vm, true);
+    if receiver.is_some() {
         // EC Windows player RVA 0x8463b0 calls the one-byte allocator;
         // its constructor at 0xa6a6d0 simply returns the pointer unchanged.
         on(vm, e, PAINTER, &["Init"], 0, false, |_, vm, a| {
@@ -198,9 +196,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         .enumerate()
     {
         let ec_name = format!("{name}_Internal");
-        let names: &[&str] = if legacy(e) { &[name, &ec_name] } else { &[name] };
+        let names: &[&str] = if receiver.is_some() { &[name, &ec_name] } else { &[name] };
         on(vm, e, PAINTER, names, 8, false, move |e, vm, a| {
-            check(e, vm, &a[0])?;
+            check(e, vm, &a[0], receiver.is_some())?;
             let s = label(vm, &a[1])?;
             let width = f32_arg(&a[2])?;
             let f = font(e, vm, &a[4])?;
@@ -220,8 +218,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(Some(Value::F32(measured[axis])))
         });
     }
-    let cursor = |e: &Engine, vm: &mut Runtime, a: &[Value]| {
-        check(e, vm, &a[0])?;
+    let cursor = move |e: &Engine, vm: &mut Runtime, a: &[Value]| {
+        check(e, vm, &a[0], receiver.is_some())?;
         let s = label(vm, &a[1])?;
         let f = font(e, vm, &a[2])?;
         let width = f32_arg(&a[6])?;
@@ -244,106 +242,123 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(None)
     };
     on(vm, e, PAINTER, &["GetCursorPosition_Injected"], 10, false, cursor);
-    if legacy(e) {
+    if receiver.is_some() {
         on(vm, e, PAINTER, &["INTERNAL_CALL_GetCursorPosition_Internal"], 11, true, cursor);
     }
-    let rect = |e: &Engine, vm: &mut Runtime, a: &[Value]| {
-        check(e, vm, &a[0])?;
-        let rect = e.layouts.rect(vm, &a[1])?;
-        let c = Vec4::from_array(e.layouts.color(vm, &a[2])?);
-        let polys = shape(
-            rect,
-            [0., 0., 1., 1.],
-            c,
-            e.layouts.vec4(vm, &a[3])?.to_array(),
-            e.layouts.vec4(vm, &a[4])?.to_array(),
-            [0; 4],
-            (1, 1),
-        );
-        submit(e, None, polys)?;
-        Ok(None)
-    };
-    on(vm, e, PAINTER, &["DrawRect_Injected"], 4, false, rect);
-    if legacy(e) {
-        on(vm, e, PAINTER, &["INTERNAL_CALL_DrawRect_Internal"], 5, true, rect);
-    }
-    let texture = |e: &Engine, vm: &mut Runtime, a: &[Value]| {
-        check(e, vm, &a[0])?;
-        let id = e.world()?.id(&a[2])?;
-        let rect = e.layouts.rect(vm, &a[1])?;
-        let uv = e.layouts.rect(vm, &a[3])?;
-        let mut c = Vec4::from_array(e.layouts.color(vm, &a[4])?);
-        if !legacy(e) && bool_arg(&a[11])? {
-            c = Vec4::from((c.truncate() * c.w, c.w));
-        }
-        // Both managed ABIs pass L,T,R,B; nine_slice accepts L,R,T,B.
-        let slices = [a[7].as_i32()?, a[9].as_i32()?, a[8].as_i32()?, a[10].as_i32()?];
-        let polys = shape(
-            rect,
-            uv,
-            c,
-            e.layouts.vec4(vm, &a[5])?.to_array(),
-            e.layouts.vec4(vm, &a[6])?.to_array(),
-            slices,
-            texture_size(e, id)?,
-        );
-        submit(e, Some(id), polys)?;
-        Ok(None)
-    };
-    on(vm, e, PAINTER, &["DrawTexture_Injected"], 11, false, texture);
-    if legacy(e) {
-        on(vm, e, PAINTER, &["INTERNAL_CALL_DrawTexture_Internal"], 11, true, texture);
-    }
-    let text = |e: &Engine, vm: &mut Runtime, a: &[Value]| {
-        check(e, vm, &a[0])?;
-        let [x, y, w, h] = e.layouts.rect(vm, &a[1])?;
-        let s = label(vm, &a[2])?;
-        let f = font(e, vm, &a[3])?;
-        let tint = Vec4::from_array(e.layouts.color(vm, &a[6])?);
-        let wrap = bool_arg(&a[8])?;
-        let width = f32_arg(&a[9])?;
-        let Some((atlas, glyphs)) = text::gui_text(
-            e,
-            vm,
-            &f,
-            &s,
-            a[4].as_i32()?,
-            a[5].as_i32()? as u8,
-            bool_arg(&a[10])?,
-            wrap,
-            a[7].as_i32()?,
-            Vec2::new(if wrap && width > 0. { width } else { w }, h),
-        )?
-        else {
-            return Ok(None);
+    // The injected instance form and the static INTERNAL_CALL form both
+    // supply the receiver at slot zero. The experimental immediate painter
+    // has no receiver and submits during a Repaint pass only.
+    type DrawFn = fn(&Engine, &mut Runtime, &[Value]) -> R<Option<Value>>;
+    let immediate = text::element::painter(vm, false).is_some();
+    for (name, internal, arity, draw) in [
+        ("DrawRect_Injected", "INTERNAL_CALL_DrawRect_Internal", 4, draw_rect as DrawFn),
+        ("DrawTexture_Injected", "INTERNAL_CALL_DrawTexture_Internal", 11, draw_texture as DrawFn),
+        ("DrawText_Injected", "INTERNAL_CALL_DrawText_Internal", 11, draw_text as DrawFn),
+    ] {
+        let instance = move |e: &Engine, vm: &mut Runtime, a: &[Value]| {
+            check(e, vm, &a[0], receiver.is_some())?;
+            draw(e, vm, &a[1..])
         };
-        let clipped = a[11].as_i32()? == 1;
-        let polys = glyphs
-            .into_iter()
-            .map(|quad| {
-                let polys = quad
-                    .into_iter()
-                    .map(|(p, uv, run)| Corner {
-                        p: Vec2::new(x + p.x, y - p.y),
-                        uv,
-                        color: tint * Vec4::from_array(run.map(|c| c as f32 / 255.)),
-                    })
-                    .collect();
-                if clipped {
-                    clip_polygon(polys, [x, y, x + w, y + h])
-                } else {
-                    polys
-                }
-            })
-            .collect();
-        submit(e, Some(atlas), polys)?;
-        Ok(None)
-    };
-    on(vm, e, PAINTER, &["DrawText_Injected"], 11, false, text);
-    if legacy(e) {
-        on(vm, e, PAINTER, &["INTERNAL_CALL_DrawText_Internal"], 12, true, text);
+        on(vm, e, PAINTER, &[name], arity, false, instance);
+        if let Some(texture_arity) = receiver {
+            let count = if name == "DrawTexture_Injected" { texture_arity } else { arity + 1 };
+            on(vm, e, PAINTER, &[internal], count, true, instance);
+        }
+        if immediate {
+            on(vm, e, text::element::PAINTER, &[name], arity, true, move |e, vm, a| {
+                if !painting(e, name)? { return Ok(None); }
+                draw(e, vm, a)
+            });
+        }
     }
 }
+
+fn draw_rect(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    let rect = e.layouts.rect(vm, &a[0])?;
+    let c = Vec4::from_array(e.layouts.color(vm, &a[1])?);
+    let polys = shape(
+        rect,
+        [0., 0., 1., 1.],
+        c,
+        e.layouts.vec4(vm, &a[2])?.to_array(),
+        e.layouts.vec4(vm, &a[3])?.to_array(),
+        [0; 4],
+        (1, 1),
+    );
+    submit(e, None, polys)?;
+    Ok(None)
+}
+
+fn draw_texture(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    let id = e.world()?.id(&a[1])?;
+    let rect = e.layouts.rect(vm, &a[0])?;
+    let uv = e.layouts.rect(vm, &a[2])?;
+    let mut c = Vec4::from_array(e.layouts.color(vm, &a[3])?);
+    if a.len() == 11 && bool_arg(&a[10])? {
+        c = Vec4::from((c.truncate() * c.w, c.w));
+    }
+    // Both managed ABIs pass L,T,R,B; nine_slice accepts L,R,T,B.
+    let slices = [a[6].as_i32()?, a[8].as_i32()?, a[7].as_i32()?, a[9].as_i32()?];
+    let polys = shape(
+        rect,
+        uv,
+        c,
+        e.layouts.vec4(vm, &a[4])?.to_array(),
+        e.layouts.vec4(vm, &a[5])?.to_array(),
+        slices,
+        texture_size(e, id)?,
+    );
+    submit(e, Some(id), polys)?;
+    Ok(None)
+}
+
+fn draw_text(e: &Engine, vm: &mut Runtime, a: &[Value]) -> R<Option<Value>> {
+    let [x, y, w, h] = e.layouts.rect(vm, &a[0])?;
+    let s = label(vm, &a[1])?;
+    let f = font(e, vm, &a[2])?;
+    let tint = Vec4::from_array(e.layouts.color(vm, &a[5])?);
+    let wrap = bool_arg(&a[7])?;
+    let width = f32_arg(&a[8])?;
+    let Some((atlas, glyphs)) = text::gui_text(
+        e,
+        vm,
+        &f,
+        &s,
+        a[3].as_i32()?,
+        a[4].as_i32()? as u8,
+        bool_arg(&a[9])?,
+        wrap,
+        a[6].as_i32()?,
+        Vec2::new(if wrap && width > 0. { width } else { w }, h),
+    )?
+    else {
+        return Ok(None);
+    };
+    let clipped = a[10].as_i32()? == 1;
+    let polys = glyphs
+        .into_iter()
+        .map(|quad| {
+            let polys = quad
+                .into_iter()
+                .map(|(p, uv, run)| Corner {
+                    p: Vec2::new(x + p.x, y - p.y),
+                    uv,
+                    color: tint * Vec4::from_array(run.map(|c| c as f32 / 255.)),
+                })
+                .collect();
+            if clipped {
+                clip_polygon(polys, [x, y, x + w, y + h])
+            } else {
+                polys
+            }
+        })
+        .collect();
+    submit(e, Some(atlas), polys)?;
+    Ok(None)
+}
+#[cfg(test)]
+mod original;
+
 #[test]
 fn rounded_border_and_slice_uvs() {
     let p = shape(

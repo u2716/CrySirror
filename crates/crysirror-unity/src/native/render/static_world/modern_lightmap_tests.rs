@@ -82,6 +82,7 @@ fn original_renderer_lightmaps_update_real_atlas_receiver() -> anyhow::Result<()
             Field::Struct(Fields(vec![
                 ("m_Lightmap".into(), ptr(colors[1])),
                 ("m_DirLightmap".into(), ptr(colors[2])),
+                ("m_ShadowMask".into(), ptr(colors[0])),
             ])),
         ]),
     )?;
@@ -139,6 +140,7 @@ fn original_renderer_lightmaps_update_real_atlas_receiver() -> anyhow::Result<()
         atlas::Receiver {
             color: colors[1],
             direction: Some(colors[2]),
+            shadowmask: Some(colors[0]),
             st: a
         }
     );

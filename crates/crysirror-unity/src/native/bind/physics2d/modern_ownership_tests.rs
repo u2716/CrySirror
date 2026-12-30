@@ -5,7 +5,7 @@ use anyhow::Context;
 use std::{env, fs, path::PathBuf};
 
 #[test]
-#[ignore = "requires exact original standalone Linux x64 Mono Physics2D and Core modules"]
+#[ignore = "requires exact original standalone desktop x64 Mono Physics2D and Core modules"]
 fn original_mono_physics2d_owned_body_count_and_matrix() -> anyhow::Result<()> {
     let version = env::var("UNITY_FRAMEWORK_VERSION")?;
     let dir = PathBuf::from(env::var_os("UNITY_FRAMEWORK_DIR").context("UNITY_FRAMEWORK_DIR")?);
@@ -17,7 +17,7 @@ fn original_mono_physics2d_owned_body_count_and_matrix() -> anyhow::Result<()> {
     }
     vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
     let asm = vm.load_assembly(&fs::read(dir.join("UnityEngine.Physics2DModule.dll"))?)?;
-    let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+    let e = session::empty_engine_for_target(&version, [320, 180], Some(fixture_target()?));
     e.clock
         .lock()
         .map_err(|_| anyhow::anyhow!("fixture clock"))?

@@ -483,6 +483,18 @@ impl<T> Material<T> {
                     self.alpha_mode != AlphaMode::Opaque,
                     "dissolve requires mask or transparency"
                 ),
+                crate::effect::ShaderEffect::SurfaceIrradianceAtlas { directional, shadowmask, .. } => {
+                    ensure!(
+                        !self.unlit && self.opacity_texture.is_some() && (!*directional || self.specular_texture.is_some()),
+                        "surface atlas requires radiance and its declared direction map"
+                    );
+                    if let Some(mask) = shadowmask {
+                        ensure!(self.occlusion_texture.is_some(), "surface shadowmask requires a visibility atlas");
+                        if *mask == crate::effect::AtlasShadowMask::VisibilityWithPackedAo {
+                            ensure!(self.metallic_roughness_texture.is_some(), "packed surface AO requires a metallic-roughness texture");
+                        }
+                    }
+                }
                 crate::effect::ShaderEffect::IrradianceAtlas { directional, .. } => ensure!(
                     !self.unlit && self.occlusion_texture.is_some() && (!*directional || self.metallic_roughness_texture.is_some()),
                     "irradiance atlas requires diffuse radiance and its declared direction map"

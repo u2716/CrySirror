@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
+mod materials;
+
 use super::*;
 use crate::native::{
     bind::props,
     loader::ASSET_SCENE,
-    world::{Kind, World},
+    world::{ARTICULATION, Kind, World},
 };
 use crysirror_physics::{ColliderDesc, CollisionGroups};
 use glam::{Mat3, Mat4};
@@ -38,7 +40,7 @@ pub(super) fn owning_body(w: &World, mut tr: i32) -> R<Option<i32>> {
             .go(transform.go)?
             .components
             .iter()
-            .find(|id| w.objects.get(id).is_some_and(|o| o.class == 54))
+            .find(|id| w.objects.get(id).is_some_and(|o| matches!(o.class, 54 | ARTICULATION)))
         {
             return Ok(Some(body));
         }
@@ -69,6 +71,7 @@ pub(super) fn actors(
     e: &Engine,
     vm: &mut Runtime,
     settings: &crate::managed::Fields,
+    settings_file: Option<usize>,
     meshes: &mut BTreeMap<i32, LiveMesh>,
 ) -> R<BTreeMap<i32, Actor>> {
     let w = e.world()?;
@@ -82,6 +85,22 @@ pub(super) fn actors(
         }
         let transform = w.transform_of(c.go)?;
         let f = &c.fields;
+        if w.obj(id)?.class == ARTICULATION {
+            let desc = BodyDesc {
+                enabled: w.active_in_hierarchy(c.go) && f.bool("m_Enabled").unwrap_or(c.enabled),
+                kind: if articulation::kinematic(&w, id)? { BodyKind::KinematicPosition } else { BodyKind::Dynamic },
+                pose: world_pose(&w, transform)?,
+                mass: Some(mass(f)),
+                gravity_scale: f.bool("m_UseGravity").unwrap_or(true) as u8 as f32,
+                linear_damping: f.float("m_LinearDamping").unwrap_or(0.05) as f32,
+                angular_damping: f.float("m_AngularDamping").unwrap_or(0.05) as f32,
+                ccd: f.int("m_CollisionDetectionMode").unwrap_or(0) != 0,
+                mass_override: mass_override(f),
+                ..Default::default()
+            };
+            actors.insert(id, Actor { transform, desc, colliders: vec![] });
+            continue;
+        }
         let bits = f.int("m_Constraints").unwrap_or(0);
         let desc = BodyDesc {
             enabled: w.active_in_hierarchy(c.go),
@@ -91,10 +110,10 @@ pub(super) fn actors(
                 BodyKind::Dynamic
             },
             pose: world_pose(&w, transform)?,
-            mass: Some(f.float("m_Mass").unwrap_or(1.) as f32),
+            mass: Some(mass(f)),
             gravity_scale: f.bool("m_UseGravity").unwrap_or(true) as u8 as f32,
-            linear_damping: f.float("m_Drag").unwrap_or(0.) as f32,
-            angular_damping: f.float("m_AngularDrag").unwrap_or(0.05) as f32,
+            linear_damping: f.float("m_LinearDamping").or_else(|| f.float("m_Drag")).unwrap_or(0.) as f32,
+            angular_damping: f.float("m_AngularDamping").or_else(|| f.float("m_AngularDrag")).unwrap_or(0.05) as f32,
             locked_translation: [2, 4, 8].map(|mask| bits & mask != 0),
             locked_rotation: [16, 32, 64].map(|mask| bits & mask != 0),
             ccd: f.int("m_CollisionDetection").unwrap_or(0) != 0,
@@ -110,12 +129,13 @@ pub(super) fn actors(
             },
         );
     }
-    if actors.is_empty() {
+    let ids: Vec<_> = w.physics_colliders.iter().copied().collect();
+    drop(w);
+    if actors.is_empty() && !events::controllers_trigger(e, vm)? {
         meshes.clear();
         return Ok(actors);
     }
-    let ids: Vec<_> = w.physics_colliders.iter().copied().collect();
-    drop(w);
+    let mut materials = materials::Materials::new(settings, settings_file);
     let mut active_meshes = std::collections::BTreeSet::new();
     for id in ids {
         let w = e.world()?;
@@ -176,10 +196,13 @@ pub(super) fn actors(
                 continue;
             }
         }
+        let surface = (c.file, c.fields.pptr("m_Material"));
         let (shape, local_pose) = match o.class {
             146 => continue, // Ray suspension, not a solid collision shape.
             65 | 135 | 136 | 143 => {
-                super::super::geometry::primitive_desc(o.class, &c.fields, aligned, local_rotation)?
+                let primitive = super::super::geometry::primitive_desc(o.class, &c.fields, aligned, local_rotation)?;
+                drop(w);
+                primitive
             }
             64 => {
                 let convex = c.fields.bool("m_Convex").unwrap_or(false);
@@ -247,7 +270,7 @@ pub(super) fn actors(
             },
             colliders: Vec::new(),
         });
-        actor.colliders.push(ColliderDesc {
+        let mut collider = ColliderDesc {
             shape,
             local_pose,
             sensor,
@@ -255,15 +278,23 @@ pub(super) fn actors(
             // The collider's instance id, for Physics.IgnoreCollision pairs.
             tag: id as u32,
             ..Default::default()
-        });
+        };
+        if !sensor {
+            materials.apply(e, vm, surface, &mut collider)?;
+        }
+        actor.colliders.push(collider);
     }
     meshes.retain(|id, _| active_meshes.contains(id));
     Ok(actors)
 }
 
+pub(super) fn mass(f: &crate::managed::Fields) -> f32 {
+    f.float("m_Mass").unwrap_or(1.) as f32
+}
+
 /// An explicit `centerOfMass`/`inertiaTensor(Rotation)` set from script
 /// (`m_ImplicitCom`/`m_ImplicitTensor` false) until the Reset calls.
-fn mass_override(f: &crate::managed::Fields) -> Option<crysirror_physics::MassOverride> {
+pub(super) fn mass_override(f: &crate::managed::Fields) -> Option<crysirror_physics::MassOverride> {
     use crate::native::bind::props::{field, floats};
     let center = (f.bool("m_ImplicitCom") == Some(false))
         .then(|| floats(field(f, "m_CenterOfMass"), 3).map(|v| Vec3::new(v[0], v[1], v[2])))

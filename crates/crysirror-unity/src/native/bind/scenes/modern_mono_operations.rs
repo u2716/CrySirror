@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Unity 6's original AsyncOperation marshaller uses an IntPtr carrier.
+//! Unity 2023.2+ original AsyncOperation marshallers use an IntPtr carrier.
 //! Its value here is an Engine-local operation id owned by one CLR heap,
 //! never a native address. Only the exact original ABI gets these bindings.
 use super::{
@@ -68,17 +68,22 @@ fn with_live<T>(
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    use crate::native::bind::props::mono6;
     let version = e.unity_version.as_str();
     // 2023.1 uses a managed object and String instead; do not route it
     // through the IntPtr and ManagedSpanWrapper ABI for this release.
-    if !version.starts_with("6000.") && version != "2023.2.22f1" {
+    if !e.since(2023, 2) || mono6::conflicting_core_target(vm, e) {
         return;
     }
+    // The Windows ABI first exposes InternalSetManagedObject at 2023.2.
+    // Verify the actual pointer, constructor, marshaller and all accessors
+    // before installing this group. Keep Unity 6's separate profile.
+    let windows = e.build_target == Some(19) && !e.since(6000, 0);
     let Some(a) = vm
         .assemblies()
         .find(|(_, a)| {
             a.name == "UnityEngine.CoreModule"
-                && crate::native::bind::props::mono6::pointer_abi_profile(version, a.module_version_id)
+                && (windows || mono6::pointer_abi_profile(version, a.module_version_id))
         })
         .map(|(a, _)| a)
     else {
@@ -101,6 +106,12 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         return;
     };
     let Ok(assembly) = vm.assembly(a) else { return };
+    if !assembly.type_def(ao.token).is_ok_and(|t| t.fields.iter()
+        .filter_map(|&token| assembly.field(token).ok())
+        .any(|f| f.name == "m_Ptr" && f.flags & 0x10 == 0 && f.ty == TypeSig::I))
+    {
+        return;
+    }
     let Ok(marshal_il) = assembly.method(marshal.token) else {
         return;
     };
@@ -320,7 +331,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     install_load(vm, e, a);
 }
 
-fn allocate_operation(e: &Engine, vm: &Runtime, scene_load: bool, enqueue: impl FnOnce(isize) -> R<()>) -> R<isize> {
+pub(super) fn allocate_operation(e: &Engine, vm: &Runtime, scene_load: bool, enqueue: impl FnOnce(isize) -> R<()>) -> R<isize> {
     let id = {
         let mut table = e.ops.lock().map_err(|_| host("operation lock"))?;
         let id = table

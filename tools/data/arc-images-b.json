@@ -2,7 +2,6 @@
   "upstream": {
     "repository": "https://github.com/vn-tools/arc_unpacker",
     "revision": "456834ecf2e5686813802c37efd829310485c57d",
-    "local_checkout": "local/reference/arc_unpacker",
     "clean_worktree": true,
     "reviewed_sources": [
       "src/algo/crypt/lcg.cc",

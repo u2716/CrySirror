@@ -58,6 +58,31 @@ impl Lz {
         Ok(o)
     }
 }
+/// Sheets of moving pictures can be larger than other images.
+const LARGE: usize = 512 << 20;
+fn surface(w: u32, h: u32, large: bool) -> Result<ImageSurface> {
+    if !large {
+        return image(w, h);
+    }
+    let edges = 1..=crysirror_image::MAX_IMAGE_DIMENSION;
+    let count = w as usize * h as usize * 4;
+    ensure!(edges.contains(&w) && edges.contains(&h) && count <= LARGE, "TLG sheet size");
+    Ok(ImageSurface { width: w, height: h, rgba: vec![0; count] })
+}
+/// Like [`decode`], for a sheet of up to 512 MiB.
+pub fn decode_sheet(bytes: &[u8]) -> Result<ImageSurface> {
+    let mut c = C::new(bytes);
+    if bytes.starts_with(b"TLG0.0\0sds\x1a") {
+        c.skip(11)?;
+        let n = c.u32()? as usize;
+        c = C::new(c.take(n)?);
+    }
+    match c.take(11)? {
+        b"TLG5.0\0raw\x1a" => v5(&mut c, true),
+        b"TLG6.0\0raw\x1a" => v6(&mut c, true),
+        _ => anyhow::bail!("unsupported TLG magic"),
+    }
+}
 pub fn decode(bytes: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageSurface> {
     let mut c = C::new(bytes);
     let sig = c.take(11)?;
@@ -72,16 +97,16 @@ pub fn decode(bytes: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageSurface
             }
             ctx.decode_embedded("payload.tlg", raw)
         }
-        b"TLG5.0\0raw\x1a" => v5(&mut c),
-        b"TLG6.0\0raw\x1a" => v6(&mut c),
+        b"TLG5.0\0raw\x1a" => v5(&mut c, false),
+        b"TLG6.0\0raw\x1a" => v6(&mut c, false),
         _ => anyhow::bail!("unsupported TLG magic"),
     }
 }
-fn v5(c: &mut C<'_>) -> Result<ImageSurface> {
+fn v5(c: &mut C<'_>, large: bool) -> Result<ImageSurface> {
     let channels = c.u8()? as usize;
     ensure!(matches!(channels, 3 | 4), "TLG5 channels");
     let (w, h, bh) = (c.u32()?, c.u32()?, c.u32()?);
-    let mut out = image(w, h)?;
+    let mut out = surface(w, h, large)?;
     ensure!(bh > 0, "TLG5 zero block height");
     let (w, h, bh) = (w as usize, h as usize, bh as usize);
     ensure!(
@@ -285,7 +310,7 @@ fn transform(p: &mut [u8; 4], t: u8) -> Result<()> {
     *p = [b, g, r, a];
     Ok(())
 }
-fn v6(c: &mut C<'_>) -> Result<ImageSurface> {
+fn v6(c: &mut C<'_>, large: bool) -> Result<ImageSurface> {
     let channels = c.u8()? as usize;
     ensure!(matches!(channels, 3 | 4), "TLG6 channels");
     ensure!(
@@ -294,7 +319,7 @@ fn v6(c: &mut C<'_>) -> Result<ImageSurface> {
     );
     let (w, h) = (c.u32()?, c.u32()?);
     let _maxbits = c.u32()?;
-    let mut out = image(w, h)?;
+    let mut out = surface(w, h, large)?;
     let (w, h) = (w as usize, h as usize);
     let (xb, yb) = (w.div_ceil(8), h.div_ceil(8));
     let n = c.u32()? as usize;

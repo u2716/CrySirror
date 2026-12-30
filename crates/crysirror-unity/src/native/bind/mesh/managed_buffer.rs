@@ -6,7 +6,7 @@ use crate::native::{
     bind::{extras::get_field, managed_utf16},
     host,
 };
-use crysirror_dotnet::clr::{Runtime, TypeHandle, Value};
+use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig};
 
 /// Verify the module that declares the original Mesh vertex span type.
 /// The last two tested profiles moved it to an exact companion module.
@@ -16,6 +16,25 @@ pub(super) fn declared_vertex_span_module(
     asm: usize,
     span: &TypeHandle,
 ) -> bool {
+    if e.build_target == Some(19) {
+        let Ok(module) = vm.assembly(span.assembly) else { return false };
+        let companion = matches!(e.unity_version.as_str(), "6000.6.12f1" | "6000.7.0f1");
+        if (companion && module.name != "UnityEngine.ScriptingModule")
+            || (!companion && span.assembly != asm)
+        {
+            return false;
+        }
+        // Win64's CoreModule and ScriptingModule have distinct MVIDs from
+        // their Linux equivalents. Verify the actual two-field guest ABI.
+        let Ok(record) = module.type_def(span.token) else { return false };
+        let [ptr, count] = record.fields.as_slice() else { return false };
+        let (Ok(ptr), Ok(count)) = (module.field(*ptr), module.field(*count)) else {
+            return false;
+        };
+        return ptr.name == "begin" && ptr.ty == TypeSig::Ptr(Box::new(TypeSig::Void))
+            && count.name == "length" && count.ty == TypeSig::I4
+            && (ptr.flags | count.flags) & 0x10 == 0;
+    }
     let expected = match e.unity_version.as_str() {
         "6000.6.12f1" => Some([
             0xa5, 0x7f, 0xf3, 0x59, 0x42, 0xf4, 0x88, 0x47, 0x8a, 0x4b, 0xf7, 0xdb, 0x45, 0x50,

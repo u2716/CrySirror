@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Native NavMesh project settings from player class 126.
 mod agent;
+mod obstacle;
 mod asset;
 mod baked;
 mod builder;
@@ -12,8 +13,14 @@ pub(crate) mod test_hooks {
     use crate::native::{Engine, R};
     use glam::Vec3;
     pub(crate) use super::builder::build_scene;
+    pub(crate) fn agent_dimensions(e: &Engine, id: i32) -> R<Option<(f32, f32)>> {
+        super::agent::measured_body(e, id)
+    }
+    pub(crate) fn polygon_keys(e: &Engine) -> R<Vec<u32>> {
+        Ok(super::baked::query_surfaces(e)?.into_iter().map(|s| s.key).collect())
+    }
     pub(crate) fn replace_surface(e: &Engine, id: i32, surface: crate::navmesh::Surface) -> R<()> {
-        super::baked::install_built(e, id, surface, Vec3::ZERO, Vec3::splat(5.), 0.4)
+        super::baked::install_built(e, id, surface, Vec3::ZERO, Vec3::splat(5.), &crate::navmesh::build::Settings { radius: 0.5, height: 2., slope_degrees: 45., climb: 0.4, cell: 0.1, min_region_area: 0. })
     }
     pub(crate) fn project(e: &Engine, at: Vec3, radius: f32, agent: Option<i32>, areas: u32) -> R<Option<Vec3>> {
         super::baked::project(e, at, radius, agent, areas)
@@ -22,7 +29,27 @@ pub(crate) mod test_hooks {
         Ok(super::baked::plan(e, from, to, agent, areas, snap, &[1.; 32])?.map(|path| (path.corners,path.complete)))
     }
 }
-pub(crate) use agent::frame as agent_frame;
+pub(crate) use agent::{AGENT_CLASS, agent_activation, frame as agent_frame, hierarchy_activation};
+
+/// Run the engine's own multicast callback before simulation, including
+/// frames where a callback installs the first surface or creates an agent.
+pub(crate) fn pre_update(e: &Engine, vm: &mut Runtime) -> R<()> {
+    const CALLBACK: &str = "Internal_CallOnNavMeshPreUpdate";
+    if let Some(ty) = e.managed_type_if_loaded(vm, NAV)? {
+        let asm = vm.assembly(ty.assembly)?;
+        let def = asm.type_def(ty.token)?;
+        if let Some(&token) = def.methods.iter().find(|&&token| {
+            asm.method(token).is_ok_and(|m| m.name == CALLBACK && !m.signature.has_this
+                && m.signature.params.is_empty())
+        }) {
+            let method = crysirror_dotnet::clr::MethodHandle::new(ty.assembly, token);
+            crate::native::lifecycle::guarded(e, vm, CALLBACK, |vm| vm.invoke(method, &[]))?;
+        }
+    }
+    baked::refresh_scene_links(e, vm, false)?;
+    let delta = e.clock()?.delta;
+    agent_frame(e, delta)
+}
 use super::on;
 use crate::{
     managed::{Fields, Value as Field},
@@ -36,16 +63,15 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use crysirror_dotnet::clr::{Runtime, Value};
-use std::collections::HashMap;
 
 const NAV: &str = "UnityEngine.AI.NavMesh";
 const AGENT: &str = "UnityEngine.AI.NavMeshAgent";
 #[derive(Default)]
 pub(crate) struct Settings {
     baked: baked::Instances,
+    queries: query::Store,
     areas: Vec<(String, f32)>,
     agents: Vec<(String, Fields)>,
-    overrides: HashMap<(i32, usize), f32>,
     agent_runtime: agent::Runtime_,
 }
 impl Settings {
@@ -93,41 +119,30 @@ impl Settings {
         }
         Ok(out)
     }
+    fn costs_for(&self, agent: Option<i32>) -> Option<&[f32; 32]> {
+        self.agent_runtime.agents.get(&agent?)?.costs.as_deref()
+    }
     fn cost(&self, agent: Option<i32>, idx: usize) -> R<f32> {
-        let global = self
-            .areas
-            .get(idx)
-            .ok_or_else(|| host("NavMesh area index out of bounds"))?
-            .1;
-        Ok(agent
-            .and_then(|a| self.overrides.get(&(a, idx)))
-            .copied()
-            .unwrap_or(global))
+        let global = self.areas.get(idx)
+            .ok_or_else(|| host("NavMesh area index out of bounds"))?.1;
+        Ok(self.costs_for(agent).map_or(global, |filter| filter[idx]))
     }
     fn path_costs(&self, agent: Option<i32>) -> [f32; 32] {
-        std::array::from_fn(|i| {
-            agent.and_then(|id| self.overrides.get(&(id, i)).copied())
-                .or_else(|| self.areas.get(i).map(|a| a.1))
-                .unwrap_or(1.0)
+        self.costs_for(agent).copied().unwrap_or_else(|| {
+            std::array::from_fn(|i| self.areas.get(i).map_or(1., |area| area.1))
         })
     }
     fn set_cost(&mut self, agent: Option<i32>, idx: usize, value: f32) -> R<()> {
-        if !value.is_finite() || value < 1.0 {
-            return Err(host("NavMesh area cost must be at least one"));
+        if !value.is_finite() || value < 0. {
+            return Err(host("negative or non-finite NavMesh area cost"));
         }
-        let changed = self.cost(agent, idx)? != value;
-        let global = self
-            .areas
-            .get_mut(idx)
-            .ok_or_else(|| host("NavMesh area index out of bounds"))?;
-        if let Some(a) = agent {
-            self.overrides.insert((a, idx), value);
-        } else {
-            global.1 = value;
-            self.overrides.retain(|(_, i), _| *i != idx);
+        if idx >= 32 || idx >= self.areas.len() {
+            return Err(host("NavMesh area index out of bounds"));
         }
-        if changed {
-            self.agent_runtime.invalidate(agent);
+        let global = self.path_costs(None);
+        self.agent_runtime.set_cost(agent, global, idx, value);
+        if agent.is_none() {
+            self.areas[idx].1 = value;
         }
         Ok(())
     }
@@ -162,6 +177,9 @@ fn build_value(e: &Engine, vm: &mut Runtime, agent: Option<&Fields>) -> R<Value>
             "m_OverrideTileSize" => "manualTileSize",
             "m_TileSize" => "tileSize",
             "m_AccuratePlacement" => "accuratePlacement",
+            "m_BuildHeightMesh" => "buildHeightMesh",
+            "m_MaxJobWorkers" => "maxJobWorkers",
+            "m_PreserveTilesOutsideBounds" => "preserveTilesOutsideBounds",
             "m_Debug" => "debug",
             _ => return Err(host(format!("unknown NavMeshBuildSettings field {name}"))),
         };
@@ -182,6 +200,14 @@ fn build_value(e: &Engine, vm: &mut Runtime, agent: Option<&Fields>) -> R<Value>
     }
     Ok(Value::Struct(value))
 }
+fn valid_area_cost(e: &Engine, owner: Option<i32>, index: usize) -> R<bool> {
+    if index >= 32 { return Ok(false) }
+    match owner {
+        Some(id) => agent::registered(e, id),
+        None => Ok(true),
+    }
+}
+
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     asset::install(vm, e);
     baked::install(vm, e);
@@ -189,6 +215,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     validation::install(vm, e);
     builder::install(vm, e);
     agent::install(vm, e);
+    obstacle::install(vm, e);
     on(
         vm,
         e,
@@ -205,6 +232,15 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(Some(Value::I32(i.map_or(-1, |i| i as i32))))
         },
     );
+    on(vm, e, NAV, &["GetAreaNames"], 0, true, |e, vm, _| {
+        let names: Vec<String> = data(e)?.areas.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
+        let ty = vm.builtin("System.String");
+        let mut values = Vec::with_capacity(names.len());
+        for name in &names {
+            values.push(e.string(vm, name)?.unwrap_or(Value::Null));
+        }
+        Ok(Some(Value::Object(vm.new_array(ty, values)?)))
+    });
     for (owner, static_) in [(NAV, true), (AGENT, false)] {
         on(
             vm,
@@ -219,10 +255,13 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 } else {
                     Some(e.world()?.id(&a[0])?)
                 };
-                Ok(Some(Value::F32(data(e)?.cost(
-                    agent,
-                    a[usize::from(!static_)].as_i32()? as usize,
-                )?)))
+                let index = a[usize::from(!static_)].as_i32()? as usize;
+                // A09310 and A46C80 return zero on a missing crowd handle
+                // or an index outside the 32-entry native filter.
+                if !valid_area_cost(e, agent, index)? {
+                    return Ok(Some(Value::F32(0.)));
+                }
+                Ok(Some(Value::F32(data(e)?.cost(agent, index)?)))
             },
         );
         on(
@@ -239,11 +278,11 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 } else {
                     Some(e.world()?.id(&a[0])?)
                 };
-                data(e)?.set_cost(
-                    agent,
-                    a[offset].as_i32()? as usize,
-                    f32_arg(&a[offset + 1])?,
-                )?;
+                let index = a[offset].as_i32()? as usize;
+                if !valid_area_cost(e, agent, index)? {
+                    return Ok(None);
+                }
+                data(e)?.set_cost(agent, index, f32_arg(&a[offset + 1])?)?;
                 Ok(None)
             },
         );

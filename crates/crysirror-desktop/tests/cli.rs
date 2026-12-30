@@ -1,5 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 use std::{path::Path, process::Command};
+
+#[cfg(target_os = "windows")]
+#[test]
+fn player_executable_has_an_application_icon() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW};
+    let path: Vec<_> = env!("CARGO_BIN_EXE_crysirror").encode_utf16().chain([0]).collect();
+    for edge in [16, 32, 256] {
+        let mut icon = std::ptr::null_mut();
+        // SAFETY: the path is NUL-terminated and the API receives one writable handle.
+        unsafe {
+            let count = PrivateExtractIconsW(
+                path.as_ptr(), 0, edge, edge, &mut icon, std::ptr::null_mut(), 1, 0,
+            );
+            assert_eq!(count, 1);
+            assert!(!icon.is_null());
+            DestroyIcon(icon);
+        }
+    }
+}
+
 fn fixture() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/desktop/project.json")
 }
@@ -31,11 +51,16 @@ fn inspection_reports_only_actually_registered_native_vms() {
     assert_eq!(v["bgi_native_vm"], true);
     assert_eq!(v["reallive_native_vm"], true);
     assert_eq!(v["avg32_native_vm"], true);
-    let mut expected = vec![
-        "avg32", "bgi", "catsystem2", "circus", "crysirror-script-v1", "krkr", "majiro",
-        "nscripter", "reallive", "rfvp", "siglus", "system-nnn", "system4",
+    let expected: &[&str] = &[
+        "ai5win", "amanatsu", "aoi", "artemis", "avg32", "bgi", "bishop", "catsystem2",
+        "circus", "cm3d2", "cmvs", "cocos2d", "com3d2", "crysirror-script-v1", "entisgds", "entisgls",
+        "exhibit", "flash", "illusion", "kid", "krkr", "leaf", "livemaker", "luca", "mages",
+        "majiro", "malie", "minori", "n2system", "naughty-dog", "nexas", "nscripter", "nsystem",
+        "pasture", "qlie", "reallive", "renpy", "rfvp", "rgss", "rmmv", "rpg2k", "rscript",
+        "siglus", "silky", "softpal", "srpgstudio", "sugarpot", "system-nnn", "system3",
+        "system35", "system4", "tyrano", "unity", "vnm", "willplus", "wolf", "yuris",
+        "yuris-ys119", "yuris-yst",
     ];
-    expected.sort_unstable();
     assert_eq!(v["registered_adapters"], serde_json::json!(expected));
 }
 #[test]

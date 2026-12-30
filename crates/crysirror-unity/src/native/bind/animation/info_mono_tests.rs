@@ -5,7 +5,7 @@ use crate::{
     native::{
         bind::{
             self,
-            animation::{parameters::verified_linux_animation, update},
+            animation::{parameters::animator_module, update},
             core::{add_component, create_game_object},
             extras::get_field,
         },
@@ -146,7 +146,7 @@ fn unity_mono_animator_layer_typed_ownership() -> Result<()> {
     Arc::get_mut(&mut e.files()?.files[manager].file)
         .context("owned manager")?
         .platform = 24;
-    assert_eq!(verified_linux_animation(&vm, &e), Some(asm));
+    assert_eq!(animator_module(&vm, &e), Some(asm));
     bind::install(&mut vm, &e);
     let get_name = vm.find_method(asm, ANIMATOR, "GetLayerName_Injected", 3)?;
     let query = vm.find_method(asm, ANIMATOR, "GetAnimatorStateInfo_Injected", 4)?;

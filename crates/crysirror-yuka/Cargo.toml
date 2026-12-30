@@ -1,0 +1,25 @@
+[package]
+name = "crysirror-yuka"
+description = "Yuka System YKS001 interpreter and host adapter"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+crysirror-core.workspace = true
+crysirror-resource.workspace = true
+crysirror-runtime.workspace = true
+crysirror-scene.workspace = true
+crysirror-tasks.workspace = true
+encoding_rs = "0.8"
+log = "0.4"
+crysirror-image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crysirror-formats-arc.workspace = true
+
+[dev-dependencies]
+crysirror-audio.workspace = true

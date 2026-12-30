@@ -1,5 +1,5 @@
 //! Pinned pure-Rust CRI codec through a bounded engine-resource adapter.
-//! Full blocks and 32767/truncate PCM conversion preserve arc_unpacker's policy.
+//! Decode full blocks and truncate PCM samples after scaling by 32767.
 use super::{at, Audio};
 use anyhow::{ensure, Context, Result};
 use crysirror_resource::DecodeContext;

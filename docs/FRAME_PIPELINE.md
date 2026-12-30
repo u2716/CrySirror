@@ -17,7 +17,10 @@ presentation time while the window is active, and reanchors on resuming from
 minimize, lifecycle suspend or audio-device reopening to exclude inactive time.
 The published time is transient. A successful framework restore returns to the
 restored logical clock. A long interval during active playback is accounted for
-in full.
+in full. On macOS the Debug speed control scales active time before the
+simulation cap and converts logical task deadlines back to real time. A rate
+change preserves the elapsed part of the current interval at its old rate.
+Presentation statistics always use unscaled wall time.
 
 ## Glyph views
 

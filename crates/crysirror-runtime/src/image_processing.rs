@@ -526,7 +526,22 @@ fn process_input(
 ) -> anyhow::Result<ImageSurface> {
     let cancel = context.cancel;
     let load_input = |input: &ImageInput| load_inner(input, context);
+    let (palette, effects) = match effects.split_first() {
+        Some((ImageEffect::PaletteKey { index }, rest)) => (Some(*index), rest),
+        _ => (None, effects),
+    };
     let (mut image, other, mask) = match input {
+        ImageInput::Asset { path, size, fingerprint } if palette.is_some() => {
+            use crysirror_core::path::{Mount, VfsPath};
+            let path = VfsPath::new(Mount::Asset, path)?;
+            (load_scoped_asset(&path, *size, fingerprint.as_ref(), context, palette)?, None, None)
+        }
+        ImageInput::Encoded { bytes, .. } if palette.is_some() => {
+            let mut image = load_input(input)?;
+            crysirror_image::label_image::key_alpha(&mut image, bytes, palette.unwrap(), &|| cancel.check())?;
+            (image, None, None)
+        }
+        _ if palette.is_some() => anyhow::bail!("palette key needs an indexed asset or encoded source"),
         ImageInput::Transition { from, to, mask } => (
             load_input(&ImageInput::Resource(from.clone()))?,
             Some(load_input(&ImageInput::Resource(to.clone()))?),
@@ -709,12 +724,10 @@ fn process_input(
                     .ok_or_else(|| anyhow::anyhow!("disc copy source absent"))?,
                 &|| cancel.check(),
             )?
-        } else if let ImageEffect::SineRowCopy { spec } = &effect {
-            image.sine_copy_from(
-                other
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("row-copy source absent"))?,
-                spec,
+        } else if let ImageEffect::SineRowCopy { spec, clip } = &effect {
+            let src = other.as_ref().ok_or_else(|| anyhow::anyhow!("row-copy source absent"))?;
+            image.sine_copy_region(
+                Some(src), spec, clip.unwrap_or([0, 0, image.width, image.height]),
                 &|| cancel.check(),
             )?
         } else if let ImageEffect::Transition { spec } = &effect {
@@ -1210,6 +1223,9 @@ fn load_inner(input: &ImageInput, context: &ImageLoad<'_>) -> anyhow::Result<Ima
                     ImageCompositeMath::AlphaOnAlphaScalar256 => PixelMath::AlphaOnAlphaScalar256,
                     ImageCompositeMath::MatchClear => PixelMath::MatchClear,
                     ImageCompositeMath::MatchKeep => PixelMath::MatchKeep,
+                    ImageCompositeMath::ByteTable { blend, opacity, alpha_channel } => {
+                        PixelMath::ByteTable { blend, opacity, alpha_channel }
+                    }
                 };
                 // A bounded row is the cancellation granularity; no worker owns
                 // native VM state and publication occurs only after all rows.
@@ -1252,10 +1268,10 @@ fn load_inner(input: &ImageInput, context: &ImageLoad<'_>) -> anyhow::Result<Ima
         } => {
             use crysirror_core::path::{Mount, VfsPath};
             let path = VfsPath::new(Mount::Asset, path).map_err(|e| anyhow::anyhow!("{e}"))?;
-            load_scoped_asset(&path, *size, fingerprint.as_ref(), context)
+            load_scoped_asset(&path, *size, fingerprint.as_ref(), context, None)
         }
         ImageInput::ScopedAsset {path,size,fingerprint} => {
-            load_scoped_asset(path, *size, fingerprint.as_ref(), context)
+            load_scoped_asset(path, *size, fingerprint.as_ref(), context, None)
         }
         _ => anyhow::bail!("nested image input is not supported"),
     }
@@ -1281,6 +1297,7 @@ fn load_scoped_asset(
     size: [u32; 2],
     fingerprint: Option<&[u8; 32]>,
     context: &ImageLoad<'_>,
+    palette: Option<u8>,
 ) -> anyhow::Result<ImageSurface> {
     use crysirror_core::path::Mount;
     let ImageLoad { owner, storage, decoders, cancel, encoded_memory, prepared } = *context;
@@ -1315,7 +1332,7 @@ fn load_scoped_asset(
         );
         // Keep the stream and fingerprint validation even on a cache hit.
         // The prepared cache may predate an edit to a loose mounted asset.
-        if path.mount() == Mount::Asset
+        if palette.is_none() && path.mount() == Mount::Asset
             && shares_image_preparation(path.relative())
             && let Some(image) = prepared.and_then(|cache| {
                 cache.verified_image(owner, path.relative(), size, hash)
@@ -1325,7 +1342,10 @@ fn load_scoped_asset(
             return Ok((*image).clone());
         }
     }
-    let image = decoders.decode(path.relative(), &bytes)?;
+    let mut image = decoders.decode(path.relative(), &bytes)?;
+    if let Some(key) = palette {
+        crysirror_image::label_image::key_alpha(&mut image, &bytes, key, &|| cancel.check())?;
+    }
     anyhow::ensure!(
         [image.width, image.height] == size,
         "image dimensions changed during processing"

@@ -267,7 +267,7 @@ impl Rig {
         Some(())
     }
 
-    fn inverse_pose(&self, compact: &[GatheredLocal]) -> Option<(Vec3, Quat, [f32; 95])> {
+    pub(super) fn inverse_pose(&self, compact: &[GatheredLocal]) -> Option<(Vec3, Quat, [f32; 95])> {
         if !self.get_profile() || !compact.iter().copied().all(valid_trs) {
             return None;
         }

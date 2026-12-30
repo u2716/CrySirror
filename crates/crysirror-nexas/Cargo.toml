@@ -1,0 +1,29 @@
+[package]
+name = "crysirror-nexas"
+description = "NeXAS counted BIN interpreter and host adapter"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+crysirror-core = {workspace=true,optional=true}
+crysirror-resource = {workspace=true,optional=true}
+crysirror-runtime = {workspace=true,optional=true}
+crysirror-tasks = {workspace=true,optional=true}
+crysirror-vfx = {workspace=true,optional=true}
+crysirror-scene = {workspace=true,optional=true}
+serde = {workspace=true,optional=true}
+serde_json = {workspace=true,optional=true}
+encoding_rs = {version="0.8",optional=true}
+
+[features]
+runtime = ["dep:crysirror-core","dep:crysirror-resource","dep:crysirror-runtime",
+    "dep:crysirror-tasks","dep:crysirror-scene","dep:crysirror-vfx","dep:serde","dep:serde_json","dep:encoding_rs"]
+
+[dev-dependencies]
+crysirror-core.workspace = true
+crysirror-formats-arc.workspace = true
+crysirror-resource.workspace = true

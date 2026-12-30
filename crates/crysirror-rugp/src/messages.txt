@@ -1,0 +1,1490 @@
+OM_SndManWaveDone/Waveコールバック駆動
+  8 - Wave演奏情報
+OM_StreamWaveFinished/ストリームWave終了通知
+  8 - ワーカスレッド
+  c i 終了原因
+OM_AwakeBgmVolumeMuteByVoice/BGM音量復帰
+  8 i 処理
+  c i 予約
+OM_TryBrowseAndLoadUuc/ゲームファイルをブラウズしてから読込
+  8 i 状態
+OM_GetSeenMsgCommandsRecursive/既読メッセージ数再帰取得
+  8 r 既読数
+  c r メッセージ数
+OM_HumanIn/人物イン
+  8 r ベース画像
+  c r 表情画像
+  10 i 総処理時間基
+  14 i ３ＤＸ
+  18 i ３ＤＹ
+  1c i ３ＤＺ
+  20 r Ｚ基準ウインドウ
+  24 u フェード方式
+  28 u スタイル
+OM_DbgSetCaretOnEnterModal/モーダル突入通知
+OM_HumanIn2/人物イン2
+  8 r ベース画像
+  c i ３ＤＸ
+  10 i ３ＤＹ
+  14 i ３ＤＺ
+  18 u スタイル
+OM_HumanIn3/人物イン3
+  8 s 接続識別名
+  c s 識別名
+  10 r ベース画像
+  14 i ３ＤＸ
+  18 i ３ＤＹ
+  1c i ３ＤＺ
+  20 u スタイル
+OM_QueueFace2Data/人物キューイング2
+  8 u マスク
+  c r 口
+  10 r 眼ベース
+  14 r 左眼
+  18 r 右眼
+  1c r 眼
+  20 r 眉
+  24 r 頬
+  28 r その他
+  2c u スタイル
+OM_AddQuickAnim/人物アニメ追加
+  8 r 画像
+  c s 名前
+  10 u スタイル
+OM_AddLayerEffect/レイヤーエフェクト付与
+  8 v64 対象コンポジション
+  14 v 対象座標系
+  18 r エフェクト
+  1c u スタイル
+OM_VramAgesImageIn/人物イン
+  8 r 画像ソースウインドウ
+  c i 総処理時間基
+  10 i ３ＤＸ
+  14 i ３ＤＹ
+  18 i ３ＤＺ
+  1c r Ｚ基準ウインドウ
+  20 u スタイル
+OM_BltAgesCache/AGESキャッシュ領域への描画
+  8 r 画像
+  c i ３ＤＸ
+  10 i ３ＤＹ
+  14 i ３ＤＺ
+  18 i スケール倍率
+  1c h ソース濃度[.8]
+  1e h ターゲット濃度[.8]
+  20 r ラスターオペレーション
+  24 u スタイル
+OM_SetRmtInfoForQueue/（使用禁止）人物情報準備
+  8 i X[mm]
+  c i Y[mm]
+  10 i W[mm]
+  14 i H[mm]
+  18 s 有意名前
+OM_SetRmtInfoScaling/人物スケール情報準備
+  8 f 物理倍率
+  c f 解像度品質
+  10 u モード
+OM_SetBBInfoForQueue/モデル情報準備
+  8 i X[mm]
+  c i Y[mm]
+  10 i Z[mm]
+  14 i W[mm]
+  18 i H[mm]
+  1c f 倍率
+  20 s 予約名
+OM_SetAutoAgesToAcsBridge/AGES_ACSブリッジ設定
+  8 i スイッチ
+OM_SetAcsRoomSize/音響室サイズ設定
+  8 i 幅
+  c i 高さ
+  10 i 奥行き
+OM_SetAcsRoomReflection/音響室反射率設定
+  8 h 左[.12]
+  a h 右[.12]
+  c h 正面[.12]
+  e h 後方[.12]
+  10 h 天井[.12]
+  12 h 床面[.12]
+OM_SetAcsRoomRefRatio/反射率倍率設定
+  8 i 倍率[.12]
+OM_SetAcsEarPositon/耳位置設定
+  8 i x
+  c i y
+  10 i z
+OM_SetAcsEarVector/耳向き設定
+  8 h vx
+  a h vy
+  c h vz
+OM_HumanOut/人物アウト
+  8 i 総処理時間基
+  c u フェード方式
+  10 u スタイル
+OM_SetWorldCamera/主人公視点移動
+  8 i 総処理時間基
+  c i ３ＤＸ
+  10 i ３ＤＹ
+  14 i ３ＤＺ
+  18 i ロール角
+  1c i ピッチ角
+  20 i バンク角
+  24 u フェード方式
+  28 u スタイル
+OM_SetAgesObjectMotionable/AGES座標系制御
+  8 v64 対象コンポジション
+  14 v 対象座標系
+  18 i 総処理時間基
+  1c i プリウエイト
+  20 i ３ＤＸ
+  24 i ３ＤＹ
+  28 i ３ＤＺ
+  2c i ロール角
+  30 i ピッチ角
+  34 i バンク角
+  38 i ズーム率
+  3c u モーションノードスタイル
+  40 f モーション補完率
+  44 v64 PWメディアID
+OM_SetWorldCameraAsScreen/主人公視点移動
+  8 i 総処理時間基
+  c i スクリーン座標Ｘ
+  10 i スクリーン座標Ｙ
+  14 i ズーム率
+  18 u フェード方式
+  1c u スタイル
+OM_SetWorldCameraChar/視点をキャラへ
+  8 i 総処理時間基
+  c r キャラ
+  10 u モード
+  14 r マイムデータ
+OM_SetWorldSXY/スクリーンＸＹ設定
+  8 h SX
+  a h SY
+OM_SetWorldPlayerHeight/プレイヤー身長設定
+  8 i 高さ
+OM_AddSwingMomentum/振動運動量加算
+  8 h 振動幅
+  a h 速度
+  c r 振動幅比重
+  10 r 速度比重
+  14 w 速度指定方式
+  18 u 対象指定フラグ
+OM_AddPostureMomentum/姿勢運動量加算
+  8 r 姿勢運動メディア
+OM_AddPostureMomentumEx/拡張姿勢運動量加算
+  8 r 姿勢運動メディア
+  c u 時間オフセット
+  10 f 時間スケール
+  14 f 速度スケール
+  18 f 角度スケール
+  1c f その他スケール
+  20 v64 予約
+OM_AddPostureMomentumEx2/姿勢運動量加算拡張2
+  8 v64 指定コンポジション識別子
+  14 r 姿勢運動メディア
+  18 u 時間オフセット
+  1c f 時間スケール
+  20 f 速度スケール
+  24 f 角度スケール
+  28 f その他スケール
+  2c u 指定メディア持続時間
+  30 v64 予約
+OM_Set3DLinearMimeData/３次元線形補間データ設定
+  8 i 識別値
+  c i X始点
+  10 i X終点
+  14 i Y始点
+  18 i Y終点
+  1c i Z始点
+  20 i Z終点
+  24 i 時間
+OM_AgesRecalc/AGES再計算
+  8 i 予約
+OM_SetDataCPostureMoment/データセット
+  8 h ロール角量
+  a h ピッチ角量
+  c h バンク角量
+  10 i 中心X
+  14 i 中心Y
+  18 i 中心Z
+  1c u 時間
+  20 h ループ回数
+  22 w 角移動モード
+OM_SetCharBreath/キャラ呼吸設定
+  8 h 呼吸モード
+  a h 現在周期[ms]
+  c h 標準周期[ms]
+  e h スタイル
+OM_SetCharMouthAnimeSetting/キャラ口パク設定
+  8 h 口パク閾値1
+  a h 口パク閾値2
+  c u 口パクFPMS[.16]
+  10 u スタイル
+  14 v 予約
+OM_SetShading/キャラシェーディング設定
+  8 c 色
+  c h シェード濃度[.8]
+  e h 総処理時間基
+  10 u スタイル
+OM_SetLayerData2D/UV等データ設定
+  8 u 指定先
+  c f ベクトル1
+  10 f ベクトル2
+  14 r 付属オブジェクト
+OM_SetWallModel/壁モデル設定
+  8 f 水平サイズ
+  c f 垂直サイズ
+  10 h 水平分割
+  12 h 垂直分割
+  14 f 水平テクスチャ反復数
+  18 f 垂直テクスチャ反復数
+  1c f 水平テクスチャ曲次数
+  20 f 垂直テクスチャ曲次数
+OM_MoveModel/モデル移動
+  8 v 汎用値
+  c f x量
+  10 f y量
+  14 f z量
+OM_SetTexture/テクスチャ設定
+  8 r テクスチャ
+  c b 水平自動反復領域作成フラグ
+  d b 垂直自動反復領域作成フラグ
+OM_AttachTextureAndScaleUV/テクスチャの付与
+  8 i オブジェクトインデックス
+  c r 画像
+OM_CreateRegularHexahedron/正六面体データの作成
+  8 i 追加として作成する
+  c r テクスチャ集合
+  10 f サイズ倍率
+  14 f オフセットX
+  18 f オフセットY
+  1c f オフセットZ
+  20 v 予約
+OM_SetAirDepth/空気遠近設定
+  8 c 色
+  c h 近濃度[.8]
+  e h 遠濃度[.8]
+  10 i 近Z
+  14 i 遠Z
+  1c h 総処理時間基
+  18 u スタイル
+OM_SetLuminanceFog/輝度フォグ設定
+  8 v64 対象コンポジション
+  14 v 対象座標系
+  18 c フォグ色
+  1c f フォグ濃度
+  20 f 輝度
+  24 i マイム時間
+  28 u マイムスタイル
+OM_SetCpsObProperty1/簡易AGESOBJプロパティ設定
+  8 v64 対象コンポジション
+  14 v 対象座標系
+  18 i タイプ
+  1c v64 値1
+OM_SetCpsObProperty4/AGESOBJプロパティ設定
+  8 v64 対象コンポジション
+  14 v 対象座標系
+  18 i タイプ
+  1c v 値1
+  20 v 値2
+  24 v 値3
+  28 v 値4
+  2c u マイムスタイル
+OM_ParseImageToComposition/パースウインドウ全同期コンポジション生成
+  8 v64 戻りコンポジションハンドル
+  14 v64 指定コンポジション識別子
+  20 u スタイル
+OM_SetCpsObPropertyEx4/拡張AGESOBJプロパティ設定
+  8 v64 対象コンポジション
+  14 v 対象座標系
+  18 i タイプ
+  1c v64 値1
+  28 v64 値2
+  34 v64 値3
+  40 v64 値4
+  4c u マイムスタイル
+OM_BecomeCompositionToCurrent/パースウインドウ全同期２
+  8 v64 戻り値予約
+  14 v64 指定コンポジション識別子
+  20 i 総処理時間基
+  24 u スタイル
+OM_ICQ_BecomeCompositionToCurrent/---
+  8 m -
+  c u -
+  10 v64 -
+OM_PrepareCompositionRect/コンポジション矩形指定
+  8 v64 戻り値予約
+  14 v64 指定コンポジション識別子
+  20 f X
+  24 f Y
+  28 f W
+  2c f H
+  30 i 総処理時間基
+  34 u スタイル
+OM_AddSimpleModel/形状の追加
+  8 r テクスチャ
+  c i X1[Ap]
+  10 i Y1[Ap]
+  14 i Z1[Ap]
+  18 i X2[Ap]
+  1c i Y2[Ap]
+  20 i Z2[Ap]
+  24 i X3[Ap]
+  28 i Y3[Ap]
+  2c i Z3[Ap]
+  30 i X4[Ap]
+  34 i Y4[Ap]
+  38 i Z4[Ap]
+  3c u スタイル
+OM_AttachDataToFade/コンポジションフェードへのデータ設定
+  8 v64 指定コンポジション識別子
+  14 i モード
+  18 v データ
+OM_ParseScreenTrigger/パースウインドウ全同期
+  8 i 総処理時間基
+  c i 方式ID
+  10 u スタイル
+  14 r マイムデータ
+  18 r その他データ
+  1c r 非同期ハンドル
+OM_AddQueueDrawPin/---
+  8 i -
+  c r -
+  10 p -
+  14 u -
+  18 v64 -
+  24 v64 -
+  30 i -
+OM_ParseScreenTrigger_AllHumanOut/パースウインドウ同期全人物アウト専用
+OM_ParseImageBuild/パースウインドウ同期イメージ生成
+  8 r 対象ウインドウ
+  c b 全再描画
+OM_SetCacheExtra/キャッシュ冗長範囲指定
+  8 h 左辺
+  a h 上辺
+  c h 右辺
+  e h 下辺
+  10 h 冗長レベル
+OM_SetExclusiveCamera/排他カメラ指定
+  8 i 排他指定
+  c r 独立カメラ
+OM_StopAutoAnim/自動アニメの停止
+  8 i 停止モード
+OM_BeginChildThread/スレッド開始
+  8 r プロセス
+  c r 開始点
+  10 i 優先度
+  14 i スタックステージ
+OM_StopCategoryAll/指定属性への指示
+  8 i カテゴリ
+OM_OperateSound/メディア処理
+  8 i 処理
+  c r 音
+  10 h 開始音量
+  12 h 終了音量
+  14 h フェード時間
+  16 h フラグ
+OM_OperateSoundEx/メディア処理
+  8 i 処理
+  c r 音
+  10 r ACSオブジェクト
+  14 r オブジェクト配列
+  18 h 開始音量
+  1a h 終了音量
+  1c h フェード時間
+  1e h フラグ
+OM_OperateAgesSound/AGESサウンド処理
+  8 v64 レーン指定
+  14 u 時間系
+  18 i 処理
+  1c i プリウエイト
+  20 v64 値1
+  2c v64 値2
+  38 v64 値3
+  44 v64 値4
+  50 u 値5
+  54 v64 PWメディアID
+OM_OperateSync/メディア処理
+  8 r メディア
+  c i モード
+  10 i タイムアウト
+OM_OperateSync2/メディア処理
+  8 v64 戻り値
+  14 r メディア
+  18 i モード
+  1c i タイムアウト
+OM_OperateSync3/メディア処理
+  8 v64 戻り値
+  14 r メディア
+  18 i モード
+  1c i タイムアウト
+  20 v64 PWメディアID
+  2c v64 予約
+OM_SetPDMOVoiceBasePath/ボイスベースパス設定
+  8 s パス
+OM_OperateRandom/乱数取得
+  8 i 最大値
+OM_OperateMessageBox/アラート
+  8 s 文章
+  c i スタイル
+OM_OperateUucDevice/セーブデバイスＵＩ管理
+  8 v64 戻り値
+  14 i 操作
+  18 v64 パラメータ
+  24 v64 予約
+OM_SetPcmPlaySync/PCM再生同期設定
+  8 i スタイル
+OM_SysLoadGame/システムゲーム読み込み
+  8 v64 戻り値
+  14 i システムベクタコード
+  18 s 予約ヘッダ情報プロファイル
+OM_OperatePlatformDependence/機種依存操作
+  8 v64 戻り値
+  14 i 操作
+  18 v64 パラメータ
+  24 v64 予約
+OM_TWF_ChangeArmCount/残弾数変更
+  8 h 兵装番号
+  a w スタイル
+  c s 兵装名
+  10 i 残弾
+  14 u 選択時間
+OM_TWF_SetGaugeSpeed/ゲージ操作
+  8 w スタイル
+  c f 速度[km/h]
+  10 u 変化時間
+OM_TWF_SelectArm/兵装選択
+  8 h 兵装番号
+  a w スタイル
+  c s 兵装名
+  10 u 選択時間
+OM_TWF_SetArm/兵装設定
+  8 h 兵装番号
+  a w スタイル
+  c s 兵装名
+  10 i 最大装弾数
+  14 r アイコン
+  18 r 空アイコン
+  1c r その他アイコン
+OM_TWFGauge_AddPostureMomentum/戦術機ゲージ用姿勢運動量加算
+  8 r 姿勢運動メディア
+OM_TWF_ExclusiveCommand/特定コマンド
+  8 i 識別値
+  c i データ値
+  10 r データ
+OM_TWF_ExclusiveCommand2/特定コマンド２
+  8 i 特定コマンド値
+  c i 半径[Ap]
+  10 i １シリンダ距離[Ap]
+  14 h シリンダ反復数
+  16 h シリンダ分割数
+  18 i シリンダ反復ミップマップ比
+  1c i シリンダ分割ミップマップ比
+  20 u テクスチャタイプ
+  24 h 初期ロール[12]
+  26 h 初期ピッチ[12]
+  28 h 初期バンク[12]
+  2a h ロール角速度[12/シリンダ]
+  2c h ピッチ角速度[12/シリンダ]
+  2e h バンク角速度[12/シリンダ]
+  30 h ロール角加速度[16/シリンダ]
+  32 h ピッチ角加速度[16/シリンダ]
+  34 h バンク角加速度[16/シリンダ]
+  36 h 角速度適用開始シリンダ
+  38 h 角速度適用回数（シリンダ）
+  3c i モデル原点ベクトルX[Ap]
+  40 i モデル原点ベクトルY[Ap]
+  44 i モデル原点ベクトルZ[Ap]
+  48 h ソート方式
+  4a h 乱数初期値
+  4c i 乱数スケール[Ap]
+  50 i 拡張乱数スケール
+  54 u 拡張スタイル
+  58 r データ
+  5c r 拡張データ
+OM_ExecChat051/チャット制御
+  8 s 文面
+  c c 色
+  10 v パラメータ
+OM_EXCL_KnLE2dRain/Kn雨エフェクト
+  8 r 対象ウインドウ
+  c i 仰角
+  10 r ３Ｄ当たり判定画像
+  14 i 雨の強さ
+  18 i 変化時間
+  1c h 特殊同期モード
+  1e h 個別環境指定値
+OM_SetCalendar/暦・天体設定
+  8 i 西暦
+  c b 月
+  d b 日
+  e b 時間
+  f b 分
+  10 f 秒
+  14 f 緯度[°]
+  18 f 経度[°]
+  1c i 変化時間
+  20 u スタイル
+  24 r 非同期ハンドル
+OM_SetWeather/基本気象設定
+  8 f 気温[℃]
+  c f 湿度[%]
+  10 f 空気透明度[m]
+  14 c 空気色
+  18 h 風向ロール角
+  1a h 風力
+  1c h 風のゆらぎ強さ
+  20 i 変化時間
+  24 u スタイル
+  28 r 非同期ハンドル
+OM_SetBaseAltitude/基準高度設定
+  8 i 高度
+  c u 時間
+  10 u スタイル
+OM_SetWeatherRainSnow/降雨設定
+  8 r 対象ウインドウ
+  c h 粒の強さ[.8]
+  e h 粒の明度[.8]
+  10 f 密度（比重）
+  14 i 地面高さ[mm]
+  18 i Zレンジ近
+  1c i Zレンジ遠
+  20 i Z偏平距離
+  24 r 独立投影カメラ
+  28 w マスク有効距離
+  2a w 飛沫マスク距離
+  2c i 変化時間
+  30 u スタイル
+  34 r 非同期ハンドル
+OM_SetBaseCompassPoint/基準方位変更
+  8 h ロール角
+  a h ピッチ角
+  c h バンク角
+  10 i 時間
+  14 u スタイル
+OM_SetBreathEffect/ブレスエフェクト
+  8 r 対象ウインドウ
+  c i X[mm]
+  10 i Y[mm]
+  14 i Z[mm]
+  18 h ブレスの濃度
+  1a h ブレスの規模
+  1c h ブレスの粒度
+  20 f 密度（比重）
+  24 c ブレスの色
+  28 f 排気温度[℃]
+  2c f 呼吸周期[秒]
+  30 f 呼吸長[秒]
+  34 h 排気ゆらぎ強さ
+  38 r 独立投影カメラ
+  3c w マスク有効距離
+  40 i 変化時間
+  44 u スタイル
+  48 r 非同期ハンドル
+OM_SetSpecifyCmdLighting/特定ライティングの設定
+  8 r 対象ウインドウ
+  c i モード
+  10 c 色1
+  14 c 色2
+  18 i 周期
+  1c h 振幅
+  1e h 波形種
+  20 u カラーオペレーション
+  24 r マスク画像
+  28 r 予約
+OM_EXCL_BeginEffectKiminozoEtc/レイヤードエフェクト開始
+  8 r 対象ウインドウ
+  c i エフェクト種別
+  10 h 中心Ｘ
+  12 h 中心Ｙ
+  14 i パーティクル量
+OM_EXCL_BeginBitmapParticle001/レイヤードエフェクト開始
+  8 r 対象ウインドウ
+  c i 予約モード
+  10 r ビットマップ
+OM_EXCL_KnHumanIn/Kn立ちキャラ高速イン
+  8 r 対象ウインドウ
+  c r テンポラリウインドウ
+  10 r ベース画像
+  14 r 表情画像
+  18 i フェード時間
+  1c h グリッドＸ
+  1e h グリッドＹ
+OM_EXCL_KnHumanOut/Kn立ちキャラ高速アウト
+  8 r 対象ウインドウ
+  c r テンポラリウインドウ
+  10 i フェード時間
+OM_EXCL_KnOpTrigger/Knオープニング
+  8 i IDコード
+  c r ウインドウフレーム
+  10 r ワークウインドウ
+  14 r 背景ウインドウ
+OM_EXCL_KnOpTrigger2/Knオープニング2
+  8 i IDコード
+  c r ウインドウフレーム
+  10 r ワークウインドウ
+  14 r 背景ウインドウ
+  18 r スプライトウインドウ
+  1c r 音
+  20 r 参照
+OM_EXCL_KnStaffRoll/Knスタッフロール
+  8 i キャラID
+  c i 尺ID
+  10 i 表示量ID
+  14 s 画像名サフィックス
+  18 i 画像数
+  1c r ウインドウフレーム
+  20 r 背景ウインドウ
+OM_EXCL_StaffRoll09ASpecifyImg/スタッフロール09A
+  8 i キャラID
+  c i 尺ID
+  10 r 画像
+  14 r ウインドウフレーム
+  18 r 背景ウインドウ
+OM_EXCL_KnStaffRollRv/Knスタッフロール
+  8 i キャラID
+  c i 尺ID
+  10 i 表示量ID
+  14 s 画像名サフィックス
+  18 i 画像数
+  1c r ウインドウフレーム
+  20 r 背景ウインドウ
+  24 r 参照
+OM_EXCL_StaffRoll09ABImgEx/スタッフロール09AB
+  8 i キャラID
+  c i 尺ID
+  10 r 画像
+  14 r 画像2
+  18 r ウインドウフレーム
+  1c r 背景ウインドウ
+OM_EXCL_SetFloatDrawContentsTelop/テロップのセット
+  8 i モード
+  c s テロップ内容
+  10 i 字体ＩＤ
+  14 i レイアウトＩＤ
+  18 i 時間
+OM_ImageASyncFadeinout/非同期VRAMインアウト
+  8 r 対象VRAMウインドウ
+  c u イン速度
+  10 u アウト速度
+  14 u 総時間
+  18 u 表示方式
+  1c u モード
+  20 r 非同期ハンドル
+OM_EXCL_KnDayDisp/Kn日付表示
+  8 r 画像
+  c r ウインドウフレーム
+  10 r ワークウインドウ
+  14 r 背景ウインドウ
+  18 r スプライトウインドウ
+OM_StartFLE/FLE開始
+  8 r 対象ウインドウ
+  c i 中心X
+  10 i 中心Y
+  14 i 中心X幅
+  18 i 中心Y幅
+  1c i 線発射速度[line/s]
+  20 i 線最大数
+  24 i 線移動速度
+  28 i 回転モーメント角速度[pa/s]
+  2c h 弧開始角度
+  2e h 弧終了角度
+  30 i 半径クリップ最小
+  34 i 半径クリップ最大
+  38 i 線最小長
+  3c i 線最大長
+  40 i 線最小幅[.8]
+  44 i 線最大幅[.8]
+  48 i 線幅速度[pix/s]
+  4c h 線幅最小拡散角
+  4e h 線幅最大拡散角
+  50 i フレア量
+  54 c 色
+  58 c 先端色
+  5c c フレア色
+  60 u 継続時間
+  64 u 変化速度
+  68 u スタイル
+OM_SetShootingEnviroment/Shooting環境設定
+  8 r 描画基準ウインドウ
+  c i 地面高さ[mm]
+  10 i Zレンジ近[mm]
+  14 i Zレンジ遠[mm]
+  18 f 重力加速度[m/s2]
+  1c f 空間スケールファクタ
+  20 c 粒色
+  24 c フレア色
+  28 f 粒物理サイズ[mm]
+  2c i フレア量
+  30 h 粒描画率[.8]
+  32 h 粒種類
+  34 i マスク有効距離[Ap]
+  38 r 独立投影カメラ
+  3c u スタイル
+OM_SetShootingParam/Shooting制御設定
+  8 i 射線番号
+  c r 始点座標系ウインドウ
+  10 r 対象座標系ウインドウ
+  14 s 始点名
+  18 s 対象点名
+  1c i 始点X[Ap]
+  20 i 始点Y[Ap]
+  24 i 始点Z[Ap]
+  28 i 対象X[Pa|Ap]
+  2c i 対象Y[Pa|Ap]
+  30 i 対象Z[Pa|Ap]
+  34 b 射撃基本制御値
+  35 b 始点座標系フラグ
+  36 b 終点座標系フラグ
+  38 r 始点移動メディア
+  3c r 対象移動メディア
+  40 w 始点効果
+  42 w 終点効果
+  44 f 弾道ランダム揺動速度[m/s]
+  48 f 弾速[m/s]
+  4c i 射数
+  50 f 連射速度[p/s]
+  54 i 射撃サイクル休止時間[ms]
+  58 i 射撃反復数
+  5c h 射撃開始モード
+  5e h 射撃終了モード
+  60 u 変化速度[ms]
+OM_VmmFinishByUser/プロセス終了
+  8 i 終了コード
+OM_KeyDown/キー押下
+  8 u キーコード
+OM_LoadThreadValue/スレッド値の読み込み
+  8 v64 戻り値
+  14 i 種類
+  18 r 戻り値オブジェクト
+OM_LoadAccumlator/アキュームレーターのロード
+  8 r 格納先 
+OM_BeginrUGPProcess/プロセス開始
+  8 - AGESウインドウ
+  c i 特定実行
+  10 i 戻りコード
+  14 r 戻りオブジェクト
+OM_BeginLoadedrUGPProcess/プロセス再開
+  8 - AGESウインドウ
+  c i 戻りコード
+OM_SetSelecterEx/拡張選択肢登録
+  8 v パラメータ1
+  c v64 パラメータ2
+  18 v64 パラメータ3
+  24 v64 パラメータ4
+  30 r 選択肢ＩＤ
+OM_AddSelecter/選択肢登録
+  8 s 項目文章
+  c r 選択肢ＩＤ
+OM_AddSelecterPicture/選択肢登録
+  8 s 項目文章
+  c h 範囲X
+  e h 範囲Y
+  10 h 範囲W
+  12 h 範囲H
+  14 h 表示オフセットX
+  16 h 表示オフセットY
+  18 w 選択肢スタイル
+  1c r 標準画像
+  20 r 選択画像
+  24 r 押下画像
+  28 r 禁止画像
+  2c r その他
+OM_ExecSelecterCommand/選択肢コマンド
+  8 u コマンド
+  c v リソースグループ識別ID
+  10 s 選択肢指定子
+  14 v64 パラメータ
+OM_ChangeSelecterStatusEx/選択肢スタイル変更２
+  8 s 選択肢指定子
+  c u オペレーションマスク
+  10 w 付加スタイル
+  12 w 除去スタイル
+  14 u 付加拡張スタイル
+  18 u 除去拡張スタイル
+  1c i X座標
+  20 i Y座標
+  24 i 幅
+  28 i 高さ
+OM_ChangeSelecterStatus/選択肢スタイル変更
+  8 s 選択肢指定子
+  c w 付加スタイル
+  e w 除去スタイル
+OM_ChangeNumCtrlExData/選択肢リソースプロパティ操作
+  8 v64 戻り値
+  14 i コマンド
+  18 i リソースID
+  1c v64 値
+  28 i 予約
+OM_AllEnableSelecter/全選択肢有効化
+OM_AllDisableSelecter/全選択肢無効化
+OM_EnableSelecter/選択肢有効化
+  8 s 選択肢名
+OM_GetCgRegisterByDatabase/ＣＧ登記データベースからの読み込み
+  8 v64 戻り値
+  14 r 戻りオブジェクト
+  18 i 取得モード
+  1c r 予約指定データベース
+  20 r キー名となるオブジェクト
+OM_AllIgnoreSelecter/全選択肢無効不可視化
+OM_SetSelecterByDatabase/データベースに基づき選択肢設定
+  8 s 選択肢名
+  c r データベース
+  10 r キー名となるオブジェクト
+OM_AskUserSelect/ユーザーに選択要求
+  8 r 選択結果の格納先
+OM_SetMsgOutputSpeed/メッセージ速度指定
+  8 i 速度
+OM_SetMsgTextLayout/テキストレイアウト指定
+  8 u レイアウト値
+OM_AnswerUserSelect/ユーザーが選択に返答
+  8 r 選択内容
+OM_AskUserSelectEx/ユーザーに選択を値で要求
+  8 r 結果の識別値
+  c r 結果を示すオブジェクト
+  10 u スタイル
+OM_SetMaterial/マテリアル指定
+  8 r マテリアル
+  c i スタイル
+OM_AskUserSelectObject/ユーザーに選択要求
+  8 r 結果の識別値
+  c r 結果を示すオブジェクト
+  10 u スタイル
+OM_GetUserSelectValue/選択値取得
+  8 r 対象ウインドウ
+  c v 値
+OM_SetWaitingEventQueue2/待機イベントをキューに準備2
+  8 v64 イベントID
+  14 v64 イベントパラメータ1
+  20 v64 イベントパラメータ2
+OM_SetWaitingEventQueue4/待機イベントキューにパラメータを追加
+  8 v64 イベントID
+  14 i パラメータ添え字開始番号
+  18 v64 イベントパラメータ1
+  24 v64 イベントパラメータ2
+  30 v64 イベントパラメータ3
+  3c v64 イベントパラメータ4
+OM_WaitAnyEvent/何らかのイベントを待つ
+  8 v64 イベントID
+  14 i ウエイトモード
+  18 u タイムアウト
+  1c v64 イベント結果1
+  28 v64 イベント結果2
+  34 v64 イベント結果3
+OM_GetEntryCount/エントリ数の取得
+  8 r 数
+OM_StoreFitImage/画像フィット書き込み
+  8 r 画像
+  c r 対象ウインドウ
+  10 u スタイル
+OM_DispMessageEx/メッセージ表示
+  8 s メッセージ
+  c r 音声
+  10 u 音声スタイル
+  14 u ID
+  18 r 指定UI
+OM_DispMessage/メッセージ表示
+  8 s メッセージ
+  c u ID
+OM_SsMessage/同期メッセージ表示
+  8 s メッセージ
+  c u ID
+  10 r 指定UI
+  14 i シーン時間
+  18 i 時間間隔
+  1c s オペレーション
+  20 r 予約
+OM_rUGPCommand/rUGPコマンド実行
+  8 u コマンド
+  c v パラメータ
+  10 v 予約
+  14 r 戻り値
+OM_DispValueAsMessage/値のメッセージ表示
+  8 r 値
+OM_SetUserSelectHistory/選択履歴設定
+  8 r 選択肢ＩＤ
+  c b 値
+OM_GetUserSelectHistory/選択履歴取得
+  8 r 結果の識別値
+  c b 初期値
+  10 r 選択肢オブジェクト
+  14 r 選択肢ＩＤ
+OM_InitUserSelectHistory/選択履歴初期化
+  8 i モード
+OM_OpenSoftKeyboard/ソフトキーボードを開く
+  8 r キーボード画像
+  c r 辞書
+OM_SysSaveGame/システムゲーム保存
+  8 i システムベクタコード
+  c s ヘッダ情報プロファイル
+OM_CloseSoftKeyboard/ソフトキーボードを閉じる
+OM_DeleteUucFile/Uucファイルの削除
+  8 i ファイル番号
+OM_HighLevelRequestUuc/高級ゲームシリアル化要求
+  8 r 要求ユーザー
+  c i タイプ
+  10 w シリアル化方向
+  12 w スタイル
+  14 i ストレージID
+  18 r ユーザーオブジェクト
+  1c s パス
+  20 s ヘッダ情報プロファイル
+  24 r 戻り値
+OM_SetUucNavigateString/Uucナビゲート文の設定
+  8 s 現在状況説明文
+OM_HighLevelRequestUuc2/高級ゲームシリアル化要求v2
+  8 v64 戻り値
+  14 r 要求ユーザー
+  18 i タイプ
+  1c w シリアル化方向
+  1e w スタイル
+  20 i ストレージID
+  24 r ユーザーオブジェクト
+  28 s パス
+  2c s ヘッダ情報プロファイル
+  30 v64 予約
+OM_CreateVramSnapshot/画面イメージ生成
+  8 v64 戻り画像
+  14 r 取り込みウインドウ
+  18 v 予約
+  1c u スタイル
+  20 i 取り込みスクリーンX
+  24 i 取り込みスクリーンY
+  28 i 取り込みスクリーンW
+  2c i 取り込みスクリーンH
+  30 i 生成画像幅
+  34 i 生成画像高さ
+OM_CacheGameDatabase/ゲームデータベースのキャッシュ管理
+  8 s キャッシュファイルパス名
+  c o オンキャッシュ？
+OM_PlayVoice/音声演奏
+  8 r 音声
+  c r 結果受信オブジェクト
+OM_NeedWritebackToGameDatabase/ゲームデータベースへの書き戻し要求
+  8 r プロジェクト
+  c o オンキャッシュ？
+OM_ChangeSetting_SeenMsgSkip/設定変更:既読のスキップ
+OM_AddSelecterUserDataFace/ﾕｰｻﾞｰﾃﾞｰﾀﾍﾞｰｽ名を選択肢として登録
+  8 i ファイル番号
+  c r 制御移行先
+OM_SetUucSaveSwitch/セーブモード設定
+  8 o フラグ
+OM_RvmmSettingChanged/rvmmの変更
+OM_rUGPSerifSetting/設定変更:セリフ設定
+  8 i 操作
+  c s 文字列
+OM_ChangeSetting/設定変更
+  8 i タイプ
+  c s キー
+  10 i 値整数
+  14 s 値文字列
+  18 r 値参照
+OM_SetMsgSeenFlag/既読フラグセット
+  8 u 命令ＩＤ
+OM_GetSceneCommandStatus/シーン命令ステータスの取得
+  8 - ステータス格納先
+OM_Visible/可視
+OM_ChangeAllBoxVisibility/全ウインドウ可視属性変更
+  8 b 可視
+  a w モード
+OM_Invisible/不可視
+OM_RemoveOffAutoUpdate/自動更新ＯＦＦの解除
+OM_Enable/有効化
+OM_OffAutoUpdate/自動更新ＯＦＦ
+OM_RemoveStyleOthers/その他スタイル解除
+  8 u スタイル
+OM_ChangeBoxStyleOthers/拡張スタイル変更
+  8 u 追加
+  c u 除去
+OM_Disable/無効化
+OM_SetStyleOthers/その他スタイル指定
+  8 u スタイル
+OM_ExtraBoxStyleCmd/固有拡張スタイル操作
+  8 v64 第1値
+  14 u 命令
+  18 u 値ID
+  1c v 第2値
+OM_GetObjectStateValue/オブジェクトステート値の読み込み
+  8 v64 戻り値
+  14 u 値種別コマンド
+  18 v 予約
+OM_RemoveSprite/透明指定解除
+OM_InputEnable/入力有効化
+OM_SetSprite/透明指定
+OM_RemoveFitImage/画像サイズへのフィット解除
+OM_SetNoBodyLimit/ボディオフセットクリップなし
+OM_InputDisable/入力無効化
+OM_SetFitImage/画像サイズへのフィット
+OM_RemoveBodyLoop/ボディループの解除
+OM_SetScrollBarState/スクロールバー状態設定
+  8 u バーＩＤ
+  c u 状態
+OM_RemoveNoBodyLimit/ボディオフセットクリップなしの解除
+OM_SetBodyLoop/ボディループ
+OM_UpdateCaret/カレット更新
+  8 o レイヤー方式？
+OM_ChangeBoxLink/ウインドウリンク操作
+  8 r 指定ウインドウ
+  c i モード
+OM_GlidSetPos/グリッド座標指定
+  8 w 水平グリッド割合
+  a w 垂直グリッド割合
+OM_FrameBufferSizeChanged/フレームバッファサイズ変更
+  8 h 幅
+  a h 高さ
+OM_VRChangeing/VR変更
+  8 i モード
+  c u 水平スケール[.16]
+  10 u 垂直スケール[.16]
+  14 u 予約
+OM_UpdateAllView/表示更新
+OM_StartLayerEffect/レイヤードエフェクト開始
+  8 i 識別子
+OM_Resize/サイズ変更
+  8 - サイズ変更状態
+OM_StopXsFade/描画フック式フェードを終了
+  8 i モード
+OM_StoreFrameImage/枠画像メンバ設定
+  8 r 識別子
+OM_StopLayerEffect/レイヤードエフェクト終了
+  8 i 識別子
+OM_StoreFixedFrameImage/枠画像メンバ設定
+  8 r 識別子
+  c h 左マージン
+  e h 上マージン
+  10 h 右マージン
+  12 h 下マージン
+  14 u 予約
+OM_rUGPCustomize/rUGPカスタマイズ
+  8 i タイプ
+  c i 識別
+  10 s 指定文字列
+  14 r 指定オブジェクト
+  18 r 予約
+OM_SetFontSoftAttrib/文字ソフト属性設定
+  8 c 色
+  c u 付加スタイル
+  10 u 除去スタイル
+OM_SetFontObj/フォントの設定
+  8 r フォントオブジェクト
+OM_SetFont/フォントを作成し設定
+  8 i 指定先
+  c s フェイス名
+  10 h ポイント
+  12 h 太さ
+  14 h イタリック
+  16 h アンチエイリアス
+  18 c 色
+  1c c 影色
+  20 w 不透明度
+  22 w ソフトスタイル
+OM_RegistrUAVMCallback/コールバック登記
+  8 r プロセス
+  c r スレッド
+  10 u ID
+  14 r スクリプト
+  18 s ハンドラ名
+  1c v ネストコールバック等フラグ
+  20 v 予約
+OM_CallbackScript2Params/コールバック呼び出し
+  8 v64 戻り値
+  14 - エントリ
+  18 v 第1パラメータ
+  1c v 第2パラメータ
+OM_CallbackScriptAnyParams/コールバック呼び出し
+  8 v64 戻り値
+  14 - エントリ
+  18 i パラメータ数
+  1c - パラメータ配列
+OM_BoxScrolling/ウインドウ自体のスクロール処理
+  8 - スクロール情報
+OM_SetBoxPos/ウインドウ位置指定
+  8 h Ｘ座標
+  a h Ｙ座標
+  c h 幅
+  e h 高さ
+OM_BodyScroll/ボディスクロール
+  8 i 水平距離
+  c i 垂直距離
+  10 i 時間基
+  14 i 同期属性
+  18 i モード
+OM_BoxScroll/ウインドウ自体の移動
+  8 i 水平距離
+  c i 垂直距離
+  10 i 時間基
+  14 i 同期属性
+  18 i モード
+OM_LoadVramAnimation/VRAM書込型アニメのロード
+  8 r アニメ
+OM_SetDrawRatioMime/描画率マイム設定
+  8 u 時間
+  c r 比重曲線
+  10 u モード
+OM_ExecVramAnimation/VRAM書込型アニメの開始
+  8 h Ｘ座標
+  a h Ｙ座標
+  c u スタイル
+  10 u 実行コード
+OM_PlayDeviceStreamVideo/ストリームビデオ開始
+  8 r ウインドウ
+  c r ストリーム映像
+  10 u 同期属性
+  14 u 拡張スタイル
+  18 i ループ回数
+OM_SetDrawRatioAsParseWnd/パースウインドウ描画率マイム設定
+  8 u 時間
+  c r 比重曲線
+  10 u モード
+OM_PlayDsVideo/Dsビデオ開始
+  8 r ウインドウ
+  c r 映像参照
+  10 s 映像ファイル参照
+  14 u 同期属性
+  18 u 拡張スタイル
+  1c i ループ回数
+OM_PlayAgesStreamVideo/ストリームビデオ開始2
+  8 v64 戻り値
+  14 v64 対象コンポジション
+  20 v 対象座標系
+  24 v64 ストリーム映像
+  30 u 拡張スタイル
+  34 i ループ回数
+OM_SetPlayerSideFps/FPS指定
+  8 i FPS[.2]
+OM_SetTargetXY/出力座標設定
+  8 i X座標
+  c i Y座標
+OM_SetTargetRect/出力矩形設定
+  8 i X座標
+  c i Y座標
+  10 i 幅
+  14 i 高さ
+OM_SetSsSyncData/Ss同期情報設定
+  8 i 情報種
+  c i 時間
+  10 i 持続
+OM_MenuCommand/メニューコマンド
+  8 i モード
+  c - パラメータ
+  10 r メニュー
+OM_PlayTextStaffrollVideo/ロールビデオ開始
+  8 r ウインドウ
+  c r ロール画像
+  10 h 指定矩形W
+  12 h 指定矩形H
+  14 u 指定映像時間
+  18 i 開始座標加算値
+  1c i 終了範囲加算値
+  20 u ユーザー値
+  24 u 同期属性
+  28 u 拡張スタイル
+  2c i ループ回数
+OM_SetTextLayout/レイアウト設定
+  8 i レイアウト矩形X
+  c i レイアウト矩形Y
+  10 i レイアウト矩形W
+  14 i レイアウト矩形H
+  18 u レイアウトスタイル
+  1c u マスク値
+  20 o レイアウト計算を行う
+OM_PlayMedia/メディア開始
+  8 u 同期属性
+  c i ループ回数
+OM_SetTimeInterval/時間間隔設定
+  8 i 時間
+OM_IUGCallback/イメージ更新トリガ
+  8 r ウインドウ
+  c - 更新関連情報
+OM_StopMedia/メディア停止
+  8 u メディア停止方法
+  c u 予約
+OM_AddSeqFrameBasic/シーケンスにフレームを加える
+  8 r オブジェクト
+  c i 時間
+OM_SSTimeDynamicStart/Ssメディア開始
+  8 r タイマー
+  c v 予約
+  10 v 予約2
+OM_BeginSequenceBasic/シーケンス開始
+  8 r 対象ウインドウ
+  c i ループ回数
+  10 i 再生モード
+  14 r 戻りハンドル
+OM_StopAllSequenceThread/このシーケンを処理中の全スレッド停止
+OM_BeginSequenceThread/シーケンス開始
+  8 i 繰返し回数
+  c u 同期属性
+  10 r 同期ウインドウ
+OM_CopyImage/画像転送
+  8 r 転送元イメージ
+  c i 転送元X
+  10 i 転送元Y
+  14 i 転送元W
+  18 i 転送元H
+  1c i 転送先X
+  20 i 転送先Y
+  24 i 転送先W
+  28 i 転送先H
+  2c w スタイル
+  2e h 描画率
+OM_LoadImage/画像書き込み
+  8 h Ｘ座標
+  a h Ｙ座標
+  c o スクリーンへすぐに反映？
+  10 r 画像
+OM_SetBasicRendering/レンダリング属性設定
+  8 i 属性
+  c v 値
+  10 u スタイル
+OM_CopyVram/VRAM複写
+  8 r 複写先
+OM_OwnerDrawSbm/画像オーナー書込
+  8 h Ｘ座標
+  a h Ｙ座標
+  c o スクリーンへすぐに反映？
+  10 r 画像
+OM_EmbedAlpherChannel/α埋め込み
+  8 r 対象ウインドウ
+  c h X座標
+  e h Y座標
+  10 u チャンネルID
+  14 u スタイル
+OM_LoadImageArea/画像書き込み
+  8 h Ｘ座標
+  a h Ｙ座標
+  c o スクリーンへすぐに反映？
+  10 r 画像
+OM_RemoveReferencedImage/画像の削除
+  8 r 削除画像
+  c o 全削除？
+OM_AddImage/画像の追加
+  8 h Ｘ座標
+  a h Ｙ座標
+  c r 画像
+OM_DrawTextObj2/文字列描画
+  8 v64 戻り値
+  14 h X
+  16 h Y
+  18 h クリップX
+  1a h クリップY
+  1c h クリップW
+  1e h クリップH
+  20 s テキスト
+  24 i 最大処理文字数
+  28 r 文字データ
+  2c u 文字スタイル
+  30 c 文字色
+  34 u ブレンド
+  38 u 描画スタイル
+OM_ObjectOwnAddImage/画像の追加
+  8 u 識別値
+  c r 画像
+OM_DrawTextObj/文字列書き込み
+  8 h Ｘ座標
+  a h Ｙ座標
+  c r 書き込み内容
+  10 i 文字サイズ
+  14 c 色
+  18 u 描画スタイル
+OM_PaintObject/オブジェクト描画
+  8 r 対象
+  c r 描画ウインドウ
+OM_DrawRect/矩形書き込み
+  8 h Ｘ座標
+  a h Ｙ座標
+  c h 幅
+  e h 高さ
+  10 c 色
+  14 o スクリーンへすぐに反映？
+OM_OutputExternalFileAsBmp/BMP形式で外部ファイルに出力
+  8 s 外部ファイル名
+  c s 出力方式指定
+  10 r 結果の成否
+OM_Blt/ブロック転送
+  8 - データオブジェクト
+  c i 時間
+  10 u スタイル
+OM_RAMakeDeck/デッキ編集
+  8 r 戻り値
+  c i 対象プレイヤー
+  10 r キャラ番号
+  14 i 特殊マッチ番号
+  18 b キャンセルモード
+  1c u スタイル
+OM_SetAcsBaseDistance/ACS基準距離設定
+  8 i 距離
+OM_RALoadDeck/デッキ読み込み
+  8 i 対象プレイヤー
+  c b キャンセルモード
+  10 u スタイル
+OM_RAStartMatch/開始
+  8 r 勝利番号
+  c r プレイヤー１キャラ
+  10 r プレイヤー２キャラ
+  14 r 先攻ID
+  18 r コントローラーID
+  1c i TUTOモード
+  20 i 特殊マッチ番号
+  24 u スタイル
+OM_RASetString/RA文字列の設定
+  8 i 設定先
+  c s 設定文字列
+OM_Null/何もしない
+OM_SerializeUserCondition/ユーザー状態のシリアルデータ化
+  8 - 対象アーカイブ
+  c r 要求ユーザー
+  10 u スタイル
+OM_ExtractToByUser/オブジェクトの展開
+  8 r 展開先オブジェクト
+OM_NewObjectByUser/新規オブジェクト
+  8 s 名前
+OM_CreateFromAObject/オブジェクトからのオブジェクト構築
+  8 r ソースオブジェクト
+OM_SetColorData/色データの設定
+  8 i 識別値
+  c c データ
+OM_SetRefData/参照データの設定
+  8 i データ識別値
+  c r 参照
+OM_GetSetsData/集合データの取得
+  8 v64 戻りデータ
+  14 v64 識別値
+OM_SetVarData/汎用データの設定
+  8 i 識別値
+  c v データ
+OM_GetVarData/汎用データの取得
+  8 v64 戻りデータ
+  14 i 識別値
+OM_SetThreeVarData/汎用データ3の設定
+  8 i 識別値
+  c v64 データ1
+  18 v64 データ2
+  24 v64 データ3
+OM_CommandSetsData5/集合データ操作P5s
+  8 v64 戻りデータ
+  14 i CSVコマンド
+  18 v パラメータ1
+  1c v パラメータ2
+  20 v パラメータ3
+  24 v パラメータ4
+  28 v64 拡張パラメータ5
+OM_ToSerialRefText/参照シリアル文字列化
+  8 r 参照オブジェクト
+  c s 戻り値
+OM_FinishWaitingTask/待機処理の完了
+  8 i 終了原因
+  c r 待機すべき処理に関連したオブジェクト
+OM_GenericTimer/タイマ通知
+  8 i 識別値
+  c p 利用する非同期オブジェクト
+OM_GetRandom/乱数の取得
+  8 r 最大値の指定と結果の格納先
+OM_GetTickCount/Tickの取得
+  8 r 結果の格納先
+OM_CreateExternalProcess/外部プロセス作成
+  8 s プロセス名
+  c s コマンドライン
+  10 u 特殊同期属性
+OM_SetSettingQuickLevel/スキップレベル設定
+  8 i 設定値
+OM_ShellExecute/シェル実行
+  8 s コマンド
+  c s パス
+  10 s 予約
+  14 r 結果の格納先
+OM_GetAsyncKeyState/スレッドキー状態取得
+  8 i 指定キーコード
+  c r プッシュ状態
+OM_SetFullScreen/フルスクリーン設定
+  8 i モード
+OM_PollGetKeyInfo/キー状態取得
+  8 r キーコード
+  c r キャラクタコード
+OM_CursorPos/カーソル位置
+  8 r X
+  c r Y
+  10 i 操作
+OM_InsertChar/文字挿入
+  8 r 文字インデックス
+  c r キャラクタコード
+OM_GetNumberOfFonts/文字数取得
+  8 r 取得先
+OM_DeleteChar/文字削除
+  8 r 文字インデックス
+  c i 削除文字数
+OM_InitializeAllFlush/全消去初期化
+  8 i 初期化コード
+OM_SetString/文字列設定
+  8 s 文字列
+OM_AccessGetValue/キーの値を取得
+  8 s キー
+  c s 初期値
+  10 r 値の取得先
+OM_AccessWrite/キー作成の上書き込み
+  8 s キー
+  c s 値
+OM_AccessWriteBasic/キー作成の上基本型の書込
+  8 s キー
+  c r 書き込みオブジェクト
+OM_ExternalAppAccessGetValue/アプリ指定キーの値を取得
+  8 s キー
+  c s 初期値
+  10 r 値の取得先
+  14 i 制御モード
+  18 v タイトルプロファイル識別
+  1c i データベース格納方式番号
+  20 s データベースファイル名指定
+  24 v 予約
+OM_InstallStatCommand/インストール状態についての操作
+  8 v64 戻り値
+  14 i コマンド
+  18 i パラメータ
+  1c v 予約
+OM_InstallUICommand/インストール状態UIの設定
+  8 v64 戻り値
+  14 i コマンド
+  18 i X
+  1c i Y
+  20 i W
+  24 i H
+  28 c 色
+  2c u スタイル
+  30 s テキスト
+  34 v64 予約
+OM_RefMapping/参照マッピング処理
+  8 v64 戻り参照
+  14 v64 キー参照
+  20 v64 オプションキー値
+OM_SpecifyPrefetchCommand/プリフェッチ制御
+  8 r オブジェクト
+  c v64 拡張オブジェクト
+  18 i コマンド
+  1c u 使用方法および優先度
+OM_OperateTimerCounter/時間カウンタ制御
+  8 i 操作
+OM_ReadGalleryDBInt/ギャラリーキーの値を取得
+  8 s キー
+OM_WriteGalleryDBInt/ギャラリーキーの書き込み
+  8 s キー
+  c s 値
+OM_OperateTimerCounterEx/時間カウンタ制御
+  8 i 操作
+  c i パラメータ
+  10 s 予約
+OM_OperateTimerCounter2/時間カウンタ制御
+  8 v64 戻り値
+  14 i 操作
+  18 i パラメータ
+  1c v 予約
+OM_ConvertFrom/一般コンバート元指定
+  8 r ソースオブジェクト
+  c b ユーザー入力フラグ
+OM_ReciveExchangeMail/ExchangeMail受信
+  8 r 受信メール
+  c - サーバー
+OM_SetBodySize/ボディサイズ指定
+  8 i 幅
+  c i 高さ
+OM_ConvertTo/一般コンバート先指定
+  8 r 対象オブジェクト
+  c b ユーザー入力フラグ

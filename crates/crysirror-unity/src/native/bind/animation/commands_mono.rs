@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Exact Linux Mono Animator Play/CrossFade native commands. The stock Player
+//! Mono Animator Play/CrossFade native commands. The stock Player
 //! stages one request per independent layer and reads it on evaluation, not
 //! at the managed call site. Queries continue seeing the previous cursors.
 use super::{ANIMATOR, Engine, Instance, R, Runtime, Shared, Value, anyhow_err, host, prepare};
@@ -28,22 +28,17 @@ enum Mode {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some(asm) = super::parameters::verified_linux_animation(vm, e) else {
+    let Some(asm) = super::parameters::animator_module(vm, e) else {
         return;
     };
     let Ok(owner) = vm.find_type(asm, ANIMATOR) else {
         return;
     };
-    let fixed_fade = if e.unity_version == "6000.7.0f1" {
-        0x0600_02a3
-    } else {
-        0x0600_0271
-    };
-    for (name, def, mode) in [
-        ("CrossFadeInFixedTime_Injected", fixed_fade, Mode::FixedFade),
-        ("CrossFade_Injected", fixed_fade + 2, Mode::CrossFade),
-        ("PlayInFixedTime_Injected", fixed_fade + 3, Mode::FixedPlay),
-        ("Play_Injected", fixed_fade + 4, Mode::Play),
+    for (name, mode) in [
+        ("CrossFadeInFixedTime_Injected", Mode::FixedFade),
+        ("CrossFade_Injected", Mode::CrossFade),
+        ("PlayInFixedTime_Injected", Mode::FixedPlay),
+        ("Play_Injected", Mode::Play),
     ] {
         let fade = matches!(mode, Mode::CrossFade | Mode::FixedFade);
         let (types, labels): (&[TypeSig], &[&str]) = if fade {
@@ -76,7 +71,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 ],
             )
         };
-        let Ok(m) = vm.assembly(asm).and_then(|a| a.method(def)) else {
+        let Ok(method) = vm.find_method(asm, ANIMATOR, name, types.len()) else {
+            continue;
+        };
+        let Ok(m) = vm.assembly(asm).and_then(|a| a.method(method.token)) else {
             continue;
         };
         if m.name != name
@@ -189,11 +187,6 @@ fn enqueue(e: &Engine, id: i32, name: &'static str, mut change: StateChange) -> 
     let Some(s) = l.states.get(source) else {
         return Ok(());
     };
-    if inst.playback.fade(layer).is_some() {
-        return Err(host(
-            "Animator transition interruption requires a captured source snapshot",
-        ));
-    }
     if change.time == f32::NEG_INFINITY {
         if change.hash != 0 && contains_hash(s, change.hash) {
             return Ok(());
@@ -211,16 +204,14 @@ fn enqueue(e: &Engine, id: i32, name: &'static str, mut change: StateChange) -> 
         let supported = |i| {
             inst.motion.layers[layer].has_plain_clock(i)
                 && l.states[i].clip.is_some_and(|slot| {
-                    slot < inst.motion.clips.len()
-                        && inst
-                            .motion
-                            .length(slot, &inst.params)
-                            .is_some_and(|d| d.is_finite() && d > 0.)
+                    inst.motion
+                        .length(slot, &inst.params)
+                        .is_some_and(|d| d.is_finite() && d > 0.)
                 })
         };
         if !supported(source) || !supported(target) {
             return Err(host(
-                "Animator play commands require direct clips with a supported state clock",
+                "Animator play commands require a finite motion duration and a supported state clock",
             ));
         }
     }
@@ -239,23 +230,9 @@ fn enqueue(e: &Engine, id: i32, name: &'static str, mut change: StateChange) -> 
 
 pub(super) fn consume(e: &Engine, inst: &mut Instance) -> R<Vec<usize>> {
     let mut commanded = Vec::new();
-    let motion = &inst.motion;
     for (layer, entry) in std::mem::take(&mut inst.pending_play) {
-        if inst.playback.fade(layer).is_some() {
-            return Err(host(
-                "Animator transition interruption requires a captured source snapshot",
-            ));
-        }
         let hash = entry.change.hash;
-        if inst
-            .playback
-            .change_state(
-                &motion.controller,
-                &|i| motion.length(i, &inst.params),
-                entry.change,
-            )
-            .map_err(anyhow_err)?
-        {
+        if inst.change_state(entry.change)? {
             commanded.push(layer);
         } else {
             e.warn(format!(

@@ -300,6 +300,51 @@ fn canvas_image_job_uses_engine_compositor_and_freezes_its_admitted_generation()
 }
 #[test]
 #[ignore = "requires a real wgpu adapter; execute explicitly"]
+fn layer_prefix_freezes_the_current_backdrop_but_refuses_history() {
+    use crysirror_core::{image_processing::ImageProcessState, service::HostServices};
+    use crysirror_scene::layer::filters::LumaTone;
+    let (_root, mut rt, mut renderer) = fixture();
+    rt.set_canvas_image_presenter(true);
+    let program = LumaTone {
+        weights: [0.299, 0.587, 0.114],
+        gain: [1.; 3],
+        offset: [0.; 3],
+        exponent: [1.; 3],
+    }.layer_program(1.).unwrap();
+    submit(&mut rt, json!({"layers":[
+        {"op":"put","layer":{"id":1,"rect":[0,0,16,16],"paint":{"kind":"solid","color":[255,0,0,255]}}},
+        {"op":"put","layer":{"id":2,"rect":[0,0,16,16],"order":[1,0],"paint":{"kind":"backdrop"},"filter":{"program":program}}},
+        {"op":"put","layer":{"id":3,"rect":[0,0,16,16],"order":[2,0],"paint":{"kind":"backdrop","history":true}}}
+    ]}));
+    assert!(matches!(
+        rt.host.begin_layer_prefix_image(ClientId(1), [16, 16], [3, 0]),
+        Err(crysirror_core::Error::Unsupported(_))
+    ));
+    let mut job = rt.host.begin_layer_prefix_image(ClientId(1), [16, 16], [2, 0]).unwrap();
+    submit(&mut rt, json!({"layers":[{"op":"remove","id":1},{"op":"remove","id":2},{"op":"remove","id":3}]}));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let image = loop {
+        rt.tick(0, Default::default()).unwrap();
+        rt.prepare_canvas_images(|request, assets| {
+            renderer.snapshot_readback(assets, request.client, request.size, &request.layers)
+        }).unwrap();
+        match job.poll().unwrap() {
+            ImageProcessState::Ready(image) => break image,
+            ImageProcessState::Failed(reason) => panic!("{reason}"),
+            ImageProcessState::Pending => {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    };
+    for pixel in image.rgba().chunks_exact(4) {
+        assert_eq!(pixel[3], 255);
+        assert!(pixel[..3].iter().all(|v| v.abs_diff(76) <= 1), "{pixel:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter; execute explicitly"]
 fn frozen_canvas_composes_overlapping_children_before_group_opacity() {
     let (_root, mut rt, mut r) = fixture();
     submit(&mut rt,json!({"layers":[
@@ -788,7 +833,7 @@ fn mesh_coverage_preserves_fractional_edges_and_clears_between_mask_sets() {
         positions: vec![[range[0],0.], [range[1],0.], [range[1],16.], [range[0],16.]],
         uvs: vec![[0.,0.], [1.,0.], [1.,1.], [0.,1.]],
         indices: vec![0,1,2,0,2,3], colors: vec![[1.,1.,1.,alpha]; 4],
-        blend: PartBlend::Normal, masks, screen: Vec::new(), invert_mask, visible,
+        blend: PartBlend::Normal, masks, screen: Vec::new(), alpha_transfer: None, invert_mask, visible,
     };
     let mut frame = PuppetFrame {
         layers: Vec::new(),
@@ -865,7 +910,7 @@ fn native_stored_grid_selects_the_adjacent_texel_at_a_normalized_boundary() {
         positions: vec![[left, 0.], [right, 0.], [right, 250.], [left, 250.]],
         uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
         indices: vec![0, 1, 2, 0, 2, 3], colors: vec![color; 4],
-        blend, masks: vec![], screen: Vec::new(), invert_mask: false, visible: true,
+        blend, masks: vec![], screen: Vec::new(), alpha_transfer: None, invert_mask: false, visible: true,
     };
     let frame = PuppetFrame {
         size: [300., 250.], stored_rgb: true, textures: vec![asset.into()],
@@ -899,7 +944,7 @@ fn darken_mesh_reads_previous_parts_at_the_clipped_masked_destination() {
         positions: vec![[left, 2.], [right, 2.], [right, 12.], [left, 12.]],
         uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
         indices: vec![0, 1, 2, 0, 2, 3], colors: vec![color; 4],
-        blend, masks: vec![], screen: Vec::new(), invert_mask: false, visible: true,
+        blend, masks: vec![], screen: Vec::new(), alpha_transfer: None, invert_mask: false, visible: true,
     };
     // Bright MODULATE2X over opaque black. Preserve the same pre-alpha
     // saturation when this colour pass also samples a half-coverage mask.
@@ -1139,7 +1184,7 @@ fn completed_dynamic_mesh_freezes_geometry_and_uses_shared_renderer_after_source
             id:"quad".into(),texture:0,positions:vec![[2.,2.],[10.,2.],[10.,10.],[2.,10.]],
             uvs:vec![[0.,0.],[1.,0.],[1.,1.],[0.,1.]],indices:vec![0,1,2,0,2,3],
             colors:vec![[1.,0.,0.,1.];4],screen:Vec::new(),blend:crysirror_puppet::PartBlend::Normal,
-            masks:vec![],invert_mask:false,visible:true,
+            masks:vec![],alpha_transfer: None, invert_mask:false,visible:true,
         }],
     };
     rt.host.engine.layers.set_dynamic_puppet(1,2,Arc::new(frame.clone())).unwrap();
@@ -1266,6 +1311,7 @@ fn fit_clips_images_meshes_and_snapshots_at_all_four_edges() {
             colors: vec![[1., 1., 1., 0.5]; 4],
             masks: vec![],
             screen: vec![],
+            alpha_transfer: None,
             invert_mask: false,
         }],
     }));
@@ -1373,5 +1419,108 @@ fn raster_glyph_view_applies_one_rule_across_both_glyphs() {
         });
         assert!(visible(0));
         assert_eq!(visible(8), phase == 510);
+    }
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter; execute explicitly"]
+fn byte_table_blends_match_the_image_kernels_on_the_scene_target() {
+    use crysirror_core::image_blend::ByteTableBlend;
+    let (dir, mut rt, mut renderer) = fixture();
+    let assets = dir.path().join("assets");
+    let px = |x: u32, y: u32, k: u32| ((x * 37 + y * 101 + k * 59) % 256) as u8;
+    let dst = image::RgbaImage::from_fn(16, 16, |x, y| image::Rgba([px(x, y, 0), px(x, y, 1), px(x, y, 2), 255]));
+    let src = image::RgbaImage::from_fn(16, 16, |x, y| image::Rgba([px(y, x, 3), px(y, x, 4), px(y, x, 5), px(x + 3, y, 6)]));
+    dst.save(assets.join("dst.png")).unwrap();
+    src.save(assets.join("src.png")).unwrap();
+    for blend in ByteTableBlend::ALL {
+        for (opacity, alpha_channel) in [(256u16, true), (100, true), (256, false), (77, false)] {
+            submit(&mut rt, json!({"layers":[
+                {"op":"put","layer":{"id":1,"rect":[0,0,16,16],"paint":{"kind":"image","asset":"dst.png"}}},
+                {"op":"put","layer":{"id":2,"order":[2,0],"rect":[0,0,16,16],"paint":{"kind":"image","asset":"src.png"},
+                 "blend":{"stored_byte":{"mode":{"table":{"blend":blend,"opacity":opacity,"alpha_channel":alpha_channel}},"force_source_opaque":!alpha_channel}}}}
+            ]}));
+            let frame = capture(&mut rt, &mut renderer);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let source = src.get_pixel(x, y).0;
+                    let source = if alpha_channel { source } else { [source[0], source[1], source[2], 255] };
+                    let expected = crysirror_image::rgb_lut::byte_table::pixel(blend, dst.get_pixel(x, y).0, source, opacity, alpha_channel);
+                    assert_eq!(frame.get_pixel(x, y).0, expected, "{blend:?} opacity {opacity} alpha {alpha_channel} at {x},{y}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a real wgpu adapter; execute explicitly"]
+fn snapshot_prefix_survives_a_later_dependency_failure() {
+    let (_root, mut rt, mut renderer) = fixture();
+    let mut tiles = Vec::new();
+    for n in 0..19 {
+        let base = serde_json::from_value(json!({
+            "id": 1, "rect": [0, 0, 4, 4],
+            "paint": {"kind":"solid", "color":[n * 11, 128, 246 - n * 11, 255]}
+        }))
+        .unwrap();
+        tiles.push(rectangle(
+            1,
+            n + 1,
+            0,
+            [0., 0., 4., 4.],
+            Paint::Snapshot {
+                size: [4, 4],
+                layers: vec![base].into(),
+            },
+            None,
+            [n as i32, 0],
+        ));
+    }
+    let mut invalid = tiles.last().unwrap().clone();
+    invalid.id = 55;
+    if let Paint::Snapshot { layers, .. } = &mut invalid.paint {
+        // A hidden dependency participates in preflight even when the visible
+        // primitives would otherwise reuse the current tile attachment.
+        Arc::make_mut(layers).push(
+            serde_json::from_value(json!({
+                "id":2, "parent":1, "order":[0,1], "rect":[0, 0, 4, 4], "visible":false,
+                "paint":{"kind":"image", "asset":"__image_resource/dead"}
+            }))
+            .unwrap(),
+        );
+    }
+    let mut mixed = tiles.clone();
+    mixed.push(invalid);
+    renderer.set_engine_frame(mixed).unwrap();
+    let error = renderer
+        .capture(&rt.host.scene, &mut rt.assets, [16, 16], [0; 4])
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("snapshot published image is missing"),
+        "{error:#}"
+    );
+    assert_eq!(bakes(&mut renderer), 19);
+
+    renderer.set_engine_frame(tiles.clone()).unwrap();
+    let frame = renderer
+        .capture(&rt.host.scene, &mut rt.assets, [16, 16], [0; 4])
+        .unwrap();
+    assert_eq!(
+        bakes(&mut renderer),
+        19,
+        "the retry should reuse the good prefix"
+    );
+    assert_eq!(frame.get_pixel(1, 1).0, [198, 128, 48, 255]);
+    for (i, p) in tiles.iter().enumerate() {
+        let Paint::Snapshot { size, layers } = &p.paint else {
+            unreachable!()
+        };
+        let tile = renderer
+            .read_snapshot(&rt.assets, 1, *size, layers)
+            .unwrap()
+            .unwrap();
+        let channel = i as u8 * 11;
+        assert_eq!(tile.get_pixel(1, 1).0, [channel, 128, 246 - channel, 255]);
     }
 }

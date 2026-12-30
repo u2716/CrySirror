@@ -35,7 +35,9 @@ A game-space window has explicit outer bounds and a client area, with optional
 game-drawn chrome, drag/resize constraints and modal ownership. Its title bar
 and child controls participate in the game canvas. A request for a separate
 native OS window goes through the host's window service with an explicit
-lifecycle and input mapping.
+lifecycle and input mapping. [ADR 0108](0108-native-ui-presentation.md)
+defines how each platform presents engine requests for native dialogs and
+auxiliary windows, including native settings dialogs.
 
 ### Coordinates and layout
 

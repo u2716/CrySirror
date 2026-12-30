@@ -7,9 +7,17 @@ use crysirror_core::{service::InputFrame, state::ClientId};
 use crysirror_runtime::{AdapterRegistry, Runtime};
 use serde_json::json;
 fn fixture(source: &str) -> (tempfile::TempDir, Runtime) {
+    fixture_with_record(source, None)
+}
+fn fixture_with_record(source: &str, record: Option<&[u8]>) -> (tempfile::TempDir, Runtime) {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join("assets")).unwrap();
+    if let Some(record) = record {
+        std::fs::write(d.path().join("assets/plain.emf"), record).unwrap();
+    }
+
     image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(d.path().join("assets/tex.png")).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255])).save(d.path().join("assets/blue.png")).unwrap();
     std::fs::write(d.path().join("assets/box.svg"), r#"<svg><rect x="0" y="0" width="4" height="4" style="fill:red"/></svg>"#).unwrap();
     std::fs::write(d.path().join("assets/startup.tjs"), source).unwrap();
     let p=serde_json::from_value(json!({"schema":2,"name":"vector plugin","content_revision":"1","canvas":[32,32],"assets":"assets","clients":[{"name":"native","adapter":"krkr","game":"synthetic-vector","config":{"canvas":[32,32]}}]})).unwrap();
@@ -79,8 +87,8 @@ fn native_invalidation_releases_appearance_state_even_with_script_finalizer() {
  Plugins.link('layerExDraw.dll');
  for(var i=0;i<300;i++){var a=new GdiPlus.Appearance();a.addBrush(0xffffffff,0,0);a.finalize=function(){};invalidate a;}
  var app=new GdiPlus.Appearance();app.addBrush(0xff123456,0,0);
- var w=new Window();var root=new Layer(w,null);var l=new Layer(w,root);l.update=function(){};
- var bad=false;try{l.clear(0);}catch(e){bad=true;}if(!bad)throw new Exception('script update bypassed');
+ var w=new Window();var root=new Layer(w,null);var l=new Layer(w,root);var calls=0;l.update=function(){calls++;};
+ l.clear(0);if(calls!=1)throw new Exception('script update bypassed');
  Debug.message('appearance-release-ok');
  "#,
     );
@@ -177,6 +185,8 @@ fn image_draws_perspective_copy_and_gdiplus_members() {
  Plugins.link('layerExDraw.dll');Plugins.link('layerExPerspective.dll');
  var w=new Window();var root=new Layer(w,null);var l=new Layer(w,root);l.setImageSize(32,32);l.clear(0);
  var img=new GdiPlus.Image('tex.png');if(img.GetWidth()!=4||img.GetHeight()!=4)throw new Exception('image size');
+ if(img.GetPixelFormat()!=0x26200a || (img.GetFlags()&18)!=18)throw 'image metadata';
+ if(img.GetHorizontalResolution()!=96 || img.GetVerticalResolution()!=96)throw 'image default dpi';
  var b=l.drawImage(2,3,img);if(b.x!=2||b.y!=3||b.width!=4||b.height!=4)throw new Exception('image bounds');
  l.drawImageStretch(10,0,8,8,'tex.png',0,0,4,4);
  var src=new Layer(w,root);src.setImageSize(4,4);src.fillRect(0,0,4,4,0xff00ff00);
@@ -247,4 +257,186 @@ fn agg_primitives_redraw_the_layer_from_svg_and_transforms() {
     assert_eq!(px(&p, 12, 2), [255, 0, 0, 255]);
     assert_eq!(px(&p, 2, 2), [0; 4]);
     assert_eq!(px(&p, 18, 18), [0; 4]);
+}
+
+#[test]
+fn repeated_texture_after_another_brush_preserves_native_paint_order() {
+    let (_d, mut r) = fixture(r#"
+ Plugins.link('layerExDraw.dll');
+ var w=new Window();var root=new Layer(w,null);var l=new Layer(w,root);l.setImageSize(12,4);l.clear(0);
+ var a=new GdiPlus.Appearance();
+ a.addBrush(%[type:GdiPlus.BrushTypeTextureFill,image:'tex.png'],0,0);
+ a.addBrush(0xff00ff00,2,0);
+ a.addBrush(%[type:GdiPlus.BrushTypeTextureFill,image:'blue.png'],4,0);
+ a.addBrush(%[type:GdiPlus.BrushTypeTextureFill,image:'tex.png'],6,0);
+ l.drawRectangle(a,0,0,4,4);
+ Debug.message('multitexture-complete');
+ "#);
+    run_until(&mut r, "multitexture-complete");
+    let p = pixels(&r, 2);
+    assert_eq!(px(&p, 1, 1), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 3, 1), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 5, 1), [0, 0, 255, 255]);
+    assert_eq!(px(&p, 7, 1), [255, 0, 0, 255]);
+}
+
+#[test]
+fn recorded_paths_replay_with_the_current_view_and_survive_storage() {
+    let (_d, mut r) = fixture(r#"
+        Plugins.link('layerExDraw.dll');
+        var w=new Window(),root=new Layer(w,null),l=new Layer(w,root);
+        l.setImageSize(12,12);l.clear(0);
+        if(l.record||l.redrawRecord()||l.getRecordImage()!==void)throw "disabled";
+        l.record=true;
+        var a=new GdiPlus.Appearance();a.addBrush(0xff336699,0,0);
+        l.drawRectangle(a,1,1,4,4);
+        l.drawImage(1,7,new GdiPlus.Image("tex.png"));
+        var img=l.getRecordImage();
+        if(!l.saveRecord("savedata/record.emf"))throw "save";
+        l.clear(0);l.record=false;
+        l.drawImage(0,0,img);
+        var disk=new GdiPlus.Image("savedata/record.emf");
+        if(disk.GetWidth()!=12||disk.GetHeight()!=12)throw "metafile size";
+        l.loadRecord("savedata/record.emf");
+        if(!l.record)throw "load";
+        l.translateViewTransform(5,0);
+        if(!l.redrawRecord())throw "replay";
+        Debug.message("record-ok");
+    "#);
+    run_until(&mut r,"record-ok");
+    let p=pixels(&r,2);
+    assert_eq!(px(&p,2,2)[3],0);
+    assert_eq!(px(&p,7,2),[0x33,0x66,0x99,255]);
+    assert_eq!(px(&p,7,8),[255,0,0,255]);
+}
+
+#[test]
+fn plain_gdi_record_loads_as_layer_and_image() {
+    let mut words = [
+        1, 88, 0, 0, 11, 11, 0, 0, 318, 318, 0x464d4520, 0x10000, 0, 6, 2, 0, 0, 0, 960, 960, 254, 254,
+        37, 12, 0x80000008, // NULL_PEN
+        39, 24, 1, 0, 0x00996633, 0, // solid brush, COLORREF
+        37, 12, 1,
+        43, 24, 1, 1, 5, 5,
+        14, 20, 0, 16, 20,
+    ];
+    words[12] = words.len() as u32 * 4;
+    let bytes = words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let (_d, mut r) = fixture_with_record(
+        r#"
+        Plugins.link('layerExDraw.dll');
+        var w=new Window(),root=new Layer(w,null),l=new Layer(w,root);
+        l.setImageSize(12,12);l.clear(0);
+        var img=new GdiPlus.Image("plain.emf");
+        if(img.GetWidth()!=12||img.GetHeight()!=12)throw "GDI image size";
+        l.loadRecord("plain.emf");
+        if(!l.record)throw "GDI load";
+        if(!l.saveRecord("savedata/gdi-resaved.emf"))throw "GDI save";
+        l.clear(0);l.record=false;
+        l.loadRecord("savedata/gdi-resaved.emf");
+        if(!l.redrawRecord())throw "GDI replay";
+        Debug.message("gdi-record-ok");
+        "#,
+        Some(&bytes),
+    );
+    run_until(&mut r, "gdi-record-ok");
+    let p = pixels(&r, 2);
+    assert_eq!(px(&p, 2, 2), [0x33, 0x66, 0x99, 255]);
+    assert_eq!(px(&p, 7, 2)[3], 0);
+}
+
+#[test]
+fn layer_ex_draw_directed_pen_constants_and_coverage() {
+    let (_d, mut r) = fixture(
+        r#"
+ Plugins.link('layerExDraw.dll');
+ var w=new Window();var root=new Layer(w,null);var l=new Layer(w,root);l.setImageSize(32,32);l.clear(0);
+ var a=new GdiPlus.Appearance();
+ a.addPen(0xffff0000,%[width:3,alignment:GdiPlus.PenAlignmentLeft],0,0);
+ var b=new GdiPlus.Appearance();
+ b.addPen(0xff00ff00,%[width:3,alignment:GdiPlus.PenAlignmentRight],0,0);
+ var left=l.drawLine(a,2,10,26,10);var right=l.drawLine(b,2,10,26,10);
+ if(left.y!=7||right.y!=10||left.height!=3||right.height!=3)throw new Exception('directed bounds');
+ Debug.message('directed-ok');
+ "#,
+    );
+    run_until(&mut r, "directed-ok");
+    let p = pixels(&r, 2);
+    assert_eq!(px(&p, 10, 8), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 10, 11), [0, 255, 0, 255]);
+}
+
+#[test]
+fn overridden_update_observes_draw_bounds_before_script_resumes() {
+    let (_dir, mut runtime) = fixture(
+        r#"
+    Plugins.link('layerExDraw.dll');
+    var w=new Window();var root=new Layer(w,null);var l=new Layer(w,root);
+    l.setSize(12,12);l.setImageSize(12,12);
+    var calls=0;var seenX=-1;var seenW=-1;
+    l.update=function(x,y,w,h){calls++;seenX=x;seenW=w;};
+    var app=new GdiPlus.Appearance();app.addBrush(0xffff0000,0,0);
+    l.clear(0);
+    var box=l.drawRectangle(app,2,3,4,5);
+    if(calls!=2||seenX!=2||seenW!=4||box.width!=4)throw new Exception('draw callback '+calls+' '+seenX+' '+seenW+' '+box.width);
+    l.updateWhenDraw=false;
+    l.drawRectangle(app,1,1,3,3);
+    if(calls!=2) throw new Exception('disabled update');
+    l.clear(0);
+    if(calls!=3) throw new Exception('clear must always update');
+    Debug.message('script-update-ok');
+    "#,
+    );
+    run_until(&mut runtime, "script-update-ok");
+}
+
+#[test]
+fn compressed_and_transformed_blits_survive_script_record_roundtrip() {
+    let f = 1f32.to_bits();
+    let mut words = vec![
+        1, 88, 0, 0, 11, 11, 0, 0, 318, 318, 0x464d4520, 0x10000, 0, 4, 2, 0, 0, 0,
+        960, 960, 254, 254,
+    ];
+    assert_eq!(words.len() * 4, 88);
+    let mut record = |kind: u32, body: &[u32]| {
+        words.extend([kind, 8 + body.len() as u32 * 4]);
+        words.extend_from_slice(body);
+    };
+    // A single RLE8 strip in the middle of a bottom-up 2x3 bitmap.
+    record(80, &[
+        0,0,2,3,0,0,0,0,2,3,76,48,124,4,0,1,1,
+        40,2,3,0x80001,1,4,0,0,2,0,0,0xff0000,0x01000102,
+    ]);
+    // A 2x1 source DC reflected about x = 1.
+    record(77, &[
+        0,3,2,4,0,3,2,1,0xcc0020,0,0,(-1f32).to_bits(),0,0,f,2f32.to_bits(),0,0,0,108,40,148,8,2,1,
+        40,2,1,0x00200001,0,8,0,0,0,0,0xff0000,0x00ff00,
+    ]);
+    record(14, &[0,16,20]);
+    words[12] = words.len() as u32*4;
+    let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let (_dir, mut runtime) = fixture_with_record(
+        r#"
+        Plugins.link('layerExDraw.dll');
+        var w=new Window(),root=new Layer(w,null),l=new Layer(w,root);
+        l.setImageSize(12,12);l.clear(0);
+        var updates=0;
+        l.update=function(){updates++;};
+        l.loadRecord("plain.emf");
+        if(!l.record || updates!=1)throw "missing first update";
+        if(!l.saveRecord("savedata/bitmap.emf"))throw "failed to save embedded bitmaps";
+        l.record=false;
+        l.loadRecord("savedata/bitmap.emf");
+        if(!l.redrawRecord()||updates!=3)throw "unexpected redraw count";
+        Debug.message("bitmap-roundtrip-ok");
+    "#,
+        Some(&bytes),
+    );
+    run_until(&mut runtime, "bitmap-roundtrip-ok");
+    let p = pixels(&runtime, 2);
+    assert_eq!(px(&p, 0, 0)[3], 0);
+    assert_eq!(px(&p, 0, 1), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 0, 2)[3], 0);
+    assert_eq!(px(&p, 0, 3), [0, 255, 0, 255]);
+    assert_eq!(px(&p, 1, 3), [255, 0, 0, 255]);
 }

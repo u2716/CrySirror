@@ -15,8 +15,6 @@ const VECTOR: &str = "UnityEngine.Vector3";
 const RAY: &str = "UnityEngine.Ray";
 const CLIP_W_FLOOR: f32 = 1.0e-7;
 const VIEW_DOT_FLOOR: f32 = 1.0e-6;
-const VIEWPORT: &str = "m_NormalizedViewPortRect";
-const FULL_VIEWPORT: [f32; 4] = [0., 0., 1., 1.];
 
 #[derive(Clone, Copy)]
 enum Map {
@@ -84,24 +82,6 @@ fn receiver(e: &Engine, a: &Value) -> R<i32> {
         return Err(host("Unity 3.x coordinate query expects its exact Camera"));
     }
     Ok(id)
-}
-
-fn target_view(e: &Engine, vm: &mut Runtime, id: i32) -> R<View> {
-    let mut size = screen_size(e);
-    if let Some(rt) = props::object_id(e, vm, id, "m_TargetTexture")?
-        && let Ok((Some(w), Some(h))) =
-            props::with_fields(e, rt, |f, _| (f.int("m_Width"), f.int("m_Height")))
-        && w > 0
-        && h > 0
-    {
-        size = glam::Vec2::new(w as f32, h as f32);
-    }
-    let r = props::get_floats(e, id, VIEWPORT, &FULL_VIEWPORT)?;
-    super::view_in(
-        e,
-        id,
-        [r[0] * size.x, r[1] * size.y, r[2] * size.x, r[3] * size.y],
-    )
 }
 
 fn viewport_to_screen(r: [f32; 4], v: Vec3) -> Vec3 {
@@ -236,7 +216,7 @@ fn ray(
 
 fn conversion(e: &Engine, vm: &mut Runtime, a: &[Value], map: Map) -> R<Option<Value>> {
     let id = receiver(e, &a[0])?;
-    let view = target_view(e, vm, id)?;
+    let view = super::view(e, id)?;
     let input = e.layouts.vec3(vm, &a[1])?;
     let float = view.pixel;
     let pixel = whole_pixel(float, &e.unity_version);
@@ -297,6 +277,14 @@ fn bound_thunk(
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
+    if e.unity_version.starts_with("1.") {
+        for (name, dim) in [("GetScreenWidth", 0), ("GetScreenHeight", 1)] {
+            on(vm, e, C, &[name], 0, false, move |e, _, _| {
+                Ok(Some(Value::F32(screen_size(e)[dim])))
+            });
+        }
+        return;
+    }
     let Some(module) = original_main_data_engine(vm, &e.unity_version) else {
         return;
     };
@@ -396,7 +384,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             |e, vm, args| {
                 let id = receiver(e, &args[0])?;
                 let plane = e.layouts.vec4(vm, &args[1])?;
-                let matrix = oblique(target_view(e, vm, id)?.projection, plane)?;
+                let matrix = oblique(super::view(e, id)?.projection, plane)?;
                 e.layouts
                     .make(vm, "UnityEngine.Matrix4x4", &matrix.to_cols_array())
                     .map(Some)

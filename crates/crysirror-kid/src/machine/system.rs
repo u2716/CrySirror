@@ -230,12 +230,56 @@ impl Machine {
         let value = |machine: &mut Self, at| args.value(at, &mut machine.state);
         let yield_tick = Ok(Some(Stop::Delay(1)));
         match op {
+            System::ReleaseThread => {
+                let handle = value(self, 0)?;
+                self.state.other(handle.wrapping_neg())?.ended = true;
+            }
+            System::BlockAddress => {
+                let at = self.state.block(None, args.number(0)?.into())?;
+                self.state.run.set(field::RESULT, at);
+            }
+            System::CopyFlag => {
+                let (from, to) = (value(self, 0)?, value(self, 1)?);
+                let set = self.state.flags.contains(&from);
+                if set {
+                    self.state.flags.insert(to);
+                } else {
+                    self.state.flags.remove(&to);
+                }
+            }
+            System::ScriptBlock => self.enter(args.name(0)?, args.number(1)?.into(), scripts)?,
+            System::AppendLog => {
+                self.finish_page();
+            }
+            // 0x428110. Before and after the interval the endpoints are exact.
+            System::TimerRamp => {
+                let (start, end, from, to) = (
+                    value(self, 0)?,
+                    value(self, 1)?,
+                    value(self, 2)?,
+                    value(self, 3)?,
+                );
+                let now = self.now.wrapping_sub(self.state.native.timer) as i32;
+                let result = if now <= start {
+                    from
+                } else if now >= end {
+                    to
+                } else {
+                    let delta = now.wrapping_sub(start).wrapping_mul(to.wrapping_sub(from));
+                    from.wrapping_add(delta.wrapping_div(end.wrapping_sub(start)))
+                };
+                self.state.run.set(field::RESULT, result);
+            }
             System::Nothing => {
                 for (at, arg) in args.0.iter().enumerate() {
                     if matches!(arg, Arg::Expr(_)) {
                         value(self, at)?;
                     }
                 }
+            }
+            System::Restart if !self.program && self.profile == &crate::profile::NEVER7 => {
+                // The semantic player owns the title screen.
+                return Ok(Some(Stop::End));
             }
             System::Restart => {
                 self.restart(scripts)?;
@@ -387,12 +431,21 @@ impl Machine {
             System::LoadSurface => {
                 let (id, archive) = (value(self, 0)?, value(self, 1)?);
                 ensure!((0..SURFACES).contains(&id), "KID surface {id}");
-                let name = match args.0.get(3) {
-                    Some(Arg::NameRef(index)) => self.state.run.script.file((*index).into())?,
-                    arg => anyhow::bail!("KID operand 3 is {arg:?}, not a name"),
+                let (name, at) = if let Some(Arg::File(index, _)) = args.0.get(2) {
+                    (self.state.run.script.file((*index).into())?, 3)
+                } else {
+                    (
+                        match args.0.get(3) {
+                            Some(Arg::NameRef(index)) => {
+                                self.state.run.script.file((*index).into())?
+                            }
+                            arg => anyhow::bail!("KID operand 3 is {arg:?}, not a name"),
+                        },
+                        4,
+                    )
                 };
-                let kind = value(self, 4)?;
-                let data = self.data(args, 5)?.to_vec();
+                let kind = value(self, at)?;
+                let data = self.data(args, at + 1)?.to_vec();
                 let [width, height] = scripts
                     .picture_size(archive, &name)
                     .with_context(|| format!("KID picture {name} of archive {archive}"))?;
@@ -491,6 +544,14 @@ impl Machine {
             })
         };
         threads.into_iter().filter_map(sprite).collect()
+    }
+
+    pub(crate) fn credits_loaded(&self) -> bool {
+        self.state
+            .native
+            .sources
+            .get(&24)
+            .is_some_and(|(archive, name)| *archive == 3 && name.eq_ignore_ascii_case("roll.cps"))
     }
 
     /// The surfaces that scripts made, with their sizes and cells.

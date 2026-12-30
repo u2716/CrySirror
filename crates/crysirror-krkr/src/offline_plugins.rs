@@ -174,10 +174,11 @@ pub(crate) fn install_draw_device(rt: &mut Rt, class_name: &'static str) {
     if rt.global_member(class_name).object_handle().is_some() {
         return;
     }
-    let class = rt.alloc_native_constructor(move |rt: &mut Rt, this: Option<ObjectHandle>, _| {
+    let class = rt.alloc_native_constructor(move |rt: &mut Rt, this: Option<ObjectHandle>, args: Vec<Variant>| {
         let h = bound_instance(rt, this, class_name);
         rt.set_object_member(h, "__crysirror_device", Variant::Integer(1));
         crate::natives::draw_device_members(rt, h);
+        if class_name == "DrawDeviceD3D" { crate::classic_device::d3d(rt, h, &args)?; }
         Ok(Variant::Object(h))
     });
     rt.add_object_class_info(class, class_name);
@@ -196,7 +197,7 @@ mod tests {
     }
 }
 
-/// win32ole.dll `WIN32OLE` / `ActiveX` (krkr2 trunk `win32ole/main.cpp`). There is no COM: every object behaves
+/// win32ole.dll `WIN32OLE` / `ActiveX` (krkr2 trunk `win32ole/main.cpp`). Unmapped ProgIDs behave
 /// as on a Windows installation where the ProgID/CLSID cannot be created —
 /// construction succeeds and logs, `invoke`/`set`/`get` fail with
 /// `Unknown failure : FFFFFFFF`, `missing` declines (ordinary member
@@ -229,6 +230,7 @@ pub(crate) fn install_win32ole(rt: &mut Rt) {
                     rt.set_object_member(h, &format!("__ole_{field}"), Variant::Integer(value));
                 }
             }
+            if !activex && crate::ole::bind(rt, h, &name)? { return Ok(Variant::Object(h)); }
             let step = if activex {
                 "CreateControl failed"
             } else if name.starts_with('{') {
@@ -326,28 +328,5 @@ fn ole_members(rt: &mut Rt, h: ObjectHandle, activex: bool) {
     );
 }
 
-/// gamepad.dll (`GamepadPort`): XInput controller ports. The engine exposes
-/// no controller devices, so a port enumerates none: `count` is 0,
-/// `getController` answers null and `update` has nothing to poll, as on a
-/// machine with no pad connected. Member names from the shipped DLL's
-/// registration strings (game-kr `plugin/gamepad.dll`).
-pub(crate) fn install_gamepad(rt: &mut Rt) {
-    if rt.global_member("GamepadPort").object_handle().is_some() {
-        return;
-    }
-    fn members(rt: &mut Rt, h: ObjectHandle) {
-        for name in ["initialize", "update", "finalize"] {
-            rt.register_object_native(h, name, |_: &mut Rt, _, _| Ok(Variant::Void));
-        }
-        rt.register_object_native(h, "getController", |_: &mut Rt, _, _| Ok(Variant::Null));
-        rt.set_object_member(h, "count", Variant::Integer(0));
-    }
-    let class = rt.alloc_native_constructor(|rt: &mut Rt, this: Option<ObjectHandle>, _| {
-        let instance = bound_instance(rt, this, "GamepadPort");
-        members(rt, instance);
-        Ok(Variant::Object(instance))
-    });
-    rt.add_object_class_info(class, "GamepadPort");
-    members(rt, class);
-    rt.set_global_member("GamepadPort", Variant::Object(class));
-}
+mod gamepad;
+pub(crate) use gamepad::{install_gamepad, Rumble};

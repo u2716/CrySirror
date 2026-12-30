@@ -280,6 +280,9 @@ pub(super) fn dzi(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
 /// original title lookup table stays outside the engine and repository.
 pub(super) fn cyber_image(b: &[u8], profile: &serde_json::Value) -> Result<ImageSurface> {
     ensure!(!b.is_empty(), "empty Cyberworks image");
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") || b.starts_with(b"BM") {
+        return crysirror_image::decode_standard(b);
+    }
     if b[0] == b'c' {
         return crysirror_image::decode_standard(
             b.get(5..).context("short Cyberworks PNG wrapper")?,

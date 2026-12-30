@@ -1,19 +1,19 @@
-# Custom Order Maid 3D 2
+# CUSTOM ORDER MAID 3D2
 
-[Engine Wiki](../README.md) · Adapter ID: `com3d2`
+## Engine detection
 
-## Game status
+CrySirror checks `COM3D2x64_Data/globalgamemanagers` and the game’s ARC or compressed ARC archives.
 
-| Game or project | Status and evidence | What the test reached |
-| --- | --- | --- |
-| [Custom Order Maid 3D 2](https://vndb.org/v26900) | Gameplay | The standalone 1.0.4 build reached the first daytime menu. Later management and slot checks used targeted tests. |
+## Game compatibility
 
-This is a separate adapter ID from CM3D2, with its own standalone detector,
-although both are maintained in the same crate.
+🟢 Playable　 🟡 In-game　 ⚪ Unknown
 
-## Implementation and references
+| Game and edition | Status |
+| --- | --- |
+| [CUSTOM ORDER MAID 3D2](https://vndb.org/v26900) | 🟢 Playable |
 
-- [Adapter guide](../../../crates/crysirror-cm3d2/README.md#custom-order-maid-3d-2)
-- [Implementation](../../../crates/crysirror-cm3d2/src)
-- [Installed-game detector](../../../crates/crysirror-launch/src/detect/com3d2.rs)
+## References
 
+[Detection rules](../../../crates/crysirror-launch/src/detect/com3d2.rs)
+
+[Game catalog sources](../README.md#vndb-catalog)

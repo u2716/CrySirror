@@ -1,4 +1,4 @@
 interface:
   display_name: "CrySirror Memory Management"
-  short_description: "Vita/Switch memory sizes and CrySirror budgets"
-  default_prompt: "Use $crysirror-memory-management to check this change against the Vita/Switch memory and CrySirror's budgets."
+  short_description: "Check memory budgets and resource lifetimes"
+  default_prompt: "Use $crysirror-memory-management to check peak memory and resource lifetimes on the target platform."

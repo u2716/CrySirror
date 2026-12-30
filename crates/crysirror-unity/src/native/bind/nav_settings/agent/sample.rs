@@ -103,6 +103,10 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         false,
         |e, vm, a| {
             let id = e.world()?.id(&a[0])?;
+            // A0B01B returns before initializing the caller's NavMeshHit.
+            if !registered(e, id)? {
+                return Ok(boolean(false));
+            }
             let mask = a[1].as_i32()? as u32;
             let distance = f32_arg(&a[2])?;
             let hit = sample(
@@ -212,6 +216,7 @@ mod tests {
                     corners: vec![link.start, link.end],
                     crossings: vec![link],
                     status: COMPLETE,
+                    filter: None,
                 }
                 .into(),
             ),

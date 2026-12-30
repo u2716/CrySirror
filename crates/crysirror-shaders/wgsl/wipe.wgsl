@@ -231,6 +231,72 @@ fn triangular_parameter(kind: i32, reverse: bool, progress: f32) -> f32 {
     return clamp(select(value, 1.0 - value, reverse), 0.0, 1.0);
 }
 
+// Hold the noise seed constant over a row, including at non-native scales.
+fn row_noise(seed: f32) -> f32 {
+    return fract(sin(seed * 12.9898 + 78.233) * 43758.5453);
+}
+
+fn moving_uv(uv: vec2<f32>, amount: f32, sign: f32, canvas: vec2<f32>) -> vec2<f32> {
+    var q = (uv - 0.5 - sign * amount * vec2<f32>(option(2), option(3))) * canvas;
+    let angle = amount * option(6) * 0.01745329252;
+    let cs = cos(angle);
+    let sn = sin(angle);
+    q = vec2<f32>(cs * q.x + sn * q.y, -sn * q.x + cs * q.y);
+    q /= 1.0 + amount * option(5) * 0.01;
+    // Use the uniform component directly. Indirect option(8) trips the GXM compiler.
+    q.x += wipe.option2.x * amount * (row_noise(floor(q.y) + sign * floor(1000.0 * amount)) * 2.0 - 1.0);
+    if (option(7) > 0.0) {
+        let block = max(1.0, option(7) / max(1.0 - amount, 0.001));
+        q = (floor((q + 0.5 * canvas) / block) + 0.5) * block - 0.5 * canvas;
+        q = clamp(q, -0.5 * canvas, 0.5 * canvas);
+    }
+    return q / canvas + 0.5;
+}
+
+fn band_reveal(uv: vec2<f32>, p: f32, current: vec4<f32>, next: vec4<f32>) -> vec4<f32> {
+    let canvas = max(wipe.kind_progress.zw, vec2<f32>(1.0));
+    let direction = i32(option(0));
+    let across = direction >= 2;
+    let length_px = select(canvas.y, canvas.x, across);
+    let pixel = floor(uv * canvas);
+    var pos = select(pixel.y, pixel.x, across) + 0.5;
+    if ((direction & 1) != 0) { pos = length_px - pos; }
+    if (option(3) != 0.0) {
+        let parity = i32(select(pixel.x, pixel.y, across)) & 1;
+        let threshold = select(pos, length_px - pos, parity != 0) / length_px;
+        return mix(next, current, smoothstep(threshold - 0.047, threshold + 0.047, p * 1.094 - 0.047));
+    }
+    let width = max(1.0, option(1));
+    if (option(4) != 0.0) {
+        // Each group of three short slats opens before the next group starts.
+        let phase = floor(pos / width) + fract(pos / width * 3.0);
+        return select(next, current, phase <= ceil(length_px / width) * p);
+    }
+    let local_p = select(p, min(1.0, p * (2.0 - floor(pos / width) * width / length_px)), option(2) != 0.0);
+    return select(next, current, fract(pos / width) <= local_p);
+}
+
+fn scene_motion(uv: vec2<f32>, p: f32) -> vec4<f32> {
+    let canvas = max(wipe.kind_progress.zw, vec2<f32>(1.0));
+    let move_in = option(0) != 0.0;
+    let move_out = option(1) != 0.0;
+    let old_uv = select(uv, moving_uv(uv, p, 1.0, canvas), move_out);
+    let new_uv = select(uv, moving_uv(uv, 1.0 - p, -1.0, canvas), move_in);
+    let old = textureSample(next_tex, next_smp, old_uv);
+    let incoming = textureSample(current_tex, current_smp, new_uv);
+    let weight = select(select(0.0, 1.0, move_in), p, option(4) != 0.0);
+    let visible = select(0.0, weight, inside(new_uv));
+    return mix(old, incoming, select(1.0, visible, inside(old_uv)));
+}
+
+fn camera_hold(uv: vec2<f32>, p: f32, current: vec4<f32>) -> vec4<f32> {
+    if (option(2) != 0.0) { return vec4<f32>(1.0 - current.rgb, current.a); }
+    let frame = floor(p * option(3));
+    let shift = floor((vec2<f32>(row_noise(2.0 * frame), row_noise(2.0 * frame + 1.0)) * 2.0 - 1.0) * option(0));
+    let shifted = uv - shift / max(wipe.kind_progress.zw, vec2<f32>(1.0));
+    return textureSample(current_tex, current_smp, (shifted - 0.5) / (1.0 + option(1) * 0.001) + 0.5);
+}
+
 fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     let kind = i32(round(wipe.kind_progress.x));
     let p = clamp(wipe.kind_progress.y, 0.0, 1.0);
@@ -243,6 +309,9 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     // progress 0 to 255.  Types 1 and 2 are the corresponding fixed FRONT and
     // fixed NEXT modes.  These inputs are complete scenes, not isolated
     // transparent target layers.
+    if (kind == 914) { return band_reveal(uv, p, current, next); }
+    if (kind == 915) { return scene_motion(uv, p); }
+    if (kind == 916) { return camera_hold(uv, p, current); }
     if (kind == 1002) {
         let canvas = vec2<u32>(u32(option(1)), u32(option(2)));
         let x_grows = option(3) != 0.0;
@@ -265,6 +334,27 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     }
     if (kind == 1001) {
         if (p >= 1.0) { return current; }
+        if (option(2) >= 2.0) {
+            // PercentRule works on stored colour bytes, with no filtering of
+            // the rule at output scales other than the native resolution.
+            let size = textureDimensions(mask_tex);
+            let coord = min(vec2<u32>(uv * vec2<f32>(size)), size - vec2<u32>(1u));
+            let texel = textureLoad(mask_tex, vec2<i32>(coord), 0).rgb;
+            let split = option(2) == 2.0;
+            let mask = round(select(texel.bbb, texel, split) * 255.0);
+            // The blue-channel path writes every other scanline. Rebuild
+            // the untouched field from the prior tick, even after frame skips.
+            let previous = !split && (coord.y & 1u) != u32(option(1));
+            if (previous && option(5) == 0.0) { return next; }
+            let delta = vec3<f32>(select(option(0), option(4), previous)) - mask;
+            let width = option(3);
+            let ramp = floor(max(vec3<f32>(width) - delta, vec3<f32>(0.0)) * 256.0 / max(width, 1.0));
+            let old_weight = select(ramp, vec3<f32>(255.0), delta <= vec3<f32>(0.0));
+            let a = round(next.rgb * 255.0) * old_weight;
+            let b = round(current.rgb * 255.0) * (vec3<f32>(256.0) - old_weight);
+            let rgb = select(floor((a+b)/256.0), floor(a/256.0)+floor(b/256.0), split);
+            return vec4<f32>(rgb / 255.0, 1.0);
+        }
         let rule = round(textureSample(mask_tex, mask_smp, uv).r * 255.0);
         let level = select(rule, 255.0 - rule, option(1) != 0.0);
         let phase = option(0);

@@ -25,11 +25,16 @@ pub struct Assets {
     /// CPU text resources belong to engine resources, not a GPU/device lifetime.
     pub text: crysirror_text::TextSystem,
     pub decoders: crysirror_image::DecoderRegistry,
+    #[cfg(feature = "arc-formats")]
+    upload_png_decoder: Option<Arc<dyn crysirror_image::ImageFormat>>,
     root: Arc<dyn ClientStorage>,
     #[cfg(not(target_arch = "wasm32"))]
     native_root: Option<crysirror_capfs::fs::Dir>,
     clients: BTreeMap<ClientId, Arc<dyn ClientStorage>>,
     bytes: BTreeMap<String, Arc<[u8]>>,
+    /// Only entries admitted from the host's own RGBA-to-PNG queue. An
+    /// arbitrary generated resource with a matching filename is insufficient.
+    upload_pngs: std::collections::BTreeSet<String>,
     total: usize,
     /// Immutable GLBs with explicit release_model ownership on native 64-bit hosts.
     models: BTreeMap<String, Arc<[u8]>>,
@@ -126,12 +131,15 @@ impl Assets {
             profiler: Default::default(),
             asynchronous: Arc::new(Mutex::new(asynchronous::AsyncAssets::new()?)),
             text: Default::default(),
+            #[cfg(feature = "arc-formats")]
+            upload_png_decoder: decoders.format_handle("png/png").cloned(),
             decoders,
             root,
             #[cfg(not(target_arch = "wasm32"))]
             native_root: None,
             clients: BTreeMap::new(),
             bytes: BTreeMap::new(),
+            upload_pngs: Default::default(),
             total: 0,
             models: BTreeMap::new(),
             model_bytes: 0,
@@ -181,6 +189,7 @@ impl Assets {
     fn purge_released_generated(&mut self) {
         for (client, path) in self.published_images.take_dropped() {
             if let Ok(key) = self.key(client, &path) {
+                self.upload_pngs.remove(&key);
                 if let Some(bytes) = self.bytes.remove(&key) {
                     self.total -= bytes.len();
                 }
@@ -304,6 +313,18 @@ impl Assets {
         prepared.storage.insert(client, storage);
         Ok(())
     }
+    /// Only the host produces non-model PNGs in this queue. On an existing
+    /// key, register_generated verifies the complete encoded bytes first.
+    pub(crate) fn register_host_generated(
+        &mut self, client: ClientId, path: &str, data: Vec<u8>,
+    ) -> Result<()> {
+        self.register_generated(client, path, data)?;
+        if path.ends_with(".png") && !is_model_image(path) {
+            let key = self.key(client, path)?;
+            self.upload_pngs.insert(key);
+        }
+        Ok(())
+    }
     pub fn register_generated(
         &mut self,
         client: ClientId,
@@ -322,18 +343,17 @@ impl Assets {
             );
             return Ok(());
         }
-        if path.ends_with(".glb") {
-            let images = model_image_uris(&data)
+        // Resolve all links before admission, but do not give a rejected GLB
+        // ownership of any image. A retry must acquire each link exactly once.
+        let images = if path.ends_with(".glb") {
+            model_image_uris(&data)
                 .into_iter()
                 .map(|uri| self.key(client, &format!("__crysirror/{uri}")))
-                .collect::<Result<Vec<_>>>()?;
-            for image in &images {
-                *self.model_image_refs.entry(image.clone()).or_default() += 1;
-            }
-            if !images.is_empty() {
-                self.model_image_users.insert(key.clone(), images);
-            }
-        }
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let owner = (!images.is_empty()).then(|| key.clone());
         if asynchronous::DEFAULT_PREPARED_BUDGET.is_none() && (path.ends_with(".glb") || is_model_image(path)) {
             let total = self.model_bytes.checked_add(data.len()).context("generated model byte count overflow")?;
             if let Some(limit) = self.prepared().budget {
@@ -344,6 +364,12 @@ impl Assets {
         } else {
             self.insert(key, data)?;
         }
+        if let Some(owner) = owner {
+            for image in &images {
+                *self.model_image_refs.entry(image.clone()).or_default() += 1;
+            }
+            self.model_image_users.insert(owner, images);
+        }
         Ok(())
     }
     /// Drop a generated resource's bytes (`release_model`); an identical
@@ -351,6 +377,7 @@ impl Assets {
     pub fn release_generated(&mut self, client: ClientId, path: &str) -> Result<()> {
         ensure!(path.starts_with("__crysirror/"), "generated resource namespace");
         let key = self.key(client, path)?;
+        self.upload_pngs.remove(&key);
         if let Some(bytes) = self.bytes.remove(&key) {
             self.total -= bytes.len();
         }
@@ -533,7 +560,10 @@ impl Assets {
             }
         }
         self.bytes.clear();
+        self.upload_pngs.clear();
         self.models.clear();
+        self.model_image_users.clear();
+        self.model_image_refs.clear();
         self.model_bytes = 0;
         self.total = 0;
         self.surfaces.clear();
@@ -543,6 +573,262 @@ impl Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn upload_fixture() -> (Arc<[u8]>, String, Vec<u8>) {
+        let pixels: Arc<[u8]> = Arc::from([8, 13, 21, 0, 34, 55, 89, 127]);
+        let path = format!("__crysirror/17-2-1-{}.png", blake3::hash(&pixels).to_hex());
+        let png = crysirror_image::encode_png_pixels(2, 1, &pixels).unwrap();
+        (pixels, path, png)
+    }
+
+    #[test]
+    fn uploaded_rgba_uses_owner_and_frozen_generation_without_decoding() -> Result<()> {
+        if asynchronous::DEFAULT_PREPARED_BUDGET.is_some() { return Ok(()); }
+        let tmp = tempfile::tempdir()?;
+        let mut assets = Assets::new(tmp.path())?;
+        let client = ClientId(1);
+        assets.register(client, "")?;
+        assets.register(ClientId(2), "")?;
+        let empty = assets.freeze_surfaces();
+        let (pixels, path, png) = upload_fixture();
+        assets.published_images.retain_upload(client, &path, [2, 1], pixels.clone(), false)?;
+        assets.register_host_generated(client, &path, png.clone())?;
+        assert!(assets.uploaded_rgba(ClientId(2), &path).is_none());
+        assert!(assets.surface(client, &path).is_none());
+        let s = assets.uploaded_rgba(client, &path).unwrap();
+        assert!(Arc::ptr_eq(&pixels, &s.rgba));
+        assert_eq!(crysirror_image::decode_standard(&png)?.rgba.as_slice(), &*s.rgba);
+        assert_eq!(assets.tasks_inspect()["resident_bytes"], 0);
+        assets.with_frame_surfaces(empty, |a| {
+            assert!(a.uploaded_rgba(client, &path).is_none());
+            Ok(())
+        })?;
+        let frozen = assets.freeze_surfaces();
+        assets.published_images.retire(client, &path, true)?;
+        assert!(assets.uploaded_rgba(client, &path).is_some());
+        assets.published_images.collect_retired(&Default::default())?;
+        assert!(assets.uploaded_rgba(client, &path).is_none());
+        assets.with_frame_surfaces(frozen, |a| {
+            assert!(Arc::ptr_eq(&pixels, &a.uploaded_rgba(client, &path).unwrap().rgba));
+            Ok(())
+        })?;
+        assets.purge_released_generated();
+        assert!(assets.upload_pngs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn uploaded_rgba_rejects_untrusted_same_name_and_mismatched_pixels() -> Result<()> {
+        if asynchronous::DEFAULT_PREPARED_BUDGET.is_some() { return Ok(()); }
+        let tmp = tempfile::tempdir()?;
+        let mut assets = Assets::new(tmp.path())?;
+        let client = ClientId(1);
+        assets.register(client, "")?;
+        let (pixels, path, png) = upload_fixture();
+        assets.published_images.retain_upload(client, &path, [2, 1], pixels.clone(), false)?;
+        let other = crysirror_image::encode_png_pixels(2, 1, &[255; 8])?;
+        assets.register_generated(client, &path, other.clone())?;
+        assert!(assets.register_host_generated(client, &path, png.clone()).is_err());
+        assert!(assets.uploaded_rgba(client, &path).is_none());
+        assets.release_generated(client, &path)?;
+        assets.register_generated(client, &path, png.clone())?;
+        assert!(assets.uploaded_rgba(client, &path).is_none());
+        assets.register_host_generated(client, &path, png)?;
+        assert!(assets.uploaded_rgba(client, &path).is_some());
+        let mut frozen = assets.freeze_surfaces();
+        let key = (client, path.clone());
+        let surface = frozen.published.get_mut(&key).unwrap();
+        surface.rgba = Arc::from([255; 8]);
+        assets.with_frame_surfaces(frozen.clone(), |a| {
+            assert!(a.uploaded_rgba(client, &path).is_none());
+            Ok(())
+        })?;
+        let surface = frozen.published.get_mut(&key).unwrap();
+        surface.rgba = pixels;
+        surface.width = 1;
+        surface.height = 2;
+        assets.with_frame_surfaces(frozen, |a| {
+            assert!(a.uploaded_rgba(client, &path).is_none());
+            Ok(())
+        })?;
+        assets.release_generated(client, &path)?;
+        assets.register_generated(client, &path, other)?;
+        assert!(assets.uploaded_rgba(client, &path).is_none());
+        assert_eq!(assets.image_for(client, &path)?.unwrap().rgba, [255; 8]);
+        Ok(())
+    }
+
+    #[test]
+    fn uploaded_rgba_respects_same_id_replacement_and_competing_decoder() -> Result<()> {
+        if asynchronous::DEFAULT_PREPARED_BUDGET.is_some() { return Ok(()); }
+        struct Custom(&'static str);
+        impl crysirror_image::ImageFormat for Custom {
+            fn id(&self) -> &'static str { self.0 }
+            fn recognize(&self, _: &str, bytes: &[u8]) -> bool { bytes.starts_with(b"\x89PNG") }
+            fn decode(
+                &self, _: &[u8], _: &crysirror_image::ImageDecodeContext<'_>,
+            ) -> Result<crysirror_image::ImageSurface> {
+                Ok(crysirror_image::ImageSurface { width: 2, height: 1, rgba: vec![99; 8] })
+            }
+        }
+        let tmp = tempfile::tempdir()?;
+        let client = ClientId(1);
+        let (pixels, path, png) = upload_fixture();
+        for replacement in [false, true] {
+            let mut assets = Assets::new(tmp.path())?;
+            assets.register(client, "")?;
+            assets.published_images.retain_upload(client, &path, [2, 1], pixels.clone(), false)?;
+            assets.register_host_generated(client, &path, png.clone())?;
+            // Use the real runtime registry, including the desktop ARC plugin.
+            let registry = assets.decoders.clone();
+            #[cfg(feature = "arc-formats")]
+            assert_eq!(registry.probe(&path, &png)?, ["png/png"]);
+            assert_eq!(registry.decode(&path, &png)?.rgba.as_slice(), &*pixels);
+            assets.decoders = registry;
+            assert!(Arc::ptr_eq(&assets.uploaded_rgba(client, &path).unwrap().rgba, &pixels));
+            if replacement {
+                assets.decoders = Default::default();
+                assets.decoders.register_format(Arc::new(Custom("png/png")))?;
+            } else {
+                assets.decoders.register_format(Arc::new(Custom("custom/png")))?;
+            }
+            assert!(assets.uploaded_rgba(client, &path).is_none());
+            assert_eq!(assets.image_for(client, &path)?.unwrap().rgba, [99; 8]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uploaded_rgba_preserves_nonblocking_budgets_and_existing_tickets() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut assets = Assets::new(tmp.path())?;
+        let client = ClientId(1);
+        assets.register(client, "")?;
+        let (pixels, path, png) = upload_fixture();
+        assets.published_images.retain_upload(client, &path, [2, 1], pixels.clone(), false)?;
+        assets.register_host_generated(client, &path, png.clone())?;
+        assets.set_nonblocking(true);
+        assert!(assets.uploaded_rgba(client, &path).is_none());
+        assets.set_nonblocking(false);
+        let ticket = assets.request(client, &path, AssetKind::Image)?;
+        assert!(assets.uploaded_rgba(client, &path).is_none());
+        assert_eq!(assets.image_for(client, &path)?.unwrap().rgba.as_slice(), &*pixels);
+        assert_eq!(assets.task_status(client, ticket)?.state, AssetState::Ready);
+        assert!(assets.uploaded_rgba(client, &path).is_none());
+        assets.clear();
+        assert!(assets.upload_pngs.is_empty());
+        assets.register_host_generated(client, &path, png)?;
+        assets.set_prepared_budget(16 << 20)?;
+        assert!(assets.uploaded_rgba(client, &path).is_none());
+        Ok(())
+    }
+
+    const MODEL: &str = "__crysirror/probe.glb";
+    const IMAGE: &str = "__crysirror/tex-probe.png";
+
+    fn model_with_external_image() -> Vec<u8> {
+        let mut json = br#"{"asset":{"version":"2.0"},"images":[{"uri":"tex-probe.png"}]}"#.to_vec();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF".to_vec();
+        for v in [2, 20 + json.len() as u32, json.len() as u32] {
+            glb.extend_from_slice(&v.to_le_bytes());
+        }
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json);
+        glb
+    }
+
+    #[test]
+    fn generated_model_budget_rejection_does_not_pin_images_on_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut assets = Assets::new(tmp.path())?;
+        let client = ClientId(1);
+        assets.register(client, "")?;
+        let glb = model_with_external_image();
+        let png = upload_fixture().2;
+        let required = glb.len() + png.len();
+        // Exercise both backing policies with a small, one-byte-short fixture.
+        assets.prepared().budget = Some(required - 1);
+        assets.set_byte_limit(required - 1);
+        assets.register_generated(client, IMAGE, png.clone())?;
+        assert!(assets.register_generated(client, MODEL, glb.clone()).is_err());
+        assert!(assets.generated_for(client, MODEL)?.is_none());
+        assert!(assets.model_image_users.is_empty() && assets.model_image_refs.is_empty());
+        assets.purge_unreferenced_model_images();
+        assert!(assets.generated_for(client, IMAGE)?.is_none());
+        assets.prepared().budget = Some(required);
+        assets.set_byte_limit(required);
+        assets.register_generated(client, IMAGE, png)?;
+        assets.register_generated(client, MODEL, glb.clone())?;
+        assets.register_generated(client, MODEL, glb)?;
+        assert_eq!(assets.model_image_refs[&assets.key(client, IMAGE)?], 1);
+        assets.release_generated(client, MODEL)?;
+        assert!(assets.generated_for(client, IMAGE)?.is_none());
+        assert_eq!(assets.model_bytes + assets.total, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn generated_model_clear_drops_links_before_reusing_paths() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut assets = Assets::new(tmp.path())?;
+        let client = ClientId(1);
+        assets.register(client, "")?;
+        let png = upload_fixture().2;
+        assets.register_generated(client, IMAGE, png.clone())?;
+        assets.register_generated(client, MODEL, model_with_external_image())?;
+        let retained = assets.generated_for(client, IMAGE)?.unwrap();
+        assets.clear();
+        assert!(assets.model_image_users.is_empty() && assets.model_image_refs.is_empty());
+        assets.register_generated(client, MODEL, model_with_external_image())?;
+        assets.register_generated(client, IMAGE, png.clone())?;
+        assets.release_generated(client, MODEL)?;
+        assert!(assets.generated_for(client, IMAGE)?.is_none());
+        assert_eq!(retained.as_ref(), png.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_model_breakdown_tracks_shared_images_per_client() -> Result<()> {
+        if asynchronous::DEFAULT_PREPARED_BUDGET.is_some() { return Ok(()); }
+        let tmp = tempfile::tempdir()?;
+        let mut assets = Assets::new(tmp.path())?;
+        let (a, b) = (ClientId(1), ClientId(2));
+        let glb = model_with_external_image();
+        let png = upload_fixture().2;
+        for client in [a, b] {
+            assets.register(client, "")?;
+            assets.register_generated(client, IMAGE, png.clone())?;
+            assets.register_generated(client, MODEL, glb.clone())?;
+        }
+        let second = "__crysirror/probe2.glb";
+        assets.register_generated(a, second, glb.clone())?;
+        assets.register_generated(b, "__crysirror/tex-unused.png", png.clone())?;
+        assert!(assets.tasks_report(false).get("generated_model_breakdown").is_none());
+        let report = assets.tasks_report(true);
+        assert_eq!(report["generated_model_bytes"], 3 * (glb.len() + png.len()));
+        assert_eq!(report["generated_model_breakdown"], serde_json::json!({
+            "glb_count": 3, "glb_bytes": 3 * glb.len(),
+            "external_image_count": 3, "external_image_bytes": 3 * png.len(),
+            "image_references": 3, "multiply_referenced_images": 1,
+            "unreferenced_images": 1, "unreferenced_image_bytes": png.len()
+        }));
+        assets.release_generated(a, MODEL)?;
+        assets.purge_unreferenced_model_images();
+        assert!(assets.generated_for(a, IMAGE)?.is_some());
+        assert!(assets.generated_for(b, "__crysirror/tex-unused.png")?.is_none());
+        assets.release_generated(a, second)?;
+        assert!(assets.generated_for(a, IMAGE)?.is_none());
+        assert!(assets.generated_for(b, IMAGE)?.is_some());
+        let report = assets.tasks_report(true);
+        assert_eq!(report["generated_model_bytes"], glb.len() + png.len());
+        assert_eq!(report["generated_model_breakdown"]["image_references"], 1);
+        assert_eq!(report["generated_model_breakdown"]["unreferenced_image_bytes"], 0);
+        assets.release_generated(b, MODEL)?;
+        assert_eq!(assets.model_bytes, 0);
+        Ok(())
+    }
+
     #[test]
     fn live_model_backing_does_not_consume_the_file_cache_on_modern_hosts() {
         if asynchronous::DEFAULT_PREPARED_BUDGET.is_some() { return; }

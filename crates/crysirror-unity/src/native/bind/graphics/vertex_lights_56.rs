@@ -5,6 +5,7 @@ use crate::native::{
     Engine, R, Shared,
     bind::{auto, on, props},
     host,
+    light_color::{LightColor, gamma_to_linear},
     world::Kind,
 };
 use crysirror_dotnet::clr::{Runtime, Value};
@@ -16,6 +17,7 @@ const COLOR: &str = "unity_LightColor";
 const ATTEN: &str = "unity_LightAtten";
 const SPOT: &str = "unity_SpotDirection";
 const AMBIENT: &str = "glstate_lightmodel_ambient";
+#[cfg(test)]
 const SETTINGS: &str = "UnityEngine.Rendering.GraphicsSettings";
 
 fn exact(e: &Engine) -> bool {
@@ -41,29 +43,6 @@ fn color(value: Option<&crate::managed::Value>, fallback: Vec4) -> Vec4 {
     Vec4::new(c[0], c[1], c[2], c.get(3).copied().unwrap_or(1.))
 }
 
-fn gamma_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else if c < 1. {
-        ((c + 0.055) / 1.055).powf(2.4)
-    } else {
-        c.powf(2.2)
-    }
-}
-
-fn convert(color: Vec4, intensity: f32, linear: bool, linear_intensity: bool) -> Vec4 {
-    if !linear {
-        return color * intensity;
-    }
-    let gamma = |x: Vec3| Vec3::from_array(x.to_array().map(gamma_to_linear));
-    let c = if linear_intensity {
-        gamma(color.truncate()) * intensity
-    } else {
-        gamma(color.truncate() * intensity)
-    };
-    c.extend(color.w * intensity)
-}
-
 struct Light {
     position: Vec4,
     color: Vec4,
@@ -77,8 +56,7 @@ fn rows(
     array: &Value,
     view: Mat4,
     linear: bool,
-    linear_intensity: bool,
-    use_temperature: bool,
+    settings: LightColor,
 ) -> R<Vec<Light>> {
     if array.is_null() {
         return Ok(Vec::new());
@@ -99,11 +77,6 @@ fn rows(
             return Err(host("vertex light is not a Light"));
         }
         let f = &c.fields;
-        if use_temperature && f.bool("m_UseColorTemperature").unwrap_or(false) {
-            return Err(host(
-                "legacy vertex light color temperature is not supported",
-            ));
-        }
         let t = world.transform_of(c.go)?;
         let kind = f.int("m_Type").unwrap_or(2);
         let forward = world.world_rotation(t)? * Vec3::Z;
@@ -115,12 +88,8 @@ fn rows(
         .truncate()
         .extend(if kind == 1 { 0. } else { 1. });
         let intensity = f.float("m_Intensity").unwrap_or(1.) as f32;
-        let color = convert(
-            color(f.get("m_Color"), Vec4::ONE),
-            intensity,
-            linear,
-            linear_intensity,
-        );
+        let alpha = color(f.get("m_Color"), Vec4::ONE).w * intensity;
+        let color = settings.radiance(f, intensity, linear).extend(alpha);
         let radius = f.float("m_Range").unwrap_or(10.) as f32;
         let r2 = radius * radius;
         let (outer, inv_transition) = if kind == 0 {
@@ -156,7 +125,8 @@ fn rows(
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    if !exact(e) || !crate::player_objects::original_windows_mono56(vm, &e.unity_version) {
+    let standalone = (2..=5).contains(&super::super::generated_wrappers::release(&e.unity_version));
+    if !standalone && (!exact(e) || !crate::player_objects::original_windows_mono56(vm, &e.unity_version)) {
         return;
     }
     on(
@@ -169,32 +139,16 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         |e, vm, a| {
             let linear = e.settings()?.quality.color_space == 1;
             let view = e.gfx()?.gl.model_view;
-            let (gfx_setting, _) = auto::static_fields(e, SETTINGS)?;
-            let use_temperature = gfx_setting
-                .bool("m_LightsUseColorTemperature")
-                .unwrap_or(false);
-            let linear_intensity = gfx_setting
-                .bool("m_LightsUseLinearIntensity")
-                .unwrap_or(false);
-            let lights = rows(
-                e,
-                vm,
-                &a[0],
-                view,
-                linear,
-                linear_intensity,
-                use_temperature,
-            )?;
+            let lights = rows(e, vm, &a[0], view, linear, LightColor::read(e)?)?;
             let (rs, _) = auto::static_fields(e, "UnityEngine.RenderSettings")?;
-            let ambient = convert(
-                color(
-                    rs.get("m_AmbientSkyColor"),
-                    Vec4::new(0.212, 0.227, 0.259, 1.),
-                ),
-                1.,
-                linear,
-                false,
-            ) * 0.5;
+            let mut ambient = color(
+                rs.get("m_AmbientSkyColor").or_else(|| rs.get("m_AmbientLight")),
+                Vec4::new(0.212, 0.227, 0.259, 1.),
+            );
+            if linear {
+                ambient = Vec3::from_array(ambient.truncate().to_array().map(gamma_to_linear)).extend(ambient.w);
+            }
+            ambient *= 0.5;
             let mut g = e.gfx()?;
             g.global_vectors.insert(AMBIENT.to_owned(), ambient);
             for i in 0..LIGHTS {

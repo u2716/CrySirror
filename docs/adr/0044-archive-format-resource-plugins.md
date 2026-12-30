@@ -18,8 +18,8 @@ per-title profiles are supplied by the caller, not serialized into projects
 or copied from upstream tables. XOR/CTR output length cannot authenticate a
 correct key; XP3's adlr metadata is not currently checksum-validated.
 
-The optional `crysirror-formats-arc` crate translates concrete implementations
-from the complete `vn-tools/arc_unpacker` checkout at actual commit
+The optional `crysirror-formats-arc` crate ports the upstream readers
+from commit
 `456834ecf2e5686813802c37efd829310485c57d`. Its license is
 GPL-3.0-or-later, preserved from upstream. The resource contract remains its
 separate MPL-2.0 implementation. This arrangement does not assert that source

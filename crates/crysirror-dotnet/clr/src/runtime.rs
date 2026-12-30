@@ -77,6 +77,7 @@ mod linq;
 mod list;
 mod loader;
 mod managed_loading;
+mod lazy;
 mod legacy_policy;
 mod modern;
 mod reference_tuple;
@@ -195,7 +196,7 @@ impl MethodKey {
     }
 }
 pub type HostCallback = Arc<dyn Fn(&mut Runtime, &[Value]) -> Result<Option<Value>> + Send + Sync>;
-type ClosedMethodCallback = Arc<dyn Fn(&mut Runtime, &MethodHandle, &[Value]) -> Result<Option<Value>> + Send + Sync>;
+pub type ClosedMethodCallback = Arc<dyn Fn(&mut Runtime, &MethodHandle, &[Value]) -> Result<Option<Value>> + Send + Sync>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ExternalMethod {
     pub owner: TypeHandle,
@@ -367,7 +368,7 @@ pub(crate) enum Source {
 #[derive(Clone)]
 pub(crate) enum SiteEntry {
     Method(CallTarget),
-    Field(FieldHandle),
+    Field(Arc<FieldHandle>),
     Type(TypeHandle),
 }
 /// Admitted method whose invocation does not push an IL frame: a host
@@ -380,9 +381,61 @@ pub(crate) struct PreparedCall {
 pub(crate) enum PreparedAction {
     Scalar(HostCallback),
     Closed(ClosedMethodCallback),
-    Host(HostCallback),
+    Host(PreparedHost),
     External(ExternalMethod),
 }
+/// CIL stack floats can have either precision. The native ABI, unlike the
+/// evaluation stack, has a fixed width for each by-value floating argument.
+/// Cache just those slots, including the receiver offset, when linking a call.
+#[derive(Clone)]
+pub(crate) struct PreparedHost {
+    callback: HostCallback,
+    floats: Box<[FloatArgument]>,
+}
+
+#[derive(Clone, Copy)]
+enum FloatArgument {
+    Single(usize),
+    Double(usize),
+}
+
+impl PreparedHost {
+    fn new(callback: HostCallback, signature: &MethodSig) -> Self {
+        let floats = signature.params.iter().enumerate().filter_map(|(index, mut ty)| {
+            let slot = index + usize::from(signature.has_this);
+            while let TypeSig::Modified { ty: inner, .. } = ty {
+                ty = inner;
+            }
+            match ty {
+                TypeSig::R4 => Some(FloatArgument::Single(slot)),
+                TypeSig::R8 => Some(FloatArgument::Double(slot)),
+                _ => None,
+            }
+        }).collect();
+        Self { callback, floats }
+    }
+
+    fn invoke(&self, vm: &mut Runtime, args: &mut [Value]) -> Result<Option<Value>> {
+        // Both dispatch paths already checked arity. Leave byrefs, boxed
+        // values and invalid non-floating operands for the binding to handle.
+        for &slot in self.floats.iter() {
+            match slot {
+                FloatArgument::Single(i) => {
+                    if let Value::F64(n) = args[i] {
+                        args[i] = Value::F32(n as f32);
+                    }
+                }
+                FloatArgument::Double(i) => {
+                    if let Value::F32(n) = args[i] {
+                        args[i] = Value::F64(f64::from(n));
+                    }
+                }
+            }
+        }
+        vm.call_host_binding(&self.callback, args)
+    }
+}
+
 pub(crate) type ExternalKeyId = (usize, TypeHandle, String, MethodSig, Vec<TypeHandle>);
 #[derive(Clone, Debug)]
 pub(crate) enum TypeInit {
@@ -469,6 +522,8 @@ pub struct RuntimeDomain {
     app_context_host: app_context::HostState,
     time_zone_state: time::zone::State,
     memory_view_layouts: HashMap<TypeHandle, Arc<memory_views::MemoryViewLayout>>,
+    /// Fields reached through native addresses: offset, owner size, type.
+    native_fields: HashMap<FieldHandle, (usize, usize, TypeHandle)>,
     cil_layouts: HashMap<TypeHandle, Arc<crate::heap::NativeValueLayout>>,
     native_memory: native_memory::NativeMemoryState,
     native_import_paths: HashMap<String, String>,
@@ -477,6 +532,8 @@ pub struct RuntimeDomain {
     binding_frozen: bool,
     pub(crate) builtins: HashMap<String, u32>,
     builtin_names: builtin_names::BuiltinNames,
+    /// `RuntimeTypeHandle.Value` of the types asked for.
+    type_handle_addresses: HashMap<TypeHandle, isize>,
     next_builtin: u32,
     pub(crate) statics: HashMap<FieldHandle, Value>,
     pub(crate) type_init: HashMap<TypeHandle, TypeInit>,
@@ -486,6 +543,7 @@ pub struct RuntimeDomain {
     host_exports: HashMap<(String, String), HostCallback>,
     pub(crate) bindings: HashMap<MethodKey, HostCallback>,
     closed_method_bindings: HashMap<(usize, u32), ClosedMethodCallback>,
+    external_method_fallback: Option<ClosedMethodCallback>,
     pub(crate) interned: HashMap<Vec<u16>, ObjectRef>,
     reflection_types: HashMap<TypeHandle, ObjectRef>,
     generic_constraints: generic_constraints::GenericConstraintState,
@@ -655,6 +713,7 @@ impl Runtime {
                 app_context_host: app_context::HostState::default(),
                 time_zone_state: time::zone::State::default(),
                 memory_view_layouts: HashMap::default(),
+                native_fields: HashMap::default(),
                 cil_layouts: HashMap::default(),
                 native_memory: native_memory::NativeMemoryState::default(),
                 native_import_paths: HashMap::default(),
@@ -663,6 +722,7 @@ impl Runtime {
                 binding_frozen: false,
                 builtins: HashMap::default(),
                 builtin_names: Default::default(),
+                type_handle_addresses: HashMap::default(),
                 next_builtin: 0x100,
                 statics: HashMap::default(),
                 type_init: HashMap::default(),
@@ -675,6 +735,7 @@ impl Runtime {
                 },
                 bindings: HashMap::default(),
                 closed_method_bindings: HashMap::default(),
+                external_method_fallback: None,
                 interned: HashMap::default(),
                 reflection_types: HashMap::default(),
                 generic_constraints: generic_constraints::GenericConstraintState::default(),
@@ -769,6 +830,36 @@ impl Runtime {
         let id = self.admit_assembly(bytes)?;
         self.notify_host_assembly_loaded(id)?;
         Ok(id)
+    }
+    /// Loads a host-constructed metadata-only [`Assembly`] (for example,
+    /// reflected from an IL2CPP runtime) into this domain.
+    pub fn load_metadata_assembly(&mut self, assembly: Assembly) -> Result<usize> {
+        let identity = assembly.identity()?;
+        if let Some(&id) = self.assembly_identities.get(&identity) {
+            return Err(Error::TypeLoad(format!(
+                "assembly '{identity}' already loaded at index {id}; duplicate full identities are not silently merged"
+            )));
+        }
+        let id = self.assemblies.len();
+        self.assemblies
+            .try_reserve(1)
+            .map_err(|error| Error::ResourceLimit(error.to_string()))?;
+        self.assembly_identities
+            .try_reserve(1)
+            .map_err(|error| Error::ResourceLimit(error.to_string()))?;
+        self.reserve_metadata_admission()?;
+        self.assembly_identities.insert(identity, id);
+        self.assemblies.push(Arc::new(assembly));
+        self.commit_metadata_admission(0);
+        self.notify_host_assembly_loaded(id)?;
+        Ok(id)
+    }
+    /// Installs (or clears) a host fallback for bodyless methods that have no
+    /// registered internal-call binding, allowing an external guest runtime
+    /// (such as IL2CPP) to execute managed methods invoked by the host.
+    pub fn set_external_method_fallback(&mut self, callback: Option<ClosedMethodCallback>) {
+        self.external_method_fallback = callback;
+        self.reset_prepared();
     }
     fn admit_assembly(&mut self, bytes: &[u8]) -> Result<usize> {
         self.check_metadata_admission(bytes.len())?;
@@ -877,6 +968,15 @@ impl Runtime {
         self.closed_method_bindings.insert((method.assembly, method.token), Arc::new(callback));
         self.reset_prepared();
         Ok(())
+    }
+    fn has_plain_overload(&self, assembly: usize, generic: &crate::metadata::MethodDef) -> Result<bool> {
+        let asm = self.assembly(assembly)?;
+        Ok(asm.type_def(generic.owner)?.methods.iter().filter_map(|t| asm.method(*t).ok()).any(|m| {
+            m.name == generic.name
+                && m.signature.generic_arity == 0
+                && m.signature.has_this == generic.signature.has_this
+                && m.signature.params == generic.signature.params
+        }))
     }
     /// Host bindings changed: forget prepared bodies and the inline caches
     /// that hold them. Slots keep their positions; live frames refer to them.
@@ -1316,6 +1416,18 @@ impl Runtime {
                     fields.push(field);
                 }
                 count(*instructions, self)?;
+                // newobj constructs value types in a rooted temporary local.
+                // Keep byrefs into the heap, native views and statics on their
+                // checked paths, including any write barriers and quotas.
+                if let Value::ByRef(ManagedByRef::Local { frame, index }) = &args[0]
+                    && let Some(Value::Struct(record)) = self.frame(*frame)?.locals.get(*index)
+                    && !record.ty.is_builtin()
+                    && self.assembly(record.ty.assembly)?.type_def(record.ty.token)?.flags & 0x18 == 0x10
+                    && let Some(result) = initializers::overlay_stores(self, record, &fields, stores, &args[1..])
+                {
+                    self.frame_mut(*frame)?.locals[*index] = result;
+                    return Ok(Some(None));
+                }
                 for ((source, _), field) in stores.iter().zip(fields) {
                     let value = match source {
                         Source::Arg(arg) => args[usize::from(*arg)].clone(),
@@ -1435,20 +1547,20 @@ impl Runtime {
             // Host code may re-enter managed execution and collect; the
             // popped arguments stay rooted for the whole call.
             let mark = self.transient_roots.len();
-            self.transient_roots.push(Value::MethodPtr(method.clone()));
+            self.transient_roots.push(Value::MethodPtr(method.clone().into()));
             self.transient_roots.extend(args.iter().cloned());
             let result = if self.method_init_satisfied(&prepared.owner) {
                 Ok(())
             } else {
                 self.ensure_method_initialized(&prepared.owner, &prepared.definition)
             }
-            .and_then(|()| self.run_prepared_call(&prepared, &method, &args));
+            .and_then(|()| self.run_prepared_call(&prepared, &method, &mut args));
             self.transient_roots.truncate(mark);
             self.recycle_values(args);
             return result;
         }
         let mark = self.transient_roots.len();
-        self.transient_roots.push(Value::MethodPtr(method.clone()));
+        self.transient_roots.push(Value::MethodPtr(method.clone().into()));
         self.transient_roots.extend(args.iter().cloned());
         let result = (|| {
         let image = self.assembly_arc(method.assembly)?;
@@ -1527,13 +1639,13 @@ impl Runtime {
             if method.assembly == scalar_il::ASSEMBLY {
                 if let Some(action) = self.scalar_il.intrinsics.get(&method.token).cloned() {
                     let call = prepare(self, PreparedAction::Scalar(action));
-                    return self.run_prepared_call(&call, &method, &args);
+                    return self.run_prepared_call(&call, &method, &mut args);
                 }
             }
             if !method.method_args.is_empty() {
                 if let Some(callback) = self.closed_method_bindings.get(&(method.assembly, method.token)).cloned() {
                     let call = prepare(self, PreparedAction::Closed(callback));
-                    return self.run_prepared_call(&call, &method, &args);
+                    return self.run_prepared_call(&call, &method, &mut args);
                 }
             }
             let key = self.external_key(&ext)?;
@@ -1541,11 +1653,17 @@ impl Runtime {
             let binding = if definition.body.is_none() {
                 self.host_binding(&key)
             } else {
-                self.bindings.get(&key).cloned()
+                // Keys do not tell a generic method from its plain overload,
+                // which is the one an exact key names.
+                match self.bindings.get(&key).cloned() {
+                    Some(_) if definition.signature.generic_arity != 0 && self.has_plain_overload(method.assembly, definition)? => None,
+                    binding => binding,
+                }
             };
             if let Some(callback) = binding {
-                let call = prepare(self, PreparedAction::Host(callback));
-                return self.run_prepared_call(&call, &method, &args);
+                let host = PreparedHost::new(callback, &definition.signature);
+                let call = prepare(self, PreparedAction::Host(host));
+                return self.run_prepared_call(&call, &method, &mut args);
             }
             if definition.signature.sentinel.is_some()
                 || (definition.signature.calling_convention != 5 && !optional_types.is_empty()) {
@@ -1555,8 +1673,12 @@ impl Runtime {
                 return Err(Error::Unsupported("native vararg invocation requires a host binding".into()).into());
             }
             if definition.body.is_none() {
+                if let Some(callback) = self.external_method_fallback.clone() {
+                    let call = prepare(self, PreparedAction::Closed(callback));
+                    return self.run_prepared_call(&call, &method, &mut args);
+                }
                 let call = prepare(self, PreparedAction::External(ext));
-                return self.run_prepared_call(&call, &method, &args);
+                return self.run_prepared_call(&call, &method, &mut args);
             }
             let key = (method.assembly, method.token);
             let DecodedBody { body, boundaries, fast, site_tokens } = if let Some(decoded) = self.bodies.get(&key) {
@@ -1667,10 +1789,11 @@ impl Runtime {
         &mut self,
         call: &PreparedCall,
         method: &MethodHandle,
-        args: &[Value],
+        args: &mut [Value],
     ) -> VmResult<ManagedStart> {
         let result = match &call.action {
-            PreparedAction::Scalar(callback) | PreparedAction::Host(callback) => {
+            PreparedAction::Host(host) => host.invoke(self, args).map_err(Trap::from),
+            PreparedAction::Scalar(callback) => {
                 self.call_host_binding(callback, args).map_err(Trap::from)
             }
             PreparedAction::Closed(callback) => self

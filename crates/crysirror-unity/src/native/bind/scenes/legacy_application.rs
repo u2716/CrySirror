@@ -2,40 +2,60 @@
 //! Application scene queries predating the managed SceneManager wrappers.
 //! Unity 1.x calls private internal methods; 2.6–5.2 marks the getters
 //! themselves InternalCall. 5.3 retains only get_levelCount as native.
-use super::{Engine, R, Runtime, Shared, Value, host, lifecycle, on, request};
-use crate::native::{
-    math::bool_arg,
-    world::{Kind, PERSISTENT_SCENE},
-};
+use super::{Engine, R, Runtime, Shared, Value, host, lifecycle, on};
+use crate::native::world::{Kind, PERSISTENT_SCENE};
 use crysirror_dotnet::clr::MethodHandle;
 use crysirror_dotnet::clr::metadata::TypeSig;
 
 const APP: &str = "UnityEngine.Application";
+const MANAGER: &str = "UnityEngine.SceneManagement.SceneManager";
+
+fn boolean_unload(vm: &Runtime, module: usize, owner: &str, name: &str) -> bool {
+    let Ok(method) = vm.find_method(module, owner, name, 2) else { return false };
+    vm.assembly(module).and_then(|asm| asm.method(method.token)).is_ok_and(|code| {
+        super::super::matches_static_icall(code, &[TypeSig::String, TypeSig::I4], &TypeSig::Bool)
+    })
+}
 
 pub(super) fn historical_level_messages(e: &Engine, vm: &Runtime) -> bool {
-    crate::player::original_main_data_engine(vm, &e.unity_version).is_some()
+    // The Application native can also be present in players outside the
+    // mainData reader's profiles. SceneManager existed before its events,
+    // so absence of Internal_SceneLoaded alone does not identify this ABI.
+    vm.assemblies().any(|(module, asm)| {
+        asm.name == "UnityEngine"
+            && asm.type_def_by_name(MANAGER).is_none()
+            && (boolean_unload(vm, module, APP, "UnloadLevel") || super::legacy_loads::declared(asm))
+    }) || crate::player::original_main_data_engine(vm, &e.unity_version).is_some()
 }
 
 /// These original mainData players send an int build index
 /// to active GameObjects, not a SceneManager event. Recheck membership after
 /// each callback because earlier receivers may have destroyed an object.
-pub(super) fn level_loaded(e: &Engine, vm: &mut Runtime, index: i32) -> R<()> {
+pub(super) fn level_loaded(e: &Engine, vm: &mut Runtime, handle: i32) -> R<()> {
     const EVENT: &str = "OnLevelWasLoaded";
     for id in lifecycle::all_scripts(e)? {
         let candidate = {
             let w = e.world()?;
+            // A receiver may synchronously unload the just-loaded scene.
+            // Another instance of the same build index is a different load.
+            let Some(loaded) = w.scene(handle).filter(|s| s.loaded && !s.retiring) else {
+                return Ok(());
+            };
             w.objects.get(&id).and_then(|o| {
                 let Kind::Script(s) = &o.kind else {
                     return None;
                 };
+                if !s.awoken || s.destroying {
+                    return None;
+                }
                 let go = s.go?;
                 let scene = w.go(go).ok()?.scene;
                 (w.active_in_hierarchy(go)
-                    && (scene == PERSISTENT_SCENE || w.scene(scene).is_some_and(|s| s.loaded)))
-                .then(|| (o.wrapper.object(), o.ty.clone()))
+                    && (scene == PERSISTENT_SCENE || w.scene(scene).is_some_and(|s| s.loaded && !s.retiring)))
+                .then(|| (o.wrapper.object(), o.ty.clone(), loaded.build_index))
             })
         };
-        let Some((wrapper, mut ty)) = candidate else {
+        let Some((wrapper, mut ty, index)) = candidate else {
             continue;
         };
         let mut visited = std::collections::HashSet::new();
@@ -76,47 +96,35 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     else {
         return;
     };
-    if historical_level_messages(e, vm)
-        && let Ok(h) = vm.find_method(module, APP, "LoadLevelAsync", 4)
-        && let Ok(a) = vm.assembly(module)
-        && a.method(h.token).is_ok_and(|m| {
-            m.body.is_none() && m.impl_flags & 0x1000 != 0 && !m.signature.has_this
-                && m.signature.generic_arity == 0
-                && m.signature.params == [TypeSig::String, TypeSig::I4, TypeSig::Bool, TypeSig::Bool]
-                && matches!(m.signature.return_type, TypeSig::Class(t) if a.type_name(t).is_ok_and(|s| s == "UnityEngine.AsyncOperation"))
-        })
-    {
-        on(vm, e, APP, &["LoadLevelAsync"], 4, true, |e, vm, a| {
-            request(e, vm, &a[0], a[1].as_i32()?, bool_arg(&a[2])?, bool_arg(&a[3])?)
+    // The synchronous name/index entry moved from Application to
+    // SceneManager before the asynchronous return type was introduced.
+    for (owner, name) in [
+        (APP, "UnloadLevel"),
+        (MANAGER, "UnloadSceneNameIndexInternal"),
+    ] {
+        if !boolean_unload(vm, module, owner, name) {
+            continue;
+        }
+        on(vm, e, owner, &[name], 2, true, |e, vm, args| {
+            let name = if args[0].is_null() { String::new() } else { super::text(vm, &args[0])? };
+            let handle = super::queries::unload_target(e, &name, args[1].as_i32()?)?;
+            super::unload_now(e, vm, handle)
         });
     }
-
-    if super::super::framework_before(vm, e, 3).is_some() {
-        // Through 2.6: by index or name, each replacing or adding. 1.x calls
-        // the private natives from a managed LoadLevel with two overloads.
-        let load = |e: &Engine, vm: &mut Runtime, a: &[Value], named: bool, additive: bool| -> R<Option<Value>> {
-            let (name, index) = if named { (a[0].clone(), -1) } else { (Value::Null, a[0].as_i32()?) };
-            request(e, vm, &name, index, additive, true)?;
-            Ok(None)
-        };
-        on(vm, e, APP, &["LoadLevel", "Internal_LoadLevelCustom"], 1, true, move |e, vm, a| {
-            // The public overloads differ only in type.
-            let named = matches!(a[0], Value::Object(_));
-            load(e, vm, a, named, false)
-        });
-        on(vm, e, APP, &["LoadLevelAdditive"], 1, true, move |e, vm, a| {
-            let named = matches!(a[0], Value::Object(_));
-            load(e, vm, a, named, true)
-        });
-        on(vm, e, APP, &["LoadLevelName", "Internal_LoadLevelName"], 1, true, move |e, vm, a| load(e, vm, a, true, false));
-        on(vm, e, APP, &["LoadLevelName"], 2, true, move |e, vm, a| {
-            let additive = bool_arg(&a[1])?;
-            load(e, vm, a, true, additive)
-        });
-        on(vm, e, APP, &["LoadLevelAsync"], 3, true, |e, vm, a| {
-            request(e, vm, &a[0], a[1].as_i32()?, bool_arg(&a[2])?, false)
-        });
+    if e.unity_version.starts_with("1.") {
+        // Standalone builds have no web download queue. The level is ready
+        // only when its build index and the corresponding player file exist.
+        for (method, progress) in [("Internal_GetProgressForLevelCustom", true), ("Internal_CanLevelBeLoadedCustom", false)] {
+            on(vm, e, "UnityEngine.UnityWebStream", &[method], 1, true, move |e, _, a| {
+                let ready = match super::SceneSource::index(e, a[0].as_i32()?) {
+                    None => false,
+                    Some(source) => source.file(e).is_ok(),
+                };
+                Ok(Some(if progress { Value::F32(if ready {1.} else {0.}) } else { Value::I32(i32::from(ready)) }))
+            });
+        }
     }
+    super::legacy_loads::install(vm, e, module);
 
     for (public, internal, result) in [
         (

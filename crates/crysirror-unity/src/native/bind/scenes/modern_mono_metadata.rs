@@ -15,6 +15,7 @@ use crysirror_dotnet::clr::{
     Error, Runtime, TypeHandle, Value,
     metadata::{MethodDef, TypeSig},
     runtime::MethodKey,
+    value::ManagedByRef,
 };
 use std::sync::Arc;
 
@@ -189,6 +190,57 @@ fn managed(kind: &str, message: String) -> Error {
     }
 }
 
+pub(super) fn set_name(e: &Engine, id: i32, value: String) -> R<Option<Value>> {
+    let mut w = e.world()?;
+    let Some(scene) = w.scene_mut(id) else {
+        return Ok(None);
+    };
+    if !scene.path.is_empty() {
+        return Err(managed(
+            "InvalidOperationException",
+            format!(
+                "Setting a name on a saved scene is not allowed (the filename is used as name). Scene: '{}'",
+                scene.path
+            ),
+        ));
+    }
+    scene.name = value;
+    Ok(None)
+}
+
+pub(super) fn publish_scene(
+    e: &Engine,
+    vm: &mut Runtime,
+    scene: TypeHandle,
+    name: String,
+    out: &ManagedByRef,
+) -> R<Option<Value>> {
+    let result = vm.read_byref(out)?;
+    if !matches!(&result, Value::Struct(v) if v.ty == scene) {
+        return Err(host(
+            "CreateScene must return a Scene to a typed same-domain reference",
+        ));
+    }
+    let mut w = e.world()?;
+    if w.scenes.iter().any(|x| x.name == name) {
+        return Err(managed(
+            "ArgumentException",
+            format!("Scene with name \"{name}\" already exists"),
+        ));
+    }
+    let id = w.new_scene(&name, "", -1);
+    let publish =
+        handle::scene_value(vm, scene, id).and_then(|v| vm.write_byref(out, v).map_err(Into::into));
+    if let Err(err) = publish {
+        w.scenes.retain(|x| x.handle != id);
+        return Err(err);
+    }
+    w.scene_mut(id)
+        .expect("the new Scene is owned in this world")
+        .loaded = true;
+    Ok(None)
+}
+
 pub(in crate::native::bind) fn install(
     vm: &mut Runtime,
     e: &Shared,
@@ -225,19 +277,12 @@ pub(in crate::native::bind) fn install(
     vm.bind(
         MethodKey::new(SCENE, SET, &[&handle_ty, &span_ref], true),
         move |vm, args| {
-            let [key, arg] = args else { return Err(host("expected Scene setter ABI")); };
+            let [key, arg] = args else {
+                return Err(host("expected Scene setter ABI"));
+            };
             let id = handle.read(vm, key)?;
             let value = managed_utf16::read(vm, arg, &span, 32_768)?.unwrap_or_default();
-            let mut w = view.world()?;
-            let Some(scene) = w.scene_mut(id) else { return Ok(None) };
-            if !scene.path.is_empty() {
-                return Err(managed("InvalidOperationException", format!(
-                    "Setting a name on a saved scene is not allowed (the filename is used as name). Scene: '{}'",
-                    scene.path
-                )));
-            }
-            scene.name = value;
-            Ok(None)
+            set_name(&view, id, value)
         },
     );
 
@@ -264,12 +309,6 @@ pub(in crate::native::bind) fn install(
                     "modern CreateScene with a local physics world is not verified",
                 ));
             }
-            let result = vm.read_byref(out)?;
-            if !matches!(&result, Value::Struct(v) if v.ty == s.scene) {
-                return Err(host(
-                    "CreateScene must return a Scene to a typed same-domain reference",
-                ));
-            }
             let Some(name) = managed_utf16::read(vm, arg, &s.span, 32_768)? else {
                 return Err(managed(
                     "ArgumentNullException",
@@ -285,24 +324,7 @@ pub(in crate::native::bind) fn install(
             if name.contains(['/', '\\', '\0']) {
                 return Err(host("modern CreateScene path-like names are not verified"));
             }
-            let mut w = view.world()?;
-            if w.scenes.iter().any(|x| x.name == name) {
-                return Err(managed(
-                    "ArgumentException",
-                    format!("Scene with name \"{name}\" already exists"),
-                ));
-            }
-            let id = w.new_scene(&name, "", -1);
-            let publish = handle::scene_value(vm, s.scene.clone(), id)
-                .and_then(|v| vm.write_byref(out, v).map_err(Into::into));
-            if let Err(err) = publish {
-                w.scenes.retain(|x| x.handle != id);
-                return Err(err);
-            }
-            w.scene_mut(id)
-                .expect("the new Scene is owned in this world")
-                .loaded = true;
-            Ok(None)
+            publish_scene(&view, vm, s.scene.clone(), name, out)
         },
     );
     true

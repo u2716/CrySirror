@@ -12,7 +12,6 @@ use crysirror_dotnet::clr::{
 };
 use glam::Vec4;
 
-const CORE: &str = "UnityEngine.CoreModule";
 const MESH: &str = "UnityEngine.Mesh";
 const SET: &str = "SetArrayForChannelImpl_Injected";
 const VEC: &str = "UnityEngine.Vector3";
@@ -34,6 +33,8 @@ pub(super) fn element(ch: i32, format: i32, dim: i32) -> Option<&'static str> {
         (3, 0, 4) => Some("UnityEngine.Color"),
         (3, 2, 4) => Some("UnityEngine.Color32"),
         (4..=11, 0, 2) => Some("UnityEngine.Vector2"),
+        (4..=11, 0, 3) => Some("UnityEngine.Vector3"),
+        (4..=11, 0, 4) => Some("UnityEngine.Vector4"),
         _ => None,
     }
 }
@@ -97,10 +98,11 @@ fn write_span(
         (0, 4) => read_vectors::<16>(vm, source, span, declared, start, count, false)?,
         _ => return Err(host("unsupported Mesh channel byte width")),
     };
-    publish_rows(e, id, ch, rows)
+    publish_rows(e, id, ch, format, dim, rows)
 }
 
-pub(super) fn publish_rows(e: &Engine, id: i32, ch: i32, rows: Vec<Vec4>) -> R<()> {
+pub(super) fn publish_rows(e: &Engine, id: i32, ch: i32, format: i32, dim: i32, rows: Vec<Vec4>) -> R<()> {
+    let count = rows.len();
     // Validate completely before editing the same live renderer geometry.
     update(e, id, |m| match ch {
         0 => upload::write(
@@ -120,7 +122,8 @@ pub(super) fn publish_rows(e: &Engine, id: i32, ch: i32, rows: Vec<Vec4>) -> R<(
             rows.into_iter().map(|v| v.to_array()),
         ),
         uv => upload::write(&mut m.uv[(uv - 4) as usize], m.dynamic, rows.into_iter()),
-    })
+    })?;
+    super::buffers::record_channel(e, id, ch, format, dim, count)
 }
 
 fn install_getter(
@@ -196,10 +199,7 @@ fn install_getter(
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some((asm, _)) = vm
-        .assemblies()
-        .find(|(_, a)| a.name == CORE && mono6::verified_linux_core(e, a.module_version_id))
-    else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     let (Ok(owner), Ok(channel), Ok(format), Ok(flags)) = (
@@ -386,7 +386,7 @@ mod array_tests {
                 vm.load_assembly(&fs::read(scripting)?)?;
             }
         }
-        let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+        let e = session::empty_engine_for_target(&version, [320, 180], Some(super::super::modern_mono::test_target()?));
         bind::install(&mut vm, &e);
         let ty = vm.find_type(asm, MESH)?;
         let vec_ty = vm.find_type(asm, VEC)?;
@@ -505,7 +505,7 @@ mod array_tests {
                 vm.load_assembly(&fs::read(module)?)?;
             }
         }
-        let e = session::empty_engine_for_target(&version, [320, 180], Some(24));
+        let e = session::empty_engine_for_target(&version, [320, 180], Some(super::super::modern_mono::test_target()?));
         bind::install(&mut vm, &e);
         let mesh_ty = vm.find_type(asm, MESH)?;
         let object = Value::Object(vm.new_object(&mesh_ty)?);

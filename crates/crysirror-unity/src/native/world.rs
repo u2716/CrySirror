@@ -44,6 +44,7 @@ fn world_labels_preserve_unity_names_within_the_service_limit() {
 
 pub(crate) mod legacy_views;
 pub(crate) mod reference;
+mod transform_storage;
 
 pub(crate) const CLASS_GAME_OBJECT: i32 = 1;
 pub(crate) const CLASS_TRANSFORM: i32 = 4;
@@ -155,6 +156,11 @@ pub(crate) struct SceneInfo {
     pub path: String,
     pub build_index: i32,
     pub loaded: bool,
+    /// Teardown is running, independent of isLoaded during guest callbacks.
+    pub retiring: bool,
+    /// Implicit activation awaiting this load's managed notification.
+    pub pending_active_from: Option<i32>,
+    pub sub_scene: bool,
     pub source_file: Option<usize>,
     pub realtime_gi_2017: Option<Box<super::realtime_gi_2017::SceneGi>>,
     pub roots: Vec<i32>,
@@ -173,16 +179,42 @@ pub(crate) enum Destruction607 {
     Unverified,
 }
 
+/// Persistent class id of ArticulationBody.
+pub(crate) const ARTICULATION: i32 = 171741748;
+
+/// Built together so mixed renderer classes keep registration order even
+/// when a cloned hierarchy has non-monotonic instance IDs.
+#[derive(Default)]
+struct ComponentOrder {
+    by_class: HashMap<i32, Vec<i32>>,
+    mesh_renderers: Vec<i32>,
+    legacy_emitters: Vec<i32>,
+}
+
 pub(crate) struct World {
     reference: std::sync::OnceLock<reference::Layout>,
     pub objects: HashMap<i32, Obj>,
+    /// Only enabled by an IL2CPP bridge. Invalidate the native object header
+    /// before managed code resumes, independently of CLR garbage collection.
+    #[cfg(feature = "il2cpp-guest")]
+    pub retired_guest_objects: Option<Vec<i32>>,
     pub by_wrapper: HashMap<ObjectRef, i32>,
     resource_instance_ids: HashMap<super::assets::Source, i32>,
     republished_resources: HashMap<i32, i32>,
     marshal_owners: HashMap<isize, i32>,
+    transform_storage: transform_storage::Storage,
+    /// Rigidbody and ArticulationBody components.
     pub rigidbodies: BTreeSet<i32>,
+    /// 3D joints and articulation links.
+    pub joints: BTreeSet<i32>,
     pub physics_colliders: BTreeSet<i32>,
     pub(crate) character_motion: HashMap<i32, CharacterMotion>,
+    pub(crate) trail_history: HashMap<i32, super::bind::lines::History>,
+    pub(crate) managed_references: HashMap<i32, std::collections::BTreeMap<i64, ObjectRef>>,
+    pub(crate) dispatch: super::bind::object_dispatcher::Dispatchers,
+    // PhysicsCore2D tracks independent dirty channels, not Transform.hasChanged.
+    pub(crate) transform_watchers: BTreeMap<i32, u8>,
+    pub(crate) transform_change_mode: i32,
     pub(crate) destruction607: HashMap<i32, Destruction607>,
     // Physics queries preserve registration order, including ties between
     // overlapping hits. The set above is ordered by instance id instead.
@@ -200,9 +232,9 @@ pub(crate) struct World {
     next_scene: i32,
     /// Objects in creation order (component callbacks follow it).
     pub order: Vec<i32>,
-    /// Native components in registration order. Stores only IDs, one per live
-    /// component; enabled state and hierarchy are read at the point of use.
-    component_classes: std::cell::OnceCell<HashMap<i32, Vec<i32>>>,
+    shaders: std::cell::OnceCell<Vec<i32>>,
+    /// Only membership is cached. Query live hierarchy and flags at draw time.
+    component_classes: std::cell::OnceCell<ComponentOrder>,
     pub(crate) legacy_views: Option<legacy_views::LegacyViews>,
     pub pending_starts: BTreeSet<i32>,
     /// Screen size in pixels (root canvases are driven from it).
@@ -213,6 +245,7 @@ pub(crate) struct World {
     /// Bumped when objects are added/removed or a script changes owner;
     /// invalidates general object membership queries.
     pub membership: u64,
+    reparented: u64,
     /// Script-only generation. A new texture or mesh cannot affect callback order.
     pub script_generation: u64,
     pub(super) callback_order: std::cell::RefCell<(u64, Vec<i32>)>,
@@ -223,6 +256,7 @@ pub(crate) struct World {
 struct Derived {
     revision: u64,
     world: HashMap<i32, Mat4>,
+    inverse: HashMap<i32, Mat4>,
     rect_size: HashMap<i32, Vec2>,
 }
 
@@ -267,13 +301,23 @@ impl World {
         Self {
             reference: Default::default(),
             objects: HashMap::default(),
+            #[cfg(feature = "il2cpp-guest")]
+            retired_guest_objects: None,
             by_wrapper: HashMap::default(),
             resource_instance_ids: HashMap::default(),
             republished_resources: HashMap::default(),
             marshal_owners: HashMap::default(),
+            transform_storage: Default::default(),
             rigidbodies: Default::default(),
+            joints: Default::default(),
             physics_colliders: Default::default(),
             character_motion: Default::default(),
+            trail_history: Default::default(),
+            managed_references: Default::default(),
+            dispatch: Default::default(),
+            transform_watchers: Default::default(),
+            // PhysicsCoreSettings2D..ctor and the no-manager path in 6000.7.
+            transform_change_mode: 2,
             destruction607: Default::default(),
             query_colliders: Default::default(),
             hidden_bones: Default::default(),
@@ -287,11 +331,13 @@ impl World {
             next_scene: 1,
             order: Vec::new(),
             component_classes: Default::default(),
+            shaders: Default::default(),
             legacy_views: None,
             pending_starts: Default::default(),
             screen: Vec2::new(1280.0, 720.0),
             revision: 1,
             membership: 1,
+            reparented: 0,
             script_generation: 1,
             callback_order: Default::default(),
             derived: Default::default(),
@@ -351,6 +397,14 @@ impl World {
                 rev: self.revision,
             },
         );
+        if let Some(old) = &previous {
+            if matches!(old.kind, Kind::Component(_)) {
+                self.component_classes.take();
+            }
+            self.shaders.take();
+        } else if class == super::bind::material::CLASS_SHADER {
+            if let Some(ids) = self.shaders.get_mut() { ids.push(id); }
+        }
         if let Some(previous) = previous {
             self.release_marshal_handle(vm, previous.wrapper.object(), previous.marshal_handle)?;
         }
@@ -359,7 +413,8 @@ impl World {
         {
             views.count += 1;
         }
-        if class == 54 { self.rigidbodies.insert(id); }
+        if class == 54 || class == ARTICULATION { self.rigidbodies.insert(id); }
+        if crate::native::bind::is_joint(class) { self.joints.insert(id); }
         if matches!(class,64|65|135|136|143|146|154) {
             self.physics_colliders.insert(id);
             if let Some(ids) = self.query_colliders.get_mut() { ids.push(id); }
@@ -372,24 +427,49 @@ impl World {
         Ok(id)
     }
 
+    /// Only cache membership. Object.name may change without re-registration.
+    pub fn named_shader(&self, name: &str) -> Option<i32> {
+        let shaders = self.shaders.get_or_init(|| self.order.iter().copied()
+            .filter(|id| self.objects.get(id).is_some_and(|o| o.class == super::bind::material::CLASS_SHADER))
+            .collect());
+        shaders.iter().copied().find(|id| self.objects.get(id).is_some_and(|o| o.name == name))
+    }
+
     pub fn ordered_colliders(&self) -> &[i32] {
         self.query_colliders.get_or_init(|| self.order.iter().copied()
             .filter(|id| self.physics_colliders.contains(id)).collect())
     }
 
-    pub fn component_ids(&self, class: i32) -> &[i32] {
-        let classes = self.component_classes.get_or_init(|| {
-            let mut by_class = HashMap::<i32, Vec<i32>>::default();
+    fn component_order(&self) -> &ComponentOrder {
+        self.component_classes.get_or_init(|| {
+            let mut index = ComponentOrder::default();
             for &id in &self.order {
                 if let Some(obj) = self.objects.get(&id)
                     && matches!(obj.kind, Kind::Component(_))
                 {
-                    by_class.entry(obj.class).or_default().push(id);
+                    index.by_class.entry(obj.class).or_default().push(id);
+                    if matches!(obj.class, 23 | 161 | super::bind::renderer::CLASS_SKINNED_MESH_RENDERER) {
+                        index.mesh_renderers.push(id);
+                    }
+                    if super::bind::particles::legacy::is_emitter(obj.class) {
+                        index.legacy_emitters.push(id);
+                    }
                 }
             }
-            by_class
-        });
-        classes.get(&class).map_or(&[], Vec::as_slice)
+            index
+        })
+    }
+
+    pub fn component_ids(&self, class: i32) -> &[i32] {
+        self.component_order().by_class.get(&class).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn mesh_renderers(&self) -> &[i32] {
+        &self.component_order().mesh_renderers
+    }
+
+    pub(super) fn legacy_emitters(&self) -> &[i32] {
+        &self.component_order().legacy_emitters
     }
 
     pub fn id(&self, value: &Value) -> R<i32> {
@@ -423,6 +503,18 @@ impl World {
         Ok(self.obj(generation)?.instance_id)
     }
 
+    /// Serialized assets have a file identity. Instantiate can share the
+    /// source payload with a runtime clone, which has its own transient ID.
+    /// Prefab components take their persistence from the owning hierarchy.
+    pub(crate) fn is_persistent(&self, id: i32) -> R<bool> {
+        let obj = self.obj(id)?;
+        match &obj.kind {
+            Kind::Asset(asset) => Ok(asset.source.is_some() && obj.instance_id > 0),
+            Kind::Script(script) if script.go.is_none() => Ok(obj.instance_id > 0),
+            _ => Ok(self.go(self.owner(id)?)?.scene == super::loader::ASSET_SCENE),
+        }
+    }
+
     pub(crate) fn generation_from_instance_id(&self, instance: i32) -> Option<i32> {
         self.republished_resources.get(&instance).copied().or_else(|| {
             self.objects.get(&instance).filter(|o| o.instance_id == instance).map(|_| instance)
@@ -431,6 +523,10 @@ impl World {
 
     pub(crate) fn retain_resource_instance_id(&mut self, source: super::assets::Source, instance: i32) {
         self.resource_instance_ids.entry(source).or_insert(instance);
+    }
+
+    pub(crate) fn retained_resource(&self, instance: i32) -> Option<super::assets::Source> {
+        self.resource_instance_ids.iter().find_map(|(&source, &id)| (id == instance).then_some(source))
     }
 
     pub(crate) fn publish_resource_instance_id(&mut self, source: super::assets::Source, generation: i32) {
@@ -554,9 +650,7 @@ impl World {
             if !data.active_self {
                 return false;
             }
-            current = self
-                .transform_of(g)
-                .ok()
+            current = data.components.first().copied()
                 .and_then(|t| self.tr(t).ok())
                 .and_then(|t| t.parent)
                 .and_then(|p| self.tr(p).ok())
@@ -576,6 +670,9 @@ impl World {
             source_file: None,
             realtime_gi_2017: None,
             loaded: false,
+            retiring: false,
+            pending_active_from: None,
+            sub_scene: false,
             roots: Vec::new(),
         });
         handle
@@ -605,6 +702,7 @@ impl World {
         let mut d = self.derived.borrow_mut();
         if d.revision != self.revision {
             d.world.clear();
+            d.inverse.clear();
             d.rect_size.clear();
             d.revision = self.revision;
         }
@@ -658,9 +756,18 @@ impl World {
     }
 
     pub fn set_local_position(&mut self, tr: i32, p: Vec3) -> R<()> {
+        if self.write_local_position(tr, p)? {
+            self.mark_position_changed(tr);
+        }
+        Ok(())
+    }
+
+    /// Store a position without walking the descendants. Animation publishes
+    /// the accumulated position, rotation and scale channels together.
+    pub(super) fn write_local_position(&mut self, tr: i32, p: Vec3) -> R<bool> {
         if !p.is_finite() {
             log::warn!("Unity Transform {tr}: rejected non-finite local position {p:?}");
-            return Ok(());
+            return Ok(false);
         }
         let reference = self.anchor_reference(tr);
         let t = self.tr_mut(tr)?;
@@ -671,8 +778,7 @@ impl World {
             }
             _ => t.position = p,
         }
-        self.mark_changed(tr);
-        Ok(())
+        Ok(true)
     }
 
     /// Local matrix of a transform (TRS).
@@ -681,8 +787,19 @@ impl World {
         Ok(Mat4::from_scale_rotation_translation(t.scale, t.rotation, self.local_position(tr)?))
     }
     pub fn world_matrix(&self, tr: i32) -> R<Mat4> {
+        self.hierarchy_matrix::<false>(tr)
+    }
+
+    pub fn world_to_local(&self, tr: i32) -> R<Mat4> {
+        self.hierarchy_matrix::<true>(tr)
+    }
+
+    fn hierarchy_matrix<const INVERSE: bool>(&self, tr: i32) -> R<Mat4> {
+        fn cache<const INVERSE: bool>(d: &mut Derived) -> &mut HashMap<i32, Mat4> {
+            if INVERSE { &mut d.inverse } else { &mut d.world }
+        }
         // Walk up to the nearest memoized ancestor, then compose downwards.
-        if let Some(&m) = self.derived().world.get(&tr) {
+        if let Some(&m) = cache::<INVERSE>(&mut self.derived()).get(&tr) {
             return Ok(m);
         }
         let mut chain = vec![tr];
@@ -692,7 +809,7 @@ impl World {
             if chain.len() > 4096 {
                 return Err(host("cyclic transform hierarchy"));
             }
-            if let Some(&m) = self.derived().world.get(&p) {
+            if let Some(&m) = cache::<INVERSE>(&mut self.derived()).get(&p) {
                 base = m;
                 break;
             }
@@ -700,20 +817,51 @@ impl World {
             parent = self.tr(p)?.parent;
         }
         for &t in chain.iter().rev() {
-            base *= self.local_matrix(t)?;
-            self.derived().world.insert(t, base);
+            if INVERSE {
+                // Unity 6000.7 Linux x64, worldToLocalMatrix (0x28cb590) and
+                // InverseTransformPoint (0xe05dfe): mask tiny scale axes
+                // independently at each level. Inverting the combined matrix
+                // poisons every axis when a UI parent collapses to zero.
+                let node = self.tr(t)?;
+                let inv = Self::inverse_scale_axes(node.scale);
+                base = Mat4::from_scale(inv) * Mat4::from_quat(node.rotation.inverse())
+                    * Mat4::from_translation(-self.local_position(t)?) * base;
+            } else {
+                base *= self.local_matrix(t)?;
+            }
+            cache::<INVERSE>(&mut self.derived()).insert(t, base);
         }
         Ok(base)
     }
-    pub fn world_rotation(&self, tr: i32) -> R<Quat> {
-        let mut q = self.tr(tr)?.rotation;
+    // A rotation is an axial vector plus a scalar. Reflection on X, for
+    // example, reverses the Y and Z components. Two such maps compose by
+    // multiplying their axis signs and each map is its own inverse.
+    pub(crate) fn reflect_rotation(q: Quat, signs: Vec3) -> Quat {
+        if signs == Vec3::ONE {
+            return q;
+        }
+        Quat::from_xyzw(
+            q.x * (signs.y * signs.z),
+            q.y * (signs.x * signs.z),
+            q.z * (signs.x * signs.y),
+            q.w,
+        )
+    }
+
+    pub(crate) fn rotation_from_local(&self, tr: i32, mut q: Quat) -> R<Quat> {
         let mut parent = self.tr(tr)?.parent;
         while let Some(p) = parent {
-            q = self.tr(p)?.rotation * q;
-            parent = self.tr(p)?.parent;
+            let node = self.tr(p)?;
+            q = node.rotation * Self::reflect_rotation(q, node.scale.signum());
+            parent = node.parent;
         }
         Ok(q)
     }
+
+    pub fn world_rotation(&self, tr: i32) -> R<Quat> {
+        self.rotation_from_local(tr, self.tr(tr)?.rotation)
+    }
+
     pub fn world_position(&self, tr: i32) -> R<Vec3> {
         Ok(self.world_matrix(tr)?.w_axis.truncate())
     }
@@ -724,34 +872,111 @@ impl World {
         }
     }
     pub fn lossy_scale(&self, tr: i32) -> R<Vec3> {
-        let mut s = self.tr(tr)?.scale;
-        let mut parent = self.tr(tr)?.parent;
-        while let Some(p) = parent {
-            s *= self.tr(p)?.scale;
-            parent = self.tr(p)?.parent;
+        let t = self.tr(tr)?;
+        if t.parent.is_none() {
+            return Ok(t.scale);
         }
-        Ok(s)
+        // Transform.lossyScale takes the diagonal in the actual world
+        // rotation frame, even when the basis is sheared. Unlike the
+        // Matrix4x4 property, it has the hierarchy's signed rotations.
+        Ok(Self::projected_scale(self.world_rotation(tr)?, glam::Mat3::from_mat4(self.world_matrix(tr)?)))
+    }
+
+    pub(crate) fn inverse_scale_axes(scale: Vec3) -> Vec3 {
+        Vec3::from_array(scale.to_array().map(|v| {
+            if v.abs() < 1e-9 { 0. } else { v.recip() }
+        }))
+    }
+
+    pub(crate) fn projected_scale(rotation: Quat, basis: glam::Mat3) -> Vec3 {
+        let r = glam::Mat3::from_quat(rotation);
+        Vec3::new(r.x_axis.dot(basis.x_axis), r.y_axis.dot(basis.y_axis), r.z_axis.dot(basis.z_axis))
+    }
+
+    /// SetParent(worldPositionStays) and Instantiate(original, parent, true).
+    /// Project the unit-scale child onto its world axes *after* restoring
+    /// rotation. A rotated child sees a different diagonal from its parent.
+    /// UnityPlayer 2020.3 Win64 dc580 and 6000.7 Linux 1ae9af0 also suppress
+    /// the reciprocal of a collapsed axis, independently of the other two.
+    pub(crate) fn restore_world_trs(
+        &mut self, tr: i32, position: Vec3, rotation: Quat, scale: Vec3,
+    ) -> R<()> {
+        self.set_world_position(tr, position)?;
+        self.set_world_rotation(tr, rotation)?;
+        let t = self.tr(tr)?;
+        let local = if let Some(parent) = t.parent {
+            // Construct this without dividing by the child's old scale:
+            // a formerly collapsed axis can acquire a nonzero component.
+            let basis = glam::Mat3::from_mat4(self.world_matrix(parent)?)
+                * glam::Mat3::from_quat(t.rotation);
+            let divisor = Self::projected_scale(rotation, basis);
+            scale * Self::inverse_scale_axes(divisor)
+        } else {
+            scale
+        };
+        self.tr_mut(tr)?.scale = local;
+        Ok(())
     }
     pub fn mark_changed(&mut self, tr: i32) {
-        let mut pending = vec![tr];
-        while let Some(t) = pending.pop() {
+        self.mark_channels(tr, 7, false, false);
+    }
+    pub(crate) fn mark_position_changed(&mut self, tr: i32) {
+        self.mark_channels(tr, 1, false, false);
+    }
+    pub(crate) fn mark_rotation_changed(&mut self, tr: i32) {
+        self.mark_channels(tr, 2, false, false);
+    }
+    pub(crate) fn mark_scale_changed(&mut self, tr: i32) {
+        self.mark_channels(tr, 4, false, false);
+    }
+    pub(crate) fn mark_animated(&mut self, tr: i32, channels: u8) {
+        self.mark_channels(tr, channels & 7, true, false);
+    }
+    // Channels: position, rotation, scale. A parent's rotation or scale
+    // invalidates descendant positions, but never their local TRS.
+    fn mark_channels(&mut self, tr: i32, local: u8, animation: bool, reparent: bool) {
+        let world = if reparent { 7 } else { local };
+        let mut pending = Vec::new();
+        let mut t = tr;
+        loop {
+            self.dispatch.transform(t, world != 0, t == tr && local != 0, t == tr && reparent);
+            if let Some(bits) = self.transform_watchers.get_mut(&t) {
+                *bits |= if t == tr {
+                    world | (local << 3) | ((animation as u8) << 6)
+                } else {
+                    world | u8::from(world != 0)
+                };
+            }
             if let Ok(data) = self.tr_mut(t) {
                 data.has_changed = true;
                 pending.extend(data.children.iter().copied());
             }
+            let Some(next) = pending.pop() else { break };
+            t = next;
         }
     }
 
     pub fn set_world_position(&mut self, tr: i32, p: Vec3) -> R<()> {
-        let local = self.parent_matrix(tr)?.inverse().transform_point3(p);
+        let local = match self.tr(tr)?.parent {
+            Some(parent) => self.world_to_local(parent)?.transform_point3(p),
+            None => p,
+        };
         self.set_local_position(tr, local)
     }
+    pub(crate) fn axis_signs(&self, mut parent: Option<i32>) -> R<Vec3> {
+        let mut signs = Vec3::ONE;
+        while let Some(p) = parent {
+            let t = self.tr(p)?;
+            signs *= t.scale.signum();
+            parent = t.parent;
+        }
+        Ok(signs)
+    }
+
     pub fn set_world_rotation(&mut self, tr: i32, q: Quat) -> R<()> {
-        let parent = match self.tr(tr)?.parent {
-            Some(p) => self.world_rotation(p)?,
-            None => Quat::IDENTITY,
-        };
-        self.set_local_rotation(tr, parent.inverse() * q)
+        let signs = self.axis_signs(self.tr(tr)?.parent)?;
+        let basis = self.rotation_from_local(tr, Quat::IDENTITY)?;
+        self.set_local_rotation(tr, Self::reflect_rotation(basis.inverse() * q, signs))
     }
 
     pub fn set_local_rotation(&mut self, tr: i32, q: Quat) -> R<()> {
@@ -760,11 +985,16 @@ impl World {
             return Ok(());
         }
         self.tr_mut(tr)?.rotation = unit_rotation(q);
-        self.mark_changed(tr);
+        self.mark_rotation_changed(tr);
         Ok(())
     }
 
     /// Reparent, keeping world placement when requested.
+    /// Changes when objects are created, destroyed or moved to a parent.
+    pub fn hierarchy_revision(&self) -> (u64, u64) {
+        (self.membership, self.reparented)
+    }
+
     pub fn set_parent(&mut self, tr: i32, parent: Option<i32>, world_stays: bool) -> R<()> {
         if parent == self.tr(tr)?.parent {
             return Ok(());
@@ -787,6 +1017,7 @@ impl World {
         } else {
             (None, None, None)
         };
+        self.reparented += 1;
         let go = self.tr(tr)?.go;
         match self.tr(tr)?.parent {
             Some(old) => self.tr_mut(old)?.children.retain(|&c| c != tr),
@@ -798,6 +1029,7 @@ impl World {
             }
         }
         self.tr_mut(tr)?.parent = parent;
+        self.transform_storage.joined_parent(tr);
         match parent {
             Some(p) => {
                 self.tr_mut(p)?.children.push(tr);
@@ -812,20 +1044,9 @@ impl World {
             }
         }
         if let (Some(w), Some(r), Some(s)) = (world, rotation, lossy) {
-            self.set_world_position(tr, w)?;
-            self.set_world_rotation(tr, r)?;
-            let parent_scale = match parent {
-                Some(p) => self.lossy_scale(p)?,
-                None => Vec3::ONE,
-            };
-            let safe = |v: f32| if v.abs() < 1e-12 { 1.0 } else { v };
-            self.tr_mut(tr)?.scale = Vec3::new(
-                s.x / safe(parent_scale.x),
-                s.y / safe(parent_scale.y),
-                s.z / safe(parent_scale.z),
-            );
+            self.restore_world_trs(tr, w, r, s)?;
         }
-        self.mark_changed(tr);
+        self.mark_channels(tr, if world_stays { 7 } else { 0 }, false, true);
         self.refresh_legacy_view_hierarchy(go)?;
         self.sync_historical_tag_subtree(go)?;
         Ok(())
@@ -953,6 +1174,21 @@ impl World {
         parts.join("/")
     }
 
+    /// Optimized avatar bones are internal transforms. Do not count or
+    /// index them through the public hierarchy.
+    pub(crate) fn visible_child_count(&self, tr: i32) -> R<usize> {
+        let children = &self.tr(tr)?.children;
+        if self.hidden_bones.is_empty() { return Ok(children.len()); }
+        Ok(children.iter().filter(|t| !self.hidden_bones.contains_key(t)).count())
+    }
+
+    pub(crate) fn visible_child_at(&self, tr: i32, index: i32) -> R<Option<i32>> {
+        let children = &self.tr(tr)?.children;
+        let Ok(i) = usize::try_from(index) else { return Ok(None) };
+        if self.hidden_bones.is_empty() { return Ok(children.get(i).copied()); }
+        Ok(children.iter().filter(|t| !self.hidden_bones.contains_key(t)).nth(i).copied())
+    }
+
     /// `Transform.Find`: a relative path of child names.
     pub fn find_child(&self, tr: i32, path: &str) -> Option<i32> {
         let mut current = tr;
@@ -978,7 +1214,17 @@ impl World {
     pub fn forget(&mut self, vm: &mut Runtime, id: i32) -> R<Option<Obj>> {
         self.revision += 1;
         self.membership += 1;
+        super::bind::object_dispatcher::retire(self, id)?;
+        self.managed_references.remove(&id);
         let Some(obj) = self.objects.remove(&id) else { return Ok(None) };
+        if matches!(&obj.kind, Kind::Transform(_)) {
+            self.transform_storage.retire(id);
+        }
+        if obj.class == super::bind::material::CLASS_SHADER { self.shaders.take(); }
+        #[cfg(feature = "il2cpp-guest")]
+        if let Some(retired) = &mut self.retired_guest_objects {
+            retired.push(id);
+        }
         if obj.instance_id != id {
             self.republished_resources.remove(&obj.instance_id);
         }
@@ -1003,7 +1249,10 @@ impl World {
         }
         self.pending_starts.remove(&id);
         self.rigidbodies.remove(&id);
+        self.joints.remove(&id);
         self.character_motion.remove(&id);
+        self.trail_history.remove(&id);
+        self.transform_watchers.remove(&id);
         self.destruction607.remove(&id);
         if self.physics_colliders.remove(&id) { self.query_colliders.take(); }
         self.hidden_bones.remove(&id);

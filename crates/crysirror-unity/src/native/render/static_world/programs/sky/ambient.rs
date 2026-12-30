@@ -9,6 +9,9 @@ use crate::native::{
 use crysirror_dotnet::clr::Runtime;
 use crysirror_image::block_compressed::{self, Block};
 
+mod hd;
+mod specular;
+pub(crate) use specular::specular_source;
 const SIDE: usize = 16;
 const ORDER: [usize; 6] = [2, 3, 4, 5, 0, 1];
 
@@ -57,6 +60,31 @@ fn index(i: usize, n: usize, side: usize) -> usize {
     ((2 * i + 1) * n) / (2 * side)
 }
 
+// BC6H is linear RGB. Decode only the block intersecting the probe sample,
+// before integration and exposure. A byte surface loses values above 1.
+fn hdr_block(row: &[u8], index: usize, out: &mut [f32; 48]) -> Result<()> {
+    let block = row.get(index * 16..index * 16 + 16).context("truncated BC6H cubemap row")?;
+    bcdec_rs::bc6h_float(block, out, 12, false);
+    Ok(())
+}
+
+#[test]
+fn bc6h_probe_keeps_bright_values_and_block_boundaries() -> Result<()> {
+    // Mode 11, 10-bit endpoints, all selectors 0, first endpoint red.
+    let mut row = [0u8; 32];
+    row[16..20].copy_from_slice(&(3u32 | (544 << 5)).to_le_bytes());
+    let mut samples = [0.; 48];
+    hdr_block(&row, 1, &mut samples)?;
+    for rgb in samples.chunks_exact(3) {
+        assert!(rgb[0] > 2. && rgb[0] < 4., "{rgb:?}");
+        assert_eq!(&rgb[1..], &[0., 0.]);
+    }
+    hdr_block(&row, 0, &mut samples)?;
+    assert_eq!(samples, [0.; 48]);
+    assert!(hdr_block(&row[..31], 1, &mut samples).is_err());
+    Ok(())
+}
+
 fn cube_pixels(e: &Engine, id: i32, linear: bool, side: usize) -> Result<Vec<Vec3>> {
     let (cube, source) = cube_source(e, id)?;
     let mip = cube
@@ -81,6 +109,51 @@ fn cube_pixels(e: &Engine, id: i32, linear: bool, side: usize) -> Result<Vec<Vec
         }
         return Ok(out);
     }
+    visit_asset(e, id, cube, &source, mip, linear, side, true, |px| {
+        out.push(Vec3::from_slice(&px));
+    })?;
+    Ok(out)
+}
+
+/// Compute SRVs store faces in D3D row order. Unity Apply publishes bottom-up
+/// slices, whereas the serialized face chains are already top-down.
+pub(in crate::native) fn compute_level(
+    e: &Engine, id: i32, mip: i32, side: usize, faces: usize,
+) -> Result<Vec<[u32; 4]>> {
+    let linear = if crate::native::bind::rendertexture::is_render_texture(e.world()?.obj(id)?.class) {
+        e.settings()?.quality.color_space == 1 && (props::get_num(e,id,"m_Flags",0.)? as i64 & 4 != 0)
+    } else {
+        srgb(e, id, e.settings()?.quality.color_space == 1)?
+    };
+    let mut out = Vec::new();
+    if let Some(volume) = e.gfx()?.volumes.get(&id) {
+        let (extent, pixels) = volume.published_level(mip).context("missing published cube level")?;
+        ensure!(extent == [side, side, faces] && pixels.len() == faces * side * side,
+                "incorrect cube slices");
+        out.try_reserve_exact(pixels.len())?;
+        for slice in pixels.chunks_exact(side * side) {
+            for row in slice.chunks_exact(side).rev() {
+                out.extend(row.iter().map(|px| rgba_sample(px, linear).map(f32::to_bits)));
+            }
+        }
+    } else {
+        ensure!(faces == 6, "serialized cube array layout unsupported");
+        let (cube, source) = cube_source(e, id)?;
+        let level = u32::try_from(mip)?;
+        ensure!(level < cube.levels && cube.edge >> level == side as u32, "incorrect cubemap extent");
+        out.try_reserve_exact(6 * side * side)?;
+        visit_asset(e, id, cube, &source, level, linear, side, false, |px| {
+            out.push(px.map(f32::to_bits));
+        })?;
+    }
+    Ok(out)
+}
+
+fn rgba_sample(p: &[u8], linear: bool) -> [f32; 4] {
+    rgb(p, linear).extend(p[3] as f32 / 255.).to_array()
+}
+
+fn layout(cube: Cube, mip: u32) -> Result<(usize, usize, Option<Block>)> {
     let face_size = cube.byte_len()? / 6;
     let skip = if mip == 0 {
         0
@@ -99,9 +172,16 @@ fn cube_pixels(e: &Engine, id: i32, linear: bool, side: usize) -> Result<Vec<Vec
         Compression::Bc6hUnsigned => Some(Block::Bc6hUnsigned),
         _ => None,
     };
-    if cube.format == Compression::Bc6hUnsigned {
-        e.warn("DynamicGI: BC6H ambient integration uses the LDR block decoder");
-    }
+    Ok((face_size,skip,block))
+}
+
+fn visit_asset(
+    e: &Engine, id: i32, cube: Cube, source: &Source, mip: u32, linear: bool,
+    side: usize, bottom_up: bool, mut emit: impl FnMut([f32; 4]),
+) -> Result<()> {
+    let n = (cube.edge >> mip) as usize;
+    let (face_size,skip,block) = layout(cube,mip)?;
+    let hdr = cube.format == Compression::Bc6hUnsigned;
     // Fetch one row (or BC block row) at a time, including when there are
     // no small mips. Avoid a second copy of an HDR sky on the managed heap.
     let stride = block.map_or_else(
@@ -118,37 +198,68 @@ fn cube_pixels(e: &Engine, id: i32, linear: bool, side: usize) -> Result<Vec<Vec
         let mut last = None;
         let mut data = Vec::new();
         for y in 0..side {
-            let row = n - 1 - index(y, n, side);
+            let row = index(y, n, side);
+            let row = if bottom_up { n - 1 - row } else { row };
             let r = if block.is_some() { row / 4 } else { row };
             if last != Some(r) {
                 data = source.bytes(e, id, face * face_size + skip + r * stride, stride)?;
-                if let Some(b) = block {
+                if let Some(b) = block.filter(|_| !hdr) {
                     data = block_compressed::decode(b, n as u32, 4, &data)?.rgba;
                 }
                 last = Some(r);
             }
+            let mut decoded = None;
+            let mut samples = [0.; 48];
             for x in 0..side {
                 let ix = index(x, n, side);
-                out.push(if cube.format == Compression::Rgba16Float {
-                    Vec3::from_array(std::array::from_fn(|c| {
+                emit(if hdr {
+                    if decoded != Some(ix / 4) {
+                        hdr_block(&data, ix / 4, &mut samples)?;
+                        decoded = Some(ix / 4);
+                    }
+                    let off = ((row % 4) * 4 + ix % 4) * 3;
+                    [samples[off], samples[off + 1], samples[off + 2], 1.]
+                } else if cube.format == Compression::Rgba16Float {
+                    std::array::from_fn(|c| {
                         let off = ix * 8 + c * 2;
                         runtime::half_to_f32(u16::from_le_bytes([data[off], data[off + 1]]))
-                    }))
+                    })
                 } else {
                     let off = 4 * (ix + if block.is_some() { (row % 4) * n } else { 0 });
-                    rgb(
-                        &data[off..],
-                        linear && cube.format != Compression::Bc6hUnsigned,
-                    )
+                    rgba_sample(&data[off..], linear)
                 });
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn srgb(e: &Engine, id: i32, linear: bool) -> Result<bool> {
     Ok(linear && props::get_num(e, id, "m_ColorSpace", 1.)? == 1.)
+}
+
+/// Project the unexposed HDRI once per source revision and rotation.
+/// The camera and sky exposures are applied separately by the caller.
+#[derive(Default)]
+pub(crate) struct CubeProbe {
+    last: Option<((i32, u64, u32, u32, bool), [f32; 27])>,
+}
+
+impl CubeProbe {
+    pub(crate) fn read(&mut self, e: &Engine, id: i32, rotation: f32) -> Result<[f32; 27]> {
+        let linear = e.settings()?.quality.color_space == 1;
+        let key = {
+            let g = e.gfx()?;
+            (id, g.textures.get(&id).map_or(0, |p| p.revision),
+             g.texture_updates.get(&id).copied().unwrap_or_default(), rotation.to_bits(), linear)
+        };
+        if let Some((old, coeff)) = self.last && old == key {
+            return Ok(coeff);
+        }
+        let coeff = hd::convolve(e, id, srgb(e, id, linear)?, rotation)?;
+        self.last = Some((key, coeff));
+        Ok(coeff)
+    }
 }
 
 pub(crate) fn update(e: &Engine, vm: &mut Runtime) -> Result<[f32; 27]> {
@@ -330,12 +441,15 @@ fn lookup(pixels: &[Vec3], side: usize, d: Vec3) -> Vec3 {
 /// Draw the sky from the camera orientation, even for a reflected view with
 /// an oblique near plane. Translation and depth clipping do not affect rays.
 pub(crate) fn background(e: &Engine, vm: &mut Runtime, cam: i32, target: i32) -> Result<()> {
+    background_view(e, vm, cam, target, &camera::view(e, cam)?)
+}
+
+pub(crate) fn background_view(e: &Engine, vm: &mut Runtime, cam: i32, target: i32, view: &camera::View) -> Result<()> {
     let Some(id) = crate::native::render::skybox::camera_material(e, vm, cam)? else {
         return Ok(());
     };
-    let view = camera::view(e, cam)?;
     let linear = e.settings()?.quality.color_space == 1;
-    let srgb = linear && props::get_num(e, target, "m_Flags", 0.)? as i64 & 4 != 0;
+    let srgb = linear && crate::native::bind::rendertexture::msaa::srgb_format(e, target)?;
     let (width, height) = {
         let g = e.gfx()?;
         let p = &g.textures[&target];
@@ -375,6 +489,7 @@ pub(crate) fn background(e: &Engine, vm: &mut Runtime, cam: i32, target: i32) ->
         }
     }
     dst.revision = rev;
+    crate::native::bind::rendertexture::msaa::replace_color(&mut gfx, target);
     Ok(())
 }
 

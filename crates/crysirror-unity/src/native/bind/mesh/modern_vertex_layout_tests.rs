@@ -28,7 +28,8 @@ fn original_mesh_layout_cil_uses_owned_and_imported_vertex_slots() -> anyhow::Re
     }
     let official_core = fs::read(dir.join("UnityEngine.CoreModule.dll"))?;
     let core = vm.load_assembly(&official_core)?;
-    let e = session::empty_engine_for_target(&version, [640, 480], Some(24));
+    let target = super::super::modern_mono::test_target()?;
+    let e = session::empty_engine_for_target(&version, [640, 480], Some(target));
     if matches!(version.as_str(), "6000.6.12f1" | "6000.7.0f1") {
         let mut missing_companion = Runtime::with_game_config(Default::default());
         missing_companion.load_assembly(&official_core)?;
@@ -41,7 +42,8 @@ fn original_mesh_layout_cil_uses_owned_and_imported_vertex_slots() -> anyhow::Re
         ));
         assert!(!missing_companion.has_any_binding(OWNER, CONFIGURE, 3, true));
     }
-    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(19));
+    let wrong_target = if target == 19 { 24 } else { 19 };
+    let wrong = session::empty_engine_for_target(&version, [640, 480], Some(wrong_target));
     install(&mut vm, &wrong);
     assert!(!vm.has_any_binding(OWNER, "GetVertexBufferStride_Injected", 2, true));
     bind::install(&mut vm, &e);

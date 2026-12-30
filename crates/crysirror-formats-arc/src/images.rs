@@ -3,7 +3,7 @@ use crysirror_image::{DecoderRegistry, ImageDecodeContext, ImageFormat, ImageSur
 use std::sync::Arc;
 type Probe = fn(&str, &str, &[u8]) -> bool;
 type Decode = fn(&str, &[u8], &ImageDecodeContext<'_>) -> Result<ImageSurface>;
-// Native CMVS codecs outside the pinned arc_unpacker inventory.
+// Native CMVS codecs.
 const CMVS_MSK0: &str = "purple-software/msk0";
 const CMVS_PB2: &str = "purple-software/pb2";
 struct Plugin {

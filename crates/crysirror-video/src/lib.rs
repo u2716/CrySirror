@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Engine video service (ADR 0020): one frame API over the decoders vendored
 //! with siglus_rs: Siglus OMV and plain Ogg/Theora, MPEG-1/2 program and
-//! elementary streams, ASF/WMV (WMV2, WMV3, VC-1), WebM/VP8, and FLV/Sorenson Spark. Frames are RGBA8 with
+//! elementary streams, RIFF/AVI, ASF/WMV (WMV2, WMV3, VC-1), WebM/VP8/VP9, and FLV/Sorenson Spark. Frames are RGBA8 with
 //! presentation times. The crate never opens a window, GPU or audio device;
 //! renderers upload frames as textures and audio is handed to the mixer.
 #![forbid(unsafe_code)]
 pub mod amv;
 pub mod avi;
 pub mod avi_writer;
+pub mod wmv_writer;
 pub mod cmv;
 pub mod mgv;
 pub mod imoavi;
@@ -17,6 +18,7 @@ pub mod mpeg_probe;
 pub mod omv;
 pub mod asf;
 pub mod theora;
+mod thor;
 pub mod webm;
 pub mod flv;
 mod i420;
@@ -36,13 +38,13 @@ pub enum Container {
     Mp4,
     /// KiriKiri AlphaMovie (AJPM): JPEG-like intra/delta frames with alpha.
     Amv,
-    /// Video-for-Windows RIFF/AVI with Cinepak video (AVG32 movies).
+    /// Video-for-Windows RIFF/AVI. The shared stream reader selects the video codec.
     Avi,
     /// IMOAVI100: indexed Motion-JPEG/raw pictures with native redirects.
     ImoAvi,
     /// Purple Software CMV3/5/6/7/8/9 movie container.
     Cmv,
-    /// WebM (Matroska) with a VP8 video track.
+    /// WebM with VP8 or VP9, including LUCA MVT-wrapped WebM.
     WebM,
     /// Flash Video (FLV v1, Sorenson Spark video).
     Flv,
@@ -92,7 +94,7 @@ pub fn sniff(bytes: &[u8]) -> Result<Container> {
     if bytes.starts_with(b"IMOAVI\0\0") {
         return Ok(Container::ImoAvi);
     }
-    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) && bytes[..bytes.len().min(64)].windows(4).any(|w| w == b"webm") {
+    if webm::matches_header(bytes) {
         return Ok(Container::WebM);
     }
     if bytes.starts_with(b"FLV") {
@@ -103,6 +105,11 @@ pub fn sniff(bytes: &[u8]) -> Result<Container> {
     }
     if matches!(bytes.get(..4), Some(b"CMV3" | b"CMV5" | b"CMV6" | b"CMV7" | b"CMV8" | b"CMV9")) {
         return Ok(Container::Cmv);
+    }
+    if bytes.starts_with(b"THOR") {
+        let offset = usize::try_from(thor::split(bytes, bytes.len() as u64)?)?;
+        ensure!(bytes[offset..].starts_with(b"OggS"), "THOR video track");
+        return Ok(Container::Ogg);
     }
     if bytes.starts_with(b"OggS") {
         return Ok(Container::Ogg);
@@ -138,12 +145,7 @@ pub fn open(bytes: Vec<u8>) -> Result<Box<dyn VideoStream>> {
         Container::Asf => Box::new(AsfStream::new(bytes)?),
         Container::Mp4 => Box::new(isobmff::Mp4Stream::new(Cursor::new(bytes))?),
         Container::Amv => Box::new(AmvStream::new(bytes)?),
-        Container::Avi => {
-            let wmv3 = avi::stream::Movie::open(Cursor::new(bytes.as_slice()))
-                .is_ok_and(|movie| movie.codec().ok() == Some("wmv3"));
-            if wmv3 { Box::new(avi::stream::MemoryMovie::new(bytes)?) }
-            else { Box::new(avi::AviStream::new(bytes)?) }
-        }
+        Container::Avi => Box::new(avi::stream::MemoryMovie::new(bytes)?),
         Container::ImoAvi => Box::new(imoavi::Movie::new(Cursor::new(bytes))?),
         Container::Cmv => Box::new(cmv::Movie::new(Cursor::new(bytes))?),
         Container::Flv => Box::new(flv::FlvStream::new(Cursor::new(bytes), || false)?),
@@ -251,7 +253,11 @@ impl TheoraStream {
             fps,
         )
     }
-    fn ogg(bytes: Vec<u8>) -> Result<Self> {
+    fn ogg(mut bytes: Vec<u8>) -> Result<Self> {
+        if bytes.starts_with(b"THOR") {
+            let offset = usize::try_from(thor::split(&bytes, bytes.len() as u64)?)?;
+            bytes.drain(..offset);
+        }
         // Plain Theora is the YUV variant (2) at Theora's picture size.
         Self::open(bytes, Container::Ogg, None, 2, None)
     }

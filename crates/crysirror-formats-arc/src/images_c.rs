@@ -1,6 +1,7 @@
 //! Native VM/resource naming remains the caller's job.
 mod common;
 mod elg;
+pub use elg::{ElgPicture, elg_picture};
 mod extra;
 mod gwd;
 mod leaf;
@@ -10,6 +11,7 @@ pub mod mgd;
 mod misc;
 mod pgd;
 mod wbm;
+mod tmrhiro;
 use anyhow::{bail, ensure, Result};
 use crysirror_image::{ImageDecodeContext, ImageSurface, MAX_DECODED_BYTES};
 pub const FORMATS: &[&str] = &[
@@ -29,6 +31,9 @@ pub const FORMATS: &[&str] = &[
     "gs/gfx",
     "fvp/nvsg",
     "yuka-script/ykg",
+    "tmrhiro/grd",
+    "azsystem/cpb",
+    "azsystem/map",
     "qlie/dpng",
     "aoi/agf",
     "aoi/iph",
@@ -53,6 +58,9 @@ fn ext(path: &str, extension: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, e)| e.eq_ignore_ascii_case(extension))
 }
+/// A decoded AZ System picture, for adapters that look at its pixels.
+pub use crate::azsystem::cpb as azsystem_picture;
+
 pub fn probe(id: &str, path: &str, b: &[u8]) -> bool {
     match id {
         "abogado/kg" => has(b, 0, b"KG\x02"),
@@ -70,6 +78,9 @@ pub fn probe(id: &str, path: &str, b: &[u8]) -> bool {
         "gpk2/gfb" => has(b, 0, b"GFB "),
         "gs/gfx" => has(b, 0, b"\0\0\x04\0"),
         "fvp/nvsg" => has(b, 0, b"hzc1") && has(b, 12, b"NVSG"),
+        "tmrhiro/grd" => tmrhiro::probe(b),
+        "azsystem/cpb" => crate::azsystem::is_cpb(b),
+        "azsystem/map" => crate::azsystem::is_map(b),
         "yuka-script/ykg" => has(b, 0, b"YKG000"),
         "qlie/dpng" => has(b, 0, b"DPNG"),
         "aoi/agf" => has(b, 0, b"AGF\0"),
@@ -134,6 +145,9 @@ pub fn decode(id: &str, b: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageS
         "gpk2/gfb" => misc::gfb(b),
         "gs/gfx" => misc::gs(b),
         "fvp/nvsg" => misc::nvsg(b),
+        "tmrhiro/grd" => tmrhiro::decode(b),
+        "azsystem/cpb" => crate::azsystem::cpb(b),
+        "azsystem/map" => crate::azsystem::map(b),
         "yuka-script/ykg" => misc::ykg(b, ctx),
         "qlie/dpng" => misc::dpng(b, ctx),
         "aoi/agf" => misc::agf(b),
@@ -152,4 +166,69 @@ pub fn decode(id: &str, b: &[u8], ctx: &ImageDecodeContext<'_>) -> Result<ImageS
     }?;
     image.validate()?;
     Ok(image)
+}
+
+/// One 32-byte record of a YKG000 sprite sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YkgFrame {
+    /// Source rectangle [x, y, width, height]. A jump keeps its target in x.
+    pub rect: [u32; 4],
+    /// How long the frame stays, in milliseconds.
+    pub delay_ms: u32,
+    /// Playback mode of the native player; zero inherits the sprite's mode.
+    pub mode: u32,
+    /// 0 for a picture, 1 for a jump to frame x, 2 for a jump to sequence x.
+    pub kind: u32,
+}
+
+/// Every timed sequence of a YKG000 sprite sheet, in file order. A zero record
+/// ends a sequence; the final sequence need not have a terminator.
+pub fn ykg_sequences(
+    reader: &dyn crysirror_core::service::AssetReader,
+) -> Result<Vec<Vec<YkgFrame>>> {
+    use crysirror_resource::io::read_exact_at;
+    let mut h = [0; 64];
+    read_exact_at(reader, 0, &mut h)?;
+    ensure!(h.starts_with(b"YKG000\0\0"), "invalid YKG header");
+    let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    if word(&h, 8) == 48 {
+        return Ok(vec![]);
+    }
+    let (at, bytes) = (word(&h, 56) as u64, word(&h, 60) as usize);
+    ensure!(
+        word(&h, 8) == 64 && bytes % 32 == 0 && bytes <= 2 << 20,
+        "invalid YKG frames"
+    );
+    if bytes == 0 {
+        return Ok(vec![]);
+    }
+    ensure!(
+        at >= 64 && at + bytes as u64 <= reader.len()?,
+        "invalid YKG frame range"
+    );
+    let mut raw = vec![0; bytes];
+    read_exact_at(reader, at, &mut raw)?;
+    let mut sequences: Vec<Vec<YkgFrame>> = Vec::new();
+    let mut first = true;
+    for record in raw.chunks_exact(32) {
+        if record.iter().all(|b| *b == 0) {
+            first = true;
+            continue;
+        }
+        if std::mem::take(&mut first) {
+            sequences.push(Vec::new());
+        }
+        sequences.last_mut().unwrap().push(YkgFrame {
+            rect: [0, 4, 8, 12].map(|i| word(record, i)),
+            delay_ms: word(record, 16),
+            mode: word(record, 20),
+            kind: word(record, 28),
+        });
+    }
+    Ok(sequences)
+}
+
+/// First source rectangle for each logical YKG000 sprite.
+pub fn ykg_rectangles(reader: &dyn crysirror_core::service::AssetReader) -> Result<Vec<[u32; 4]>> {
+    Ok(ykg_sequences(reader)?.iter().map(|s| s[0].rect).collect())
 }

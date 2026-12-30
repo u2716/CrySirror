@@ -7,7 +7,6 @@ accepted modes. This guide describes what an engine integration needs.
 
 Start with the [Engine Wiki](wiki/README.md) for an existing adapter. For an
 unfamiliar game, identify the edition and build from the installation.
-For tools, see the [local tool setup](../.agents/skills/crysirror-reverse-engineering/references/tool-setup.md).
 
 | Changing | Read |
 | --- | --- |
@@ -29,7 +28,7 @@ analysis data out of the repository.
 
 | Question | `adopt` | `integrated` |
 | --- | --- | --- |
-| Starting point | New implementation from reviewed native evidence, or maintainable original VM/parser source | Existing runtime maintained within workspace crates |
+| Starting point | New implementation from reviewed native evidence, or maintainable original VM/parser source | Existing runtime behind a workspace adapter |
 | VM policy | Original opcodes, values, syscalls, waits and saves | Original runtime semantics and session policy |
 | Rendering/text/UI/effects | Shared CrySirror capabilities with thin native mappings | Native composition may remain internal; declared frame output goes to the host |
 | Audio | Shared engine decoding/mixing/channel capabilities | Native audio may remain internal; declared PCM output goes to managed engine audio |
@@ -51,9 +50,7 @@ profile across releases where their contracts are compatible. Keep distinct
 encodings or semantics behind explicit versioned profiles. Then recover and
 document opcode, operand, syscall and subselector semantics and map the
 reviewed contracts to existing capabilities. Assess API compatibility
-before extending shared services. The
-[reverse-engineering skill](../.agents/skills/crysirror-reverse-engineering/SKILL.md)
-provides the workflow. Integrated engines retain their complete dispatch
+before extending shared services. Integrated engines retain their complete dispatch
 catalogues and host seam while following the same contract-first analysis.
 
 Inspect complete relevant dispatchers and helper/lifecycle bodies at the
@@ -110,8 +107,9 @@ Preserve user originals and keep derived outputs private and ignored.
 
 ## Integrated runtime contracts
 
-Maintain native runtime modules within workspace crates, with a documented host
-seam. Remove standalone launcher/device ownership from the default integration
+Maintain the adapter in the workspace, with a documented host seam.
+The [four desktop integrations](INTEGRATED_ENGINES.md) use upstream embedded
+libraries pinned by Cargo.lock. Retain platform ports inside workspace crates. Remove standalone launcher/device ownership from the default integration
 path. Define these contracts at that seam:
 
 | Area | Required contract |
@@ -155,9 +153,8 @@ deliberately. Record real canvas, memory, codec, thread and rendering limits.
 
 ## Documentation ownership
 
-`UPSTREAM.md` is reserved for the four engines maintained in separate upstream
-repositories: Siglus, BGI, SoftPAL and RFVP. Each integrated crate records its
-upstream revision and retained host changes there. Adopted VMs and shared
+Integrated crates record upstream revisions and host changes in
+`UPSTREAM.md`. Adopted VMs and shared
 components use source comments, `SOURCE.json` or focused `SOURCE_NOTES.md` for
 native findings and attribution; they do not maintain an `UPSTREAM.md`.
 
@@ -186,26 +183,3 @@ Use local release checks appropriate to the changed boundary. Do not add superfi
 regressions or create debug artifacts. For a new
 risky semantic/output boundary, choose the smallest check capable of exposing
 an incorrect state transition or lifetime; existing fixtures may suffice.
-
-Finish the supported profiles' reverse analysis and implementation before the
-full game acceptance pass. Use synthetic checks while implementing individual
-families. For desktop acceptance, use the normal GUI player and renderer with
-no window or audio device:
-
-```sh
-./target/release/crysirror play "$game_dir" --headless --no-audio \
-  --data-dir "$isolated_state" --input-track "$replay" --frames "$frame_limit" \
-  --capture "$capture"
-```
-
-1. If the game has a title screen, exercise settings and other reachable
-   menus first. Open, change, apply and cancel options where available,
-   confirm persistence across restart, and check return/navigation paths.
-   Cover accessible load/save, extras/gallery and exit/reset interactions.
-2. Replay the complete game flow, including relevant choices, routes and
-   endings. Exercise native saves with separate writable state. Include
-   unlock-dependent menus after reaching their required game state.
-3. Check the expected UI or VM state, representative captured frames and
-   the actual route ending or native halt. Use the frame budget as a
-   watchdog. Report any limit exhaustion before the expected state and any
-   runtime error with its native opcode and PC.

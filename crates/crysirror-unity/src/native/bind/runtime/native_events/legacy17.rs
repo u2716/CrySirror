@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Retail 2017.4 InputModule plus its opaque UnityEventQueueSystem identity.
-//! The three i32s and f64 in the packet header are not the 2018 ABI.
+//! Retail 2017.4 and 2018.1 InputModule. The three i32s and f64
+//! in the packet header precede the unrelated 2018.2 event format.
 use super::{super::*, HEADER, MAX_BYTES};
 use crate::native::math::{boolean, put};
 use crysirror_dotnet::clr::value::StructValue;
@@ -11,6 +11,7 @@ const DEVICE: &str = "UnityEngineInternal.Input.NativeInputDeviceInfo";
 
 #[derive(Default, Clone, Debug)]
 pub(super) struct Events {
+    five: bool,
     activated: bool,
     updating: bool,
     draining: bool,
@@ -27,7 +28,63 @@ pub(super) struct Events {
 }
 
 pub(super) fn enabled(e: &Engine) -> bool {
-    e.unity_version == "2017.4.24f1"
+    matches!(
+        e.unity_version.as_str(),
+        "2017.4.24f1" | "5.6.2f1" | "5.6.7f1"
+    )
+}
+
+pub(super) fn active(e: &Engine) -> R<bool> {
+    // The managed cctor sets the discovery flag before subscribing.
+    // A module selected by ABI therefore uses these hooks only after
+    // its own bindings activate this engine's queue.
+    Ok(enabled(e) || (!super::legacy19::enabled(e) && e.input()?.events.legacy17.activated))
+}
+
+/// The 2018.1 module shares the packed 2017 callbacks, even though its
+/// CoreModule has a different global queue getter. A size check alone
+/// cannot distinguish the newer 20-byte header.
+pub(super) fn packed_module(vm: &Runtime) -> bool {
+    use crysirror_dotnet::clr::metadata::TypeSig::{Bool, I, I4, R4, R8, String, ValueType, Void};
+    use crate::native::bind::matches_static_icall;
+    let Some((_, asm)) = vm.assemblies().find(|(_, m)| m.name == "UnityEngine.InputModule") else { return false };
+    let find = |name: &str| asm.type_def_by_name(name).and_then(|t| asm.type_def(t).ok());
+    let (Some(owner), Some(record), Some(kind), Some(mode), Some(device)) = (
+        find(TY), find("UnityEngineInternal.Input.NativeInputEvent"),
+        find("UnityEngineInternal.Input.NativeInputEventType"),
+        find("UnityEngineInternal.Input.NativeInputUpdateType"), find(DEVICE),
+    ) else { return false };
+    for (name, ty, at) in [
+        ("type", ValueType(kind.token), 0), ("sizeInBytes", I4, 4),
+        ("deviceId", I4, 8), ("time", R8, 12),
+    ] {
+        if !record.fields.iter().any(|&token| {
+            asm.field(token).is_ok_and(|f| f.name == name && f.ty == ty)
+                && asm.field_layouts.iter().any(|f| f.field == token && f.offset == at)
+        }) { return false; }
+    }
+    for (name, ty) in [("deviceId", I4), ("deviceDescriptor", String)] {
+        if !device.fields.iter().any(|&token| asm.field(token).is_ok_and(|f| f.name == name && f.ty == ty)) {
+            return false;
+        }
+    }
+    for (name, args, ret) in [
+        ("SendInput", vec![I], Void), ("SendOutput", vec![I4, I4, I4, I], Bool),
+        ("GetControlConfiguration", vec![I4, I4], String), ("get_zeroEventTime", vec![], R8),
+        ("set_hasDeviceDiscoveredCallback", vec![Bool], Void),
+        ("ReportNewInputDevice", vec![String], I4), ("SetPollingFrequencyInternal", vec![R4], Void),
+        ("ReportInputDeviceDisconnect", vec![I4], Void), ("ReportInputDeviceReconnect", vec![I4], Void),
+        ("SendEvents", vec![], Void), ("Update", vec![ValueType(mode.token)], Void),
+    ] {
+        if !owner.methods.iter().any(|&token| asm.method(token)
+            .is_ok_and(|m| m.name == name && matches_static_icall(m, &args, &ret))) { return false; }
+    }
+    [("NotifyEvents", vec![I4, I]), ("NotifyUpdate", vec![ValueType(mode.token)]),
+     ("NotifyDeviceDiscovered", vec![ValueType(device.token)])].iter().all(|(name, args)| {
+        owner.methods.iter().any(|&token| asm.method(token).is_ok_and(|m|
+            m.name == *name && m.body.is_some() && !m.signature.has_this
+                && m.signature.params == *args && m.signature.return_type == Void))
+    })
 }
 
 impl Events {
@@ -62,10 +119,26 @@ impl Events {
     }
 
     fn event(&mut self, ty: u32, id: i32, now: f64, tail: &[u8]) -> R<()> {
-        let mut data = Vec::with_capacity(HEADER + tail.len());
+        // 5.6 uses enum ordinals and sequential layout (double at +16).
+        // 2017 uses FourCC and a packed header.
+        let (ty, header) = if self.five {
+            (
+                match ty {
+                    0x44434f4e => 0,
+                    0x44444953 => 1,
+                    0x47454e52 => 2,
+                    _ => return Err(host("unrecognized Unity 5.6 event")),
+                },
+                24,
+            )
+        } else {
+            (ty, HEADER)
+        };
+        let mut data = Vec::with_capacity(header + tail.len());
         data.extend_from_slice(&ty.to_le_bytes());
-        data.extend_from_slice(&((HEADER + tail.len()) as i32).to_le_bytes());
+        data.extend_from_slice(&((header + tail.len()) as i32).to_le_bytes());
         data.extend_from_slice(&id.to_le_bytes());
+        data.resize(header - 8, 0);
         data.extend_from_slice(&now.to_le_bytes());
         data.extend_from_slice(tail);
         self.append(&data)
@@ -200,6 +273,9 @@ fn deliver(e: &Engine, vm: &mut Runtime) -> R<()> {
 }
 
 pub(super) fn controller(e: &Engine, name: &str) -> R<()> {
+    if e.unity_version.starts_with("5.6.") {
+        activate_five(e)?;
+    }
     let now = e.clock()?.realtime;
     let mut input = e.input()?;
     let state = &mut input.events.legacy17;
@@ -214,6 +290,14 @@ pub(super) fn controller(e: &Engine, name: &str) -> R<()> {
 }
 
 pub(super) fn phase(e: &Engine, vm: &mut Runtime, phase: i32) -> R<()> {
+    if e.unity_version.starts_with("5.6.") {
+        // No BeforeRender notification in 5.6. EndFixed/EndDynamic
+        // drain before NotifyUpdate (Win64 46eb0 / 46ed0).
+        if phase == 4 {
+            return Ok(());
+        }
+        activate_five(e)?;
+    }
     if !e.input()?.events.legacy17.activated {
         return Ok(());
     }
@@ -237,6 +321,57 @@ pub(super) fn phase(e: &Engine, vm: &mut Runtime, phase: i32) -> R<()> {
         }
         _ => Ok(()),
     }
+}
+
+fn activate_five(e: &Engine) -> R<bool> {
+    if !e.input()?.events.legacy17.five {
+        let (f, _) = crate::native::bind::auto::static_fields(e, "UnityEngine.PlayerSettings")?;
+        let mut input = e.input()?;
+        let s = &mut input.events.legacy17;
+        s.five = true;
+        s.discover = f.bool("enableNewInputSystem").unwrap_or(false);
+        s.activated |= s.discover;
+    }
+    Ok(e.input()?.events.legacy17.discover)
+}
+
+// 5.6.7f1 QueueInputEvent (48710) copies exactly the declared bytes,
+// ignoring lengths below 8. Never read past the backing guest record.
+fn send_five(e: &Engine, vm: &mut Runtime, v: &Value) -> R<()> {
+    use crate::native::bind::physics::member;
+    use crysirror_dotnet::clr::value::ManagedByRef;
+    activate_five(e)?;
+    let bytes = if let Value::ByRef(ManagedByRef::Native { address, .. }) = v {
+        let prefix = vm.read_native(*address, 8)?;
+        let size = i32::from_le_bytes(prefix[4..].try_into().unwrap());
+        if size < 8 {
+            return Ok(());
+        }
+        if size as usize > MAX_BYTES {
+            return Err(host("oversize input event"));
+        }
+        vm.read_native(*address, size as usize)?
+    } else {
+        let n = member(vm, v, "sizeInBytes")?.as_i32()?;
+        if n < 8 {
+            return Ok(());
+        }
+        if n > 24 {
+            return Err(host("input data beyond managed NativeInputEvent header"));
+        }
+        let mut buf = vec![0; 24];
+        buf[..4].copy_from_slice(&member(vm, v, "type")?.as_i32()?.to_le_bytes());
+        buf[4..8].copy_from_slice(&n.to_le_bytes());
+        buf[8..12].copy_from_slice(&member(vm, v, "deviceId")?.as_i32()?.to_le_bytes());
+        buf[16..].copy_from_slice(&member(vm, v, "time")?.as_f64()?.to_le_bytes());
+        buf.truncate(n as usize);
+        buf
+    };
+    let mut input = e.input()?;
+    let state = &mut input.events.legacy17;
+    state.append(&bytes)?;
+    state.activated = true;
+    Ok(())
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
@@ -276,6 +411,41 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             Ok(None)
         },
     );
+    if e.unity_version.starts_with("5.6.") {
+        on(vm, e, TY, &["get_enabled"], 0, true, |e, _, _| {
+            Ok(boolean(activate_five(e)?))
+        });
+        on(vm, e, TY, &["SendInput"], 1, true, |e, vm, a| {
+            send_five(e, vm, &a[0])?;
+            Ok(None)
+        });
+        for (method, n) in [
+            ("GetDeviceConfiguration", 1),
+            ("GetControlConfiguration", 2),
+        ] {
+            on(vm, e, TY, &[method], n, true, move |e, vm, a| {
+                let id = a[0].as_i32()?;
+                let input = e.input()?;
+                let Some((descriptor, _)) = input.events.legacy17.devices.get(&id) else {
+                    return Ok(Some(Value::Null));
+                };
+                if n == 1 {
+                    return e.string(vm, descriptor);
+                }
+                let index = a[1].as_i32()?;
+                let device: serde_json::Value = serde_json::from_str(descriptor)
+                    .map_err(|_| host("invalid input descriptor"))?;
+                match usize::try_from(index)
+                    .ok()
+                    .and_then(|i| device.get("controls")?.get(i))
+                {
+                    Some(c) => e.string(vm, &c.to_string()),
+                    None => Ok(Some(Value::Null)),
+                }
+            });
+        }
+        return;
+    }
     // The same owner also declares SendInput<T>(T). Preserve its real IL
     // wrapper while binding only the explicit native-pointer overload.
     let engine = e.clone();
@@ -357,29 +527,45 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             .contains_key(&a[0].as_i32()?);
         Ok(boolean(false))
     });
+}
+
+// The 5.2 and 5.3 players load the same process-global queue pointer
+// directly (343b30, 356cd0). From 5.4 the native wrapper writes it through
+// the out argument. Keep one opaque guest address per runtime domain.
+pub(super) fn install_queue(vm: &mut Runtime, e: &Shared) {
+    const QUEUE: &str = "UnityEngine.UnityEventQueueSystem";
+    let direct = e.unity_version.starts_with("5.2.") || e.unity_version.starts_with("5.3.");
+    let method = if direct {
+        "GetGlobalEventQueue"
+    } else {
+        "INTERNAL_CALL_GetGlobalEventQueue"
+    };
     on(
         vm,
         e,
-        "UnityEngine.UnityEventQueueSystem",
-        &["INTERNAL_CALL_GetGlobalEventQueue"],
-        1,
+        QUEUE,
+        &[method],
+        usize::from(!direct),
         true,
-        |e, vm, a| {
-            // Retail 660910 writes one stable pointer to the byref. It is a
-            // different queue, not the transient NotifyEvents packet slab.
-            let ptr = {
-                let mut input = e.input()?;
-                let state = &mut input.events.legacy17;
-                if let Some(addr) = state.global {
-                    addr
-                } else {
-                    let addr = vm.allocate_domain_storage(8, 8)?;
-                    state.global = Some(addr);
-                    addr
+        move |e, vm, a| {
+            let mut input = e.input()?;
+            let slot = &mut input.events.legacy17.global;
+            let addr = match *slot {
+                Some(ptr) => ptr,
+                None => {
+                    let ptr = vm.allocate_domain_storage(8, 8)?;
+                    *slot = Some(ptr);
+                    ptr
                 }
             };
-            put(vm, &a[0], Value::NativeInt(ptr as isize))?;
-            Ok(None)
+            drop(input);
+            let value = Value::NativeInt(addr as isize);
+            if direct {
+                Ok(Some(value))
+            } else {
+                put(vm, &a[0], value)?;
+                Ok(None)
+            }
         },
     );
 }
@@ -408,16 +594,43 @@ fn legacy_events_preserve_declared_byte_lengths() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires installed 2017.4.24f1 modules and fixtures/NativeEvents2017.cs"]
 fn ec2017_native_events() -> anyhow::Result<()> {
-    use crate::native::{bind, session};
     use std::{fs, path::PathBuf};
     let dir = PathBuf::from(std::env::var_os("UNITY_MODULES_2017").unwrap());
+    let probe = fs::read(std::env::var_os("UNITY_LEGACY_EVENT_PROBE").unwrap())?;
+    packed_events(&dir, "2017.4.24f1", &probe)
+}
+
+#[test]
+#[ignore = "requires packed InputModule, CoreModule, mcs and isolated UNITY_QA_STATE"]
+fn original_packed_input_module() -> anyhow::Result<()> {
+    use std::{fs, path::PathBuf, process::Command};
+    let dir = PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    let version = std::env::var("UNITY_FRAMEWORK_VERSION")?;
+    let output = PathBuf::from(std::env::var("UNITY_QA_STATE")?)
+        .join(format!("NativeEventsProbe-{}.dll", std::process::id()));
+    let status = Command::new("mcs")
+        .arg("-target:library")
+        .arg(format!("-out:{}", output.display()))
+        .arg(format!("-r:{}", dir.join("UnityEngine.CoreModule.dll").display()))
+        .arg(format!("-r:{}", dir.join("UnityEngine.InputModule.dll").display()))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/NativeEvents2017.cs"))
+        .status()?;
+    anyhow::ensure!(status.success(), "packed input fixture failed to compile");
+    let probe = fs::read(&output)?;
+    fs::remove_file(output)?;
+    packed_events(&dir, &version, &probe)
+}
+
+#[cfg(test)]
+fn packed_events(dir: &std::path::Path, version: &str, probe: &[u8]) -> anyhow::Result<()> {
+    use crate::native::{bind, session};
+    use std::fs;
     let mut vm = Runtime::with_game_config(Default::default());
     let core = vm.load_assembly(&fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
     let module = vm.load_assembly(&fs::read(dir.join("UnityEngine.InputModule.dll"))?)?;
-    let probe = vm.load_assembly(&fs::read(
-        std::env::var_os("UNITY_LEGACY_EVENT_PROBE").unwrap(),
-    )?)?;
-    let e = session::empty_engine("2017.4.24f1", [640, 480]);
+    assert!(packed_module(&vm));
+    let probe = vm.load_assembly(probe)?;
+    let e = session::empty_engine_for_target(version, [640, 480], Some(19));
     bind::install(&mut vm, &e);
     vm.invoke_static(probe, "NativeEvents2017", "Install", &[])?;
     let read = |vm: &mut Runtime, field: &str| -> anyhow::Result<i32> {
@@ -514,9 +727,9 @@ fn ec2017_native_events() -> anyhow::Result<()> {
         Some(Value::I32(0))
     );
 
-    controller(&e, "QA Legacy Pad")?;
+    super::controller(&e, &mut vm, "QA Legacy Pad")?;
     assert_eq!(read(&mut vm, "DeviceId")?, -1);
-    phase(&e, &mut vm, 4)?;
+    super::phase(&e, &mut vm, 4)?;
     assert_eq!(read(&mut vm, "LastMode")?, 5);
     assert!(read(&mut vm, "DeviceId")? > id);
     let desc = vm
@@ -534,5 +747,18 @@ fn ec2017_native_events() -> anyhow::Result<()> {
         vm.invoke_static(core, queue, "GetGlobalEventQueue", &[])?,
         Some(Value::NativeInt(global))
     );
+    Ok(())
+}
+
+#[test]
+fn five_events_use_ordinals_and_natural_alignment() -> anyhow::Result<()> {
+    let mut s = Events {
+        five: true,
+        ..Default::default()
+    };
+    s.event(0x47454e52, 15, 1.125, &[9; 16])?;
+    assert_eq!(&s.packets[..12], &[2, 0, 0, 0, 40, 0, 0, 0, 15, 0, 0, 0]);
+    assert_eq!(&s.packets[16..24], &1.125f64.to_le_bytes());
+    assert_eq!(&s.packets[24..], &[9; 16]);
     Ok(())
 }

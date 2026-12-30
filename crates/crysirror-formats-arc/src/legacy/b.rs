@@ -18,7 +18,7 @@ pub(crate) static FORMATS: &[Legacy] = &[
     },
     Legacy {
         id: "yuka-script/ykc",
-        probe: Some(|s| magic(s, 0, b"YKC001")),
+        probe: Some(|s| Ok(magic(s, 0, b"YKC001\0\0")? || magic(s, 0, b"YKC002\0\0")?)),
         open: ykc,
     },
     Legacy {
@@ -102,16 +102,16 @@ fn ypf_tables() -> [[u8; 256]; 4] {
         ]),
     ]
 }
-// YU-RIS scripts can use a different ASCII case from the packed
+// YU-RIS and Yuka scripts can use a different ASCII case from the packed
 // filenames (e.g. upper-case base names for lower-case BMP and Ogg
 // entries in 0.238). ArchiveMount tries the original spelling first.
 // Keep the directory intact and decline ambiguous alternate spellings.
-struct YpfNames {
+struct FoldedNames {
     inner: Box<dyn Archive>,
     aliases: std::collections::HashMap<String, Option<u32>>,
 }
 
-pub(super) fn ypf_names(inner: Box<dyn Archive>) -> Box<dyn Archive> {
+pub(super) fn folded_names(inner: Box<dyn Archive>) -> Box<dyn Archive> {
     let mut aliases = std::collections::HashMap::with_capacity(inner.entries().len());
     for entry in inner.entries() {
         aliases
@@ -119,10 +119,10 @@ pub(super) fn ypf_names(inner: Box<dyn Archive>) -> Box<dyn Archive> {
             .and_modify(|id| *id = None)
             .or_insert(Some(entry.id));
     }
-    Box::new(YpfNames { inner, aliases })
+    Box::new(FoldedNames { inner, aliases })
 }
 
-impl Archive for YpfNames {
+impl Archive for FoldedNames {
     fn entries(&self) -> &[ArchiveEntry] {
         self.inner.entries()
     }
@@ -376,16 +376,37 @@ fn ypf_118(s: &dyn AssetReader, cx: &DecodeContext, base: u64, count: usize) -> 
 }
 
 fn ykc(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    let h = bytes(s, 16, 8, 8)?;
-    let (at, size) = (u64::from(le32(&h, 0)?), u64::from(le32(&h, 4)?));
+    // YKC002 retains the record layout but switches filenames to UTF-8.
+    let h = bytes(s, 0, 24, 24)?;
+    let utf8 = match &h[..8] {
+        b"YKC001\0\0" => false,
+        b"YKC002\0\0" => true,
+        _ => bail!("unsupported YKC signature"),
+    };
+    let (at, size) = (u64::from(le32(&h, 16)?), u64::from(le32(&h, 20)?));
+    ensure!(at >= 24 && size % 20 == 0, "invalid YKC directory");
     limits(cx, (size / 20) as usize)?;
-    let table = index(s, cx, at, size / 20 * 20)?;
+    let table = index(s, cx, at, size)?;
+    let mut total = size;
     table
         .chunks_exact(20)
         .map(|r| {
-            let name = index(s, cx, u64::from(le32(r, 0)?), u64::from(le32(r, 4)?))?;
+            let len = u64::from(le32(r, 4)?);
+            total += len;
+            ensure!(
+                len > 0 && total <= cx.limits.max_index_size,
+                "YKC name table limit"
+            );
+            let name = index(s, cx, u64::from(le32(r, 0)?), len)?;
+            let name = zstr(&name);
+            ensure!(!name.is_empty(), "empty YKC name");
+            let path = if utf8 {
+                std::str::from_utf8(name)?.to_owned()
+            } else {
+                sjis(name)?
+            };
             Ok(Row::raw(
-                sjis(zstr(&name))?,
+                path.replace('\\', "/"),
                 u64::from(le32(r, 8)?),
                 u64::from(le32(r, 12)?),
             ))

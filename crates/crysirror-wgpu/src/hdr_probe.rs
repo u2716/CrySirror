@@ -23,7 +23,8 @@ pub(super) fn surface_channel(time: f32) -> f32 {
     *CHANNEL.get_or_init(|| match std::env::var("CRYSIRROR_HDR_PROBE_CHANNEL").as_deref() {
         Ok("albedo")=>1., Ok("sun-factors")=>2., Ok("incoming-key")=>3.,
         Ok("indirect")=>4., Ok("key-result")=>5., Ok("pre-fog")=>6.,
-        Ok("owner-fog")=>7., Ok("normal")=>8., Ok("zero")=>9., Ok("world")=>10., Ok("surface-family")=>11., Ok("draw-id")=>12., Ok("opaque-eye-depth")=>13., Ok("draw-depth-series")=>14., _=>0.,
+        Ok("owner-fog")=>7., Ok("normal")=>8., Ok("zero")=>9., Ok("world")=>10., Ok("surface-family")=>11., Ok("draw-id")=>12., Ok("opaque-eye-depth")=>13., Ok("draw-depth-series")=>14.,
+        Ok("lighting-luma")=>15., _=>0.,
     })
 }
 pub(super) fn draw_table_dir(time:f32)->Option<&'static std::path::Path>{

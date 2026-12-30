@@ -2,7 +2,7 @@
 //! The verified NoAllocHelpers CIL casts a List<T> to a private field
 //! carrier. Keep the real domain List<T> and copy only its typed contract.
 //! No changes to Unsafe.As, class identity, or unrelated element types.
-use crate::native::{Shared, bind::props::mono6, host};
+use crate::native::{Shared, host};
 use crysirror_dotnet::clr::{Runtime, TypeHandle, Value, metadata::TypeSig, runtime::MethodKey};
 
 const OWNER: &str = "UnityEngine.NoAllocHelpers";
@@ -167,25 +167,44 @@ fn matches(
 }
 
 pub(in crate::native::bind) fn install(vm: &mut Runtime, e: &Shared, elements: &[&str]) {
-    let Some((core, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(core) = super::modern_mono::core(vm, e) else {
         return;
     };
     let Some((module, id, ensure, a_hash, extract, b_hash)) = original(&e.unity_version) else {
         return;
     };
+    // Win64 6.3–6.5 relocate the three ldstr operands in EnsureListElemCount
+    // (same exception texts, different #US offsets). Keep exact CIL hashes.
+    let a_hash = match (e.build_target, e.unity_version.as_str()) {
+        (Some(19), "6000.3.30f1") => 0xa2c0d28d3e2f9dba,
+        (Some(19), "6000.4.12f1") => 0xb49eed52b4a43be4,
+        (Some(19), "6000.5.11f1") => 0xac15ba73c5531571,
+        _ => a_hash,
+    };
     let Some((asm, _)) = vm
         .assemblies()
-        .find(|(_, a)| a.name == module && a.module_version_id == id)
+        // The Win64 assemblies use the same MethodDef rows. The body hash
+        // and closed list signature below must still match on both targets.
+        .find(|(_, a)| a.name == module && (a.module_version_id == id || e.build_target == Some(19)))
     else {
         return;
     };
     for &name in elements {
+        if e.build_target == Some(19) && !matches!(name,
+            "System.Int32" | "System.UInt16" | "UnityEngine.Vector2" | "UnityEngine.Vector3"
+            | "UnityEngine.Matrix4x4" | "UnityEngine.BoneWeight"
+            | "UnityEngine.Rendering.VertexAttributeDescriptor"
+            | "UnityEngine.MeshLodRange"
+            | "UnityEngine.Vector4" | "UnityEngine.Color" | "UnityEngine.Color32")
+        {
+            continue;
+        }
         let ty = match name {
             "System.Int32" | "System.UInt16" => vm.builtin(name),
             "UnityEngine.Material"
+            | "UnityEngine.Rendering.GlobalKeyword"
             | "UnityEngine.Matrix4x4"
+            | "UnityEngine.MeshLodRange"
             | "UnityEngine.BoneWeight"
             | "UnityEngine.Vector2"
             | "UnityEngine.Vector3"

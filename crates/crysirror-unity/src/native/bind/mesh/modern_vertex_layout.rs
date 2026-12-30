@@ -20,8 +20,28 @@ const FORMAT: &str = "UnityEngine.Rendering.VertexAttributeFormat";
 const CONFIGURE: &str = "SetVertexBufferParamsFromArray_Injected";
 const CONFIGURE_TRACKED: &str = "SetVertexBufferParamsFromPtr_Injected";
 
+/// The public managed array and NativeArray overloads both supply packed
+/// 16-byte records. Verify field order before decoding either byte stream.
+pub(super) fn descriptor_shape(vm: &Runtime, asm: usize) -> bool {
+    let (Ok(module), Ok(descriptor), Ok(attr), Ok(format)) = (
+        vm.assembly(asm), vm.find_type(asm, DESC),
+        vm.find_type(asm, ATTR), vm.find_type(asm, FORMAT),
+    ) else { return false };
+    let Ok(def) = module.type_def(descriptor.token) else { return false };
+    let expected = [
+        ("<attribute>k__BackingField", TypeSig::ValueType(attr.token)),
+        ("<format>k__BackingField", TypeSig::ValueType(format.token)),
+        ("<dimension>k__BackingField", TypeSig::I4),
+        ("<stream>k__BackingField", TypeSig::I4),
+    ];
+    def.flags & 0x18 == 8 && def.fields.len() == expected.len()
+        && def.fields.iter().zip(expected).all(|(&token, (name, ty))| {
+            module.field(token).is_ok_and(|f| f.name == name && f.ty == ty && f.flags & 0x10 == 0)
+        })
+}
+
 pub(super) fn modern_target(e: &Engine) -> bool {
-    matches!(e.build_target, None | Some(24))
+    matches!(e.build_target, None | Some(19 | 24))
         && (e.unity_version.starts_with("2023.") || e.unity_version.starts_with("6000."))
 }
 
@@ -123,19 +143,7 @@ pub(super) fn reported(e: &Engine, id: i32) -> R<MeshChannelLayout> {
         MeshChannelSource::UnverifiedSerialized => Err(host(
             "original packed vertex record is unavailable after mutation",
         )),
-        MeshChannelSource::RuntimeOwned => {
-            if !data.colors.is_empty()
-                || data.uv.iter().any(|v| !v.is_empty())
-                || data.skin.is_some()
-            {
-                // The legacy high-level CPU representation no longer records
-                // the authored color/UV/skin format when no layout was set.
-                return Err(host(
-                    "vertex metadata needs an explicit layout for packed array writes",
-                ));
-            }
-            explicit(&buffers::layout(e, id)?)
-        }
+        MeshChannelSource::RuntimeOwned => explicit(&buffers::runtime_layout(e, id, &data, true)?),
     }
 }
 
@@ -186,11 +194,12 @@ fn configure_descriptors(e: &Engine, vm: &Runtime, id: i32, count: usize, payloa
 // This raw entry is installed only after the original collection allocator
 // was independently identified. A NativeArray cannot pass arbitrary memory.
 pub(super) fn install_tracked(vm: &mut Runtime, e: &Shared) {
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
+    if !descriptor_shape(vm, asm) {
+        return;
+    }
     let (Ok(owner), Ok(handle)) = (
         vm.find_type(asm, OWNER),
         vm.find_method(asm, OWNER, CONFIGURE_TRACKED, 4),
@@ -261,9 +270,7 @@ enum Query {
 }
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
-    let Some((asm, _)) = vm.assemblies().find(|(_, a)| {
-        a.name == "UnityEngine.CoreModule" && mono6::verified_linux_core(e, a.module_version_id)
-    }) else {
+    let Some(asm) = super::modern_mono::core(vm, e) else {
         return;
     };
     let (Ok(owner), Ok(desc), Ok(attr), Ok(format)) = (
@@ -294,6 +301,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     let configure = span
         .as_ref()
         .map(|(sig, _)| [TypeSig::I, TypeSig::I4, sig.clone()]);
+    let typed_layout = descriptor_shape(vm, asm);
     for (native, q) in [
         (CONFIGURE, Query::Configure),
         ("GetVertexAttributesAlloc_Injected", Query::All),
@@ -306,6 +314,9 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         ("GetVertexAttributeOffset_Injected", Query::Offset),
         ("GetVertexBufferStride_Injected", Query::Stride),
     ] {
+        if !typed_layout && matches!(q, Query::Configure | Query::All | Query::At) {
+            continue;
+        }
         let short = [TypeSig::I, TypeSig::I4];
         let attr_params = [TypeSig::I, TypeSig::ValueType(attr.token)];
         let slot = [

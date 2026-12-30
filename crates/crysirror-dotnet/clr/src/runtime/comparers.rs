@@ -379,7 +379,11 @@ impl Runtime {
         let target = self.virtual_target(CallTarget::External(std::sync::Arc::new(method)), left)?;
         let actual = self.value_type(left)?;
         if matches!(&target,CallTarget::External(e) if e.owner==TypeHandle::builtin(28)) {
-            if !actual.is_builtin() && !self.is_value_type(&actual)? {
+            // A user-declared delegate inherits MulticastDelegate equality,
+            // even though its own metadata contains no Equals override.
+            if !actual.is_builtin() && !self.is_value_type(&actual)?
+                && !matches!(self.heap.get(left.as_object()?)?, ObjectData::Delegate { .. })
+            {
                 return Ok(left == right);
             }
             return self.intrinsic_equal(left, right);
@@ -463,14 +467,10 @@ impl Runtime {
         if matches!(value, Value::Null) {
             return Ok(0);
         }
-        let ObjectData::Delegate { invocations, .. } = self.heap.get(value.as_object()?)? else {
+        let ObjectData::Delegate { ty, invocations } = self.heap.get(value.as_object()?)? else {
             return Err(invalid("comparer field is not a delegate"));
         };
-        // The numerical hash is host-specific; equal invocation lists must hash
-        // equally even when separately allocated delegate objects compare equal.
-        Ok(format!("{invocations:?}")
-            .bytes()
-            .fold(5381i32, |h, b| h.wrapping_mul(33) ^ (b as i32)))
+        Ok(builtins::delegate_hash(ty, invocations))
     }
     pub(crate) fn comparers_call(
         &mut self,

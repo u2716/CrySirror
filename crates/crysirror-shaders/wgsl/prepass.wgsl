@@ -60,13 +60,13 @@ fn fs_main(i: PreOut, @builtin(front_facing) front: bool) -> PreTargets {
         n = -n;
     }
     if material.surface.y==11.0 {
-        let tn=decode_normal(textureSample(t_normal,s_material,uv));
+        let tn=decode_normal(material_sample(2u, textureSample(t_normal,s_material,uv)));
         let mapped=layered_prepass_normal(i.world_normal,i.tangent,tn);
         n=(frame.view*vec4<f32>(mapped,0.)).xyz;
     }
     if material.surface.y==25. && material.effect_params[0].x>0. {
-        if textureSample(t_opacity,s_material,uv).g<0.5 {discard;}
-        let tn=normalize(decode_normal(textureSample(t_normal,s_material,uv)));
+        if material_sample(5u, textureSample(t_opacity,s_material,uv)).g<0.5 {discard;}
+        let tn=normalize(decode_normal(material_sample(2u, textureSample(t_normal,s_material,uv))));
         let t=i.tangent.xyz/max(length(i.tangent.xyz),1e-8);
         let b=i.bitangent/max(length(i.bitangent),1e-8);
         let mapped=t*tn.x+b*tn.y+i.world_normal/max(length(i.world_normal),1e-8)*tn.z;

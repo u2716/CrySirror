@@ -17,6 +17,33 @@ pub(crate) fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
         wgpu::Features::empty()
     }
 }
+/// Device allocations and process footprint can alias on unified-memory GPUs.
+/// Match the wall clock to an external process sample, never sum the counters.
+#[cfg(target_os = "macos")]
+pub(crate) fn residency(gpu: &Gpu, stage: &str) {
+    use objc2_metal::MTLDevice;
+    use std::time::SystemTime;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("CRYSIRROR_METAL_RESIDENCY").as_deref() == Some(std::ffi::OsStr::new("1"))
+    }) {
+        return;
+    }
+    // SAFETY: hold the wgpu guard for a read-only query on its own device.
+    // No handles escape the guard and nothing is mutated or released.
+    #[allow(unsafe_code)]
+    let Some(device) = (unsafe { gpu.device.as_hal::<wgpu::hal::api::Metal>() }) else {
+        return;
+    };
+    let allocated = device.raw_device().currentAllocatedSize();
+    let us = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_micros();
+    eprintln!("metal-residency unix_us={us} stage={stage} allocated={allocated}");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+pub(crate) fn residency(_: &Gpu, _: &str) {}
+
 struct Slot {
     query: wgpu::QuerySet,
     resolve: wgpu::Buffer,

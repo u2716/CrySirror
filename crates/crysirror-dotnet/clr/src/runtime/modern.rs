@@ -930,6 +930,11 @@ impl Runtime {
 
     pub(crate) fn modern_hash(&mut self, value: &Value, ty: &TypeHandle) -> VmResult<i32> {
         let value = self.deref(value)?;
+        if let Value::Object(object) = &value
+            && let ObjectData::Delegate { ty, invocations } = self.heap.get(*object)?
+        {
+            return Ok(builtins::delegate_hash(ty, invocations));
+        }
         if let Some(hash) = reference_tuple::hash(self, &value)? { return Ok(hash); }
         if let Some(hash) = uri::intrinsic_hash(self, &value)? { return Ok(hash); }
         if ty.is_builtin() && tuple_arity(&self.base_type_name(ty)?).is_some() {
@@ -1049,6 +1054,16 @@ impl Runtime {
                     (object.slot.wrapping_mul(0x9e37_79b9) ^ object.generation) as i32
                 }
             },
+            Value::Token(token) => {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut hasher = DefaultHasher::new();
+                match token {
+                    // As `RuntimeTypeHandle.GetHashCode`.
+                    RuntimeToken::Type(ty) => Some(ty.as_ref()).hash(&mut hasher),
+                    token => token.hash(&mut hasher),
+                }
+                hasher.finish() as i32
+            }
             _ => return Err(invalid("value has no supported hash implementation").into()),
         })
     }

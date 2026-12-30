@@ -13,6 +13,7 @@ use std::{
     thread::JoinHandle,
 };
 mod movie;
+mod output;
 pub(crate) use movie::{Movie,advance_movies};
 const M: &str = "UnityEngineInternal.Video.VideoPlaybackMgr";
 const V: &str = "UnityEngineInternal.Video.VideoPlayback";
@@ -147,7 +148,8 @@ struct Item {
     /// 2019 seek-completed callback, delivered by the next manager Update.
     seeked: Option<RootedObject>,
     linear: bool,
-    /// 2019 software audio output: sample provider and frames delivered.
+    target: Option<output::Target>,
+    /// Software audio output: sample provider and frames delivered.
     provider: Option<(i32, u64)>,
 }
 
@@ -251,6 +253,10 @@ impl Item {
             t.rewind()?;
             t.time = remain;
             t.catch_up(self.skip)?;
+            if let (Some(audio), Some((_, delivered))) = (&mut t.audio, &mut self.provider) {
+                audio.seek(0)?;
+                *delivered = 0;
+            }
         } else {
             self.play = false;
             self.finished = true;
@@ -290,12 +296,55 @@ fn callback(vm: &mut Runtime, v: &Value) -> R<Option<RootedObject>> {
 
 pub(super) fn install(vm: &mut Runtime, e: &Shared) {
     movie::install(vm,e);
-    if e.unity_version == "2019.4.9f1" {
+    // Direct icalls and later marshalling wrappers have the same public
+    // pull interface. Check both owners, the frame out-param and the decoder
+    // constructor in the module, independent of the player's operating system.
+    let modern = vm.assemblies().find_map(|(_, module)| {
+        use crysirror_dotnet::clr::metadata::TypeSig as T;
+        if module.name != "UnityEngine.VideoModule" { return None; }
+        let mgr = module.type_def(module.type_def_by_name(M)?).ok()?;
+        let player = module.type_def(module.type_def_by_name(V)?).ok()?;
+        for owner in [mgr, player] {
+            if !owner.fields.iter().filter_map(|&t| module.field(t).ok())
+                .any(|f| f.name == "m_Ptr" && f.ty == T::I && f.flags & 16 == 0)
+            {
+                return None;
+            }
+        }
+        let manager = |name: &str| mgr.methods.iter().filter_map(|&t| module.method(t).ok())
+            .find(|m| m.name == name && m.signature.has_this).map(|m| &m.signature);
+        let method = |name: &str| player.methods.iter().filter_map(|&t| module.method(t).ok())
+            .find(|m| m.name == name).map(|m| &m.signature);
+        let create = manager("CreateVideoPlayback")?;
+        let count = manager("get_videoPlaybackCount")?;
+        let texture = method("GetTexture")?;
+        if !matches!(create.params.as_slice(), [T::String, T::Class(_), T::Class(_), T::Class(_), T::Bool])
+            || create.return_type != T::Class(player.token)
+            || !count.params.is_empty() || count.return_type != T::U8
+            || !texture.has_this || texture.return_type != T::Bool
+            || !matches!(texture.params.as_slice(), [T::Class(_), T::ByRef(out)] if **out == T::I8)
+        {
+            return None;
+        }
+        Some((
+            method("GetAudioLanguageCode").is_some_and(|s| s.has_this && s.params == [T::U2] && s.return_type == T::String),
+            method("PlatformSupportsH264").is_some_and(|s| !s.has_this && s.params.is_empty() && s.return_type == T::Bool),
+            method("GetSkipOnDrop").is_some_and(|s| s.has_this && s.params.is_empty() && s.return_type == T::Bool),
+        ))
+    });
+    let (language, h264, skip_query) = modern.unwrap_or_default();
+    let pull = super::super::is_2019(&e.unity_version) || modern.is_some();
+    if pull {
         // The Windows retail player queries and activates a decoder at
         // c67a80. Query the actual decoder used in this runtime instead
         // of guessing from the host OS or from a filename.
         on(vm, e, V, &["PlatformSupportsH265"], 0, true, |_, _, _| {
             Ok(boolean(crysirror_video::isobmff::hevc_decoder_available()))
+        });
+    }
+    if h264 {
+        on(vm, e, V, &["PlatformSupportsH264"], 0, true, |_, _, _| {
+            Ok(boolean(crysirror_video::isobmff::avc_decoder_available()))
         });
     }
     let state = Arc::new(Mutex::new(Managers::default()));
@@ -307,17 +356,22 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         Ok(Some(Value::NativeInt(id)))
     });
     let s = state.clone();
-    on(vm, e, M, &["Internal_Destroy"], 1, true, move |_, _, a| {
+    on(vm, e, M, &["Internal_Destroy"], 1, true, move |e, _, a| {
         let mut m = crate::native::lock(&s, M)?;
         let owner = a[0].as_native_int()?;
         m.owners.remove(&owner);
-        m.items.retain(|_, v| v.owner != owner);
+        let ids: Vec<_> = m.items.iter().filter(|(_, item)| item.owner == owner).map(|(&id, _)| id).collect();
+        for id in ids {
+            if let Some(mut item) = m.items.remove(&id) {
+                item.release_output(e)?;
+            }
+        }
         Ok(None)
     });
-    // 2019 adds an explicit split-alpha flag to the registration that
+    // 2019.3 adds an explicit split-alpha flag to the registration that
     // creates a native decoder. The shared decoder doesn't implement Unity's
     // packed color / alpha layout; never accept true and present it as RGBA.
-    let create_arity = if e.unity_version == "2019.4.9f1" { 5 } else { 4 };
+    let create_arity = if modern.is_some() || e.unity_version.starts_with("2019.3.") || e.unity_version.starts_with("2019.4.") { 5 } else { 4 };
     let s = state.clone();
     on(
         vm,
@@ -374,6 +428,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 seeked: None,
                 linear: false,
                 provider: None,
+                target: None,
             };
             crate::native::lock(&s, M)?.items.insert(id, item);
             Ok(Some(Value::Object(obj)))
@@ -394,8 +449,8 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             if m.items.get(&id).is_none_or(|v| v.owner != owner) {
                 return Err(host("video playback owner mismatch"));
             }
-            if let Some((provider, _)) = m.items.remove(&id).and_then(|item| item.provider) {
-                crate::native::bind::audio::provider::remove(e, provider)?;
+            if let Some(mut item) = m.items.remove(&id) {
+                item.release_output(e)?;
             }
             vm.set_field(a[1].as_object()?, "m_Ptr", Value::NativeInt(0))?;
             Ok(None)
@@ -417,21 +472,24 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
                 .collect()
         };
         for id in ids {
-            let due = crate::native::lock(&s, M)?
-                .items
-                .get_mut(&id)
-                .map(|v| v.due_audio())
-                .transpose()
-                .map_err(|err| host(err.to_string()))?
-                .flatten();
+            let (event, due) = {
+                let mut m = crate::native::lock(&s, M)?;
+                let Some(item) = m.items.get_mut(&id) else { continue };
+                let event = item.update(now);
+                item.prepare_output(e)?;
+                let due = item.due_audio().map_err(|err| host(err.to_string()))?;
+                (event, due)
+            };
             if let Some((provider, frames)) = due {
                 crate::native::bind::audio::provider::video_frames(e, vm, provider, &frames)?;
             }
-            let event = crate::native::lock(&s, M)?
-                .items
-                .get_mut(&id)
-                .and_then(|v| v.update(now));
+            // A provider callback can dispose the player or the whole manager.
             if let Some((cb, msg)) = event {
+                // Drop the manager guard before invoking the guest. A callback
+                // may synchronously pause, seek or release the same player.
+                if !crate::native::lock(&s, M)?.items.contains_key(&id) {
+                    continue;
+                }
                 let arg = if let Some(msg) = msg {
                     e.string(vm, &msg)?
                 } else {
@@ -442,7 +500,7 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
         }
         Ok(None)
     });
-    if e.unity_version == "2019.4.9f1" {
+    if pull {
         let s = state.clone();
         on(vm, e, M, &["get_videoPlaybackCount"], 0, false, move |_, vm, a| {
             let owner = handle(vm, &a[0])?;
@@ -452,7 +510,29 @@ pub(super) fn install(vm: &mut Runtime, e: &Shared) {
             }
             Ok(Some(Value::I64(m.items.values().filter(|item| item.owner == owner).count() as i64)))
         });
-        for (name, arity) in [("SetSkipOnDrop", 1), ("GetTexture", 2), ("GetFrameCount", 0), ("SetAdjustToLinearSpace", 1), ("SeekToFrame", 2), ("SeekToTime", 2), ("GetAudioTrackCount", 0), ("GetAudioChannelCount", 1), ("GetAudioSampleRate", 1), ("SetAudioTarget", 4), ("GetAudioSampleProviderId", 1)] {
+        for (name, arity) in [
+            ("SetSkipOnDrop", 1),
+            ("GetTexture", 2),
+            ("GetFrameCount", 0),
+            ("SetAdjustToLinearSpace", 1),
+            ("SeekToFrame", 2),
+            ("SeekToTime", 2),
+            ("GetAudioTrackCount", 0),
+            ("GetAudioChannelCount", 1),
+            ("GetAudioSampleRate", 1),
+            ("SetAudioTarget", 4),
+            ("GetAudioSampleProviderId", 1),
+            ("GetAudioLanguageCode", 1),
+            ("GetSkipOnDrop", 0),
+        ] {
+            if (name == "GetAudioLanguageCode" && !language)
+                || (name == "GetSkipOnDrop" && !skip_query)
+            {
+                continue;
+            }
+            if name == "SetAdjustToLinearSpace" && e.unity_version.starts_with("2019.1.") {
+                continue;
+            }
             let s = state.clone();
             on(vm, e, V, &[name], arity, false, move |e, vm, a| {
                 let id = handle(vm, &a[0])?;
@@ -521,10 +601,9 @@ fn dispatch(
             if i.status != 0 {
                 return Err(host("failed video stream"));
             }
-            if i.finished
-                && let Some(t) = &mut i.track
-            {
-                t.rewind().map_err(|e| host(e.to_string()))?;
+            if i.finished {
+                i.seek(0., true).map_err(|err| host(err.to_string()))?;
+                i.flush_output(e)?;
             }
             if !i.play {
                 i.last = e.clock()?.unscaled_time;
@@ -538,9 +617,11 @@ fn dispatch(
             None
         }
         "StopPlayback" => {
-            if let Some(t) = &mut i.track {
-                t.rewind().map_err(|e| host(e.to_string()))?;
+            if i.track.is_some() {
+                i.seek(0., true).map_err(|err| host(err.to_string()))?;
+                i.flush_output(e)?;
             }
+            i.seeked = None;
             i.finished = false;
             i.play = false;
             i.event = false;
@@ -574,6 +655,9 @@ fn dispatch(
             if !v.is_finite() || v < 0. {
                 return Err(host("invalid forward playback speed"));
             }
+            if let Some((id, _)) = i.provider {
+                crate::native::bind::audio::provider::set_speed(e, id, v)?;
+            }
             i.speed = v;
             None
         }
@@ -582,13 +666,12 @@ fn dispatch(
             i.looping = bool_arg(&a[1])?;
             None
         }
+        "GetSkipOnDrop" => boolean(i.skip),
         "SetSkipOnDrop" => {
             i.skip = bool_arg(&a[1])?;
             None
         }
         "GetFrameCount" => Some(Value::I64(t.and_then(|t| t.count).unwrap_or_default() as i64)),
-        // Frames are uploaded as decoded; the flag is the consumer's
-        // color-space request and is retained.
         "SetAdjustToLinearSpace" => {
             i.linear = bool_arg(&a[1])?;
             None
@@ -600,26 +683,14 @@ fn dispatch(
             Some(Value::I32(audio.map_or(0, |s| if name == "GetAudioSampleRate" { s.sample_rate() as i32 } else { i32::from(s.channel_count().unwrap_or(2)) })))
         }
         "GetAudioSampleProviderId" => Some(Value::I32(i.provider.filter(|_| a[1].as_i32() == Ok(0)).map_or(0, |(p, _)| p))),
+        "GetAudioLanguageCode" => {
+            let track = a[1].as_i32()?;
+            let language = t.and_then(|t| t.audio.as_ref()).filter(|_| track == 0)
+                .and_then(|audio| audio.language());
+            return e.string(vm, language.unwrap_or_default());
+        }
         "SetAudioTarget" => {
-            let (track, enabled, software) = (a[1].as_i32()?, bool_arg(&a[2])?, bool_arg(&a[3])?);
-            if track != 0 {
-                return Ok(None);
-            }
-            if enabled && !software {
-                return Err(host("legacy VideoPlayback AudioSource output is not supported"));
-            }
-            if let Some((p, _)) = i.provider.take() {
-                crate::native::bind::audio::provider::remove(e, p)?;
-            }
-            if enabled && let Some(audio) = i.track.as_mut().and_then(|t| t.audio.as_mut()) {
-                let channels = audio.channel_count().unwrap_or(2).clamp(1, 2) as usize;
-                let provider = crate::native::bind::audio::provider::create(e, channels, audio.sample_rate())?;
-                let time = i.track.as_ref().map_or(0., |t| t.time);
-                let audio = i.track.as_mut().and_then(|t| t.audio.as_mut()).expect("audio track");
-                let at = (time / 1000. * f64::from(audio.sample_rate())) as u64;
-                audio.seek(at).map_err(|err| host(err.to_string()))?;
-                i.provider = Some((provider, at));
-            }
+            i.set_target(e, a)?;
             None
         }
         "SeekToFrame" | "SeekToTime" => {
@@ -628,9 +699,10 @@ fn dispatch(
                 _ => 1000. * match a[1] { Value::F64(v) => v, ref v => f64::from(f32_arg(v)?) },
             };
             i.seek(target, name == "SeekToFrame").map_err(|err| host(err.to_string()))?;
-            if !a[2].is_null() {
-                i.seeked = Some(vm.root(a[2].as_object()?)?);
-            }
+            i.flush_output(e)?;
+            i.last = e.clock()?.unscaled_time;
+            i.event = false;
+            i.seeked = callback(vm, &a[2])?;
             None
         }
         "GetImage" | "GetTexture" => {
@@ -658,13 +730,25 @@ fn dispatch(
             }
             put(vm, dst_frame, Value::I64(t.index as i64))?;
             let mut g = e.gfx()?;
+            g.texture_updated(id);
             let revision = g.revision();
             g.textures.insert(
                 id,
                 Pixels {
                     width: t.frame.width,
                     height: t.frame.height,
-                    rgba: Arc::from(t.frame.rgba.as_slice()),
+                    rgba: if i.linear {
+                        // Keep the decoder frame intact for seeks and repeated reads.
+                        let mut pixels: Arc<[u8]> = Arc::from(t.frame.rgba.as_slice());
+                        for pixel in Arc::make_mut(&mut pixels).chunks_exact_mut(4) {
+                            for c in &mut pixel[..3] {
+                                *c = (crate::particles::srgb_to_linear(*c as f32 / 255.) * 255.).round() as u8;
+                            }
+                        }
+                        pixels
+                    } else {
+                        Arc::from(t.frame.rgba.as_slice())
+                    },
                     revision,
                 },
             );
@@ -837,15 +921,69 @@ mod tests {
 #[test]
 #[ignore = "installed KKS 2019.4.9f1 assemblies and a synthetic five-frame VP8 stream"]
 fn installed_kks_2019_pull_video_keeps_texture_frame_and_owner() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_MODULES_2019")?);
+    pull_probe(&dir, &std::env::var("UNITY_TEST_VERSION").unwrap_or_else(|_| "2019.4.9f1".into()), false)
+}
+
+// Synthetic media only. Set UNITY_FRAMEWORK_DIR / UNITY_FRAMEWORK_VERSION
+// to an original Linux Mono Managed directory and its exact player version.
+// export UNITY_VP8_PROBE="$PWD/target/frames.webm"
+// ffmpeg -v error -nostdin -f lavfi -i 'testsrc2=size=64x64:duration=1:rate=5' \
+//   -f lavfi -i 'aevalsrc=0.25*sgn(sin(2*PI*331*t))|0:s=48000:d=1' \
+//   -metadata:s:a:0 language=jpn -c:v libvpx -threads 1 -c:a vorbis \
+//   -strict experimental -f webm -n "$UNITY_VP8_PROBE"
+#[test]
+#[ignore = "original Linux Mono Core/Audio/Video modules and a synthetic 5fps VP8/stereo Vorbis webm (jpn)"]
+fn original_linux_pull_video_textures_audio_and_lifetime() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    pull_probe(&dir, &std::env::var("UNITY_FRAMEWORK_VERSION")?, true)
+}
+
+#[test]
+#[ignore = "installed standalone Mono Video/Audio modules and synthetic stereo VP8"]
+fn original_windows_pull_video_textures_audio_and_lifetime() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("UNITY_FRAMEWORK_DIR")?);
+    pull_probe_on(&dir, &std::env::var("UNITY_FRAMEWORK_VERSION")?, Some(19))
+}
+
+#[cfg(test)]
+fn pull_probe(dir: &std::path::Path, version: &str, linux: bool) -> anyhow::Result<()> {
+    pull_probe_on(dir, version, linux.then_some(24))
+}
+
+#[cfg(test)]
+fn pull_probe_on(dir: &std::path::Path, version: &str, target: Option<i32>) -> anyhow::Result<()> {
+    let stereo = target.is_some();
     use crysirror_dotnet::clr::value::ManagedByRef;
     use std::time::{Duration, Instant};
-    let dir = std::path::PathBuf::from(std::env::var_os("UNITY_MODULES_2019").unwrap());
     let mut vm = Runtime::with_game_config(Default::default());
-    vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
+    if !stereo {
+        vm.load_assembly(&std::fs::read(dir.join("mscorlib.dll"))?)?;
+    }
     vm.load_assembly(&std::fs::read(dir.join("UnityEngine.CoreModule.dll"))?)?;
+    if stereo {
+        for module in ["ManagedKernelModule", "ScriptingModule", "AudioModule"] {
+            let file = dir.join(format!("UnityEngine.{module}.dll"));
+            if file.exists() {vm.load_assembly(&std::fs::read(file)?)?;}
+        }
+    }
     let video = vm.load_assembly(&std::fs::read(dir.join("UnityEngine.VideoModule.dll"))?)?;
-    let mut e = crate::native::session::empty_engine("2019.4.9f1", [640, 480]);
+    let mut e = if stereo {
+        crate::native::session::empty_engine_for_target(version, [640,480], target)
+    } else {
+        crate::native::session::empty_engine(version, [640, 480])
+    };
     let bytes = std::fs::read(std::env::var_os("UNITY_VP8_PROBE").unwrap())?;
+    if stereo {
+        // Report the actual demux/codec failure for the known stereo fixture.
+        // Video-only media are valid for the production pull player.
+        let audio = crysirror_audio::decoder::open_reader(
+            Box::new(Cursor::new(bytes.clone())),
+            Some("webm"),
+        )?;
+        assert_eq!(audio.channel_count(), Some(2));
+        assert_eq!(audio.sample_rate(), 48000);
+    }
     let mut decoder = crysirror_video::open(bytes.clone())?;
     let golden = (0..5).map(|_| decoder.next_frame().unwrap().unwrap().rgba).collect::<Vec<_>>();
     assert_ne!(golden[0], golden[1]);
@@ -867,16 +1005,35 @@ fn installed_kks_2019_pull_video_keeps_texture_frame_and_owner() -> anyhow::Resu
     call(&mut vm, M, &Value::Object(other), ".ctor", &[])?;
     assert_eq!(mgr(&mut vm, "get_videoPlaybackCount", &[])?, Value::I64(0));
     let url = e.string(&mut vm, "C:/game/frames.webm")?.unwrap();
+    let _url = vm.root(url.as_object()?)?;
     let mut args = [url, Value::Null, Value::Null, Value::Null, Value::I32(1)];
-    let err = mgr(&mut vm, "CreateVideoPlayback", &args).unwrap_err().to_string();
-    assert!(err.contains("split-alpha VideoPlayback"), "{err}");
-    assert_eq!(mgr(&mut vm, "get_videoPlaybackCount", &[])?, Value::I64(0));
-    args[4] = Value::I32(0);
-    let player = mgr(&mut vm, "CreateVideoPlayback", &args)?;
+    let player = if e.unity_version.starts_with("2019.1.") || e.unity_version.starts_with("2019.2.") {
+        mgr(&mut vm, "CreateVideoPlayback", &args[..4])?
+    } else {
+        let err = mgr(&mut vm, "CreateVideoPlayback", &args).unwrap_err().to_string();
+        assert!(err.contains("split-alpha VideoPlayback"), "{err}");
+        assert_eq!(mgr(&mut vm, "get_videoPlaybackCount", &[])?, Value::I64(0));
+        args[4] = Value::I32(0);
+        mgr(&mut vm, "CreateVideoPlayback", &args)?
+    };
     let _player = vm.root(player.as_object()?)?;
+    if stereo {
+        assert!(call(&mut vm, M, &Value::Object(other), "ReleaseVideoPlayback", std::slice::from_ref(&player)).is_err());
+        let h265 = vm.invoke_static(video, V, "PlatformSupportsH265", &[])?.unwrap();
+        assert_eq!(bool_arg(&h265)?, crysirror_video::isobmff::hevc_decoder_available());
+        if e.since(6000, 3) {
+            let h264 = vm.invoke_static(video, V, "PlatformSupportsH264", &[])?.unwrap();
+            assert_eq!(bool_arg(&h264)?, crysirror_video::isobmff::avc_decoder_available());
+        }
+    }
     assert_eq!(mgr(&mut vm, "get_videoPlaybackCount", &[])?, Value::I64(1));
     assert_eq!(call(&mut vm, M, &Value::Object(other), "get_videoPlaybackCount", &[])?, Value::I64(0));
     let run = |vm: &mut Runtime, method: &str, args: &[Value]| call(vm, V, &player, method, args);
+    if stereo {
+        // Configure speed and the software target while open is still pending.
+        run(&mut vm, "SetPlaybackSpeed", &[Value::F32(1.5)])?;
+        run(&mut vm, "SetAudioTarget", &[Value::I32(0), Value::I32(1), Value::I32(1), Value::Null])?;
+    }
     let started = Instant::now();
     loop {
         mgr(&mut vm, "Update", &[])?;
@@ -902,11 +1059,92 @@ fn installed_kks_2019_pull_video_keeps_texture_frame_and_owner() -> anyhow::Resu
         }
         Ok(())
     };
+    if stereo {
+        use crate::native::bind::audio::provider;
+        assert_eq!(run(&mut vm, "GetAudioTrackCount", &[])?, Value::I32(1));
+        assert_eq!(
+            run(&mut vm, "GetAudioChannelCount", &[Value::I32(0)])?,
+            Value::I32(2)
+        );
+        assert_eq!(
+            run(&mut vm, "GetAudioSampleRate", &[Value::I32(0)])?,
+            Value::I32(48000)
+        );
+        if vm.find_method(video, V, "GetAudioLanguageCode", 1).is_ok() {
+            let code = run(&mut vm, "GetAudioLanguageCode", &[Value::I32(0)])?;
+            assert_eq!(text(&vm, &code)?, "jpn");
+        }
+        let p = run(&mut vm, "GetAudioSampleProviderId", &[Value::I32(0)])?.as_i32()?;
+        assert_eq!(provider::format(&e, p)?, Some((2, 48000)));
+        assert!(!e.audio()?.provider_sources.contains_key(&p));
+        let ext = "UnityEngine.Experimental.Audio.AudioSampleProviderExtensionsInternal";
+        // Some player versions predate the provider speed getter.
+        let speed = vm.assemblies().find_map(|(id, _)| vm.find_method(id, ext, "InternalGetAudioSampleProviderSpeed", 1).ok());
+        if let Some(m) = &speed {
+            assert_eq!(vm.invoke(m.clone(), &[Value::I32(p)])?, Some(Value::F32(1.5)));
+        }
+        run(&mut vm, "SetPlaybackSpeed", &[Value::F32(1.)])?;
+        if let Some(m) = speed {
+            assert_eq!(vm.invoke(m, &[Value::I32(p)])?, Some(Value::F32(1.)));
+        }
+        assert_eq!(provider::take_samples(&e, p, 64)?, Some(vec![]));
+        run(&mut vm, "StartPlayback", &[])?;
+        e.clock.lock().unwrap().unscaled_time = 0.05;
+        mgr(&mut vm, "Update", &[])?;
+        let frames = provider::take_samples(&e, p, 4096)?.unwrap();
+        assert_eq!(frames.len(), 4096);
+        assert!(frames.iter().step_by(2).any(|v| v.abs() > 0.05));
+        assert!(frames.iter().skip(1).step_by(2).all(|v| v.abs() < 0.02));
+        // Jump past the initial audio block. A WebM duration is measured
+        // in container ticks and must not truncate this 9600-sample seek.
+        run(&mut vm, "SeekToFrame", &[Value::I64(1), Value::Null])?;
+        assert_eq!(provider::take_samples(&e, p, 64)?, Some(vec![]));
+        e.clock.lock().unwrap().unscaled_time += 0.05;
+        mgr(&mut vm, "Update", &[])?;
+        let sought = provider::take_samples(&e, p, 1024)?.unwrap();
+        assert_eq!(sought.len(), 1024);
+        assert!(sought.iter().step_by(2).any(|v| v.abs() > 0.05));
+        assert!(sought.iter().skip(1).step_by(2).all(|v| v.abs() < 0.02));
+        // A real CLR delegate targets the same player's PausePlayback.
+        // Completion must run from Update, once only, without a manager lock.
+        use crysirror_dotnet::clr::value::{DelegateTarget, ObjectData};
+        let ty = vm.find_type(video, "UnityEngineInternal.Video.VideoPlayback+Callback")?;
+        let method = vm.find_method(video, V, "PausePlayback", 0)?;
+        let callback = vm.heap.allocate(ObjectData::Delegate {
+            ty,
+            invocations: vec![DelegateTarget {
+                method,
+                target: player.clone(),
+            }],
+        })?;
+        run(
+            &mut vm,
+            "SeekToFrame",
+            &[Value::I64(0), Value::Object(callback)],
+        )?;
+        assert_eq!(provider::take_samples(&e, p, 64)?, Some(vec![]));
+        assert_eq!(run(&mut vm, "IsPlaying", &[])?, Value::I32(1));
+        mgr(&mut vm, "Update", &[])?;
+        assert_eq!(run(&mut vm, "IsPlaying", &[])?, Value::I32(0));
+        run(&mut vm, "StartPlayback", &[])?;
+        mgr(&mut vm, "Update", &[])?;
+        assert_eq!(run(&mut vm, "IsPlaying", &[])?, Value::I32(1));
+        run(
+            &mut vm,
+            "SetAudioTarget",
+            &[Value::I32(0), Value::I32(0), Value::I32(1), Value::Null],
+        )?;
+        assert!(provider::format(&e, p)?.is_none());
+        run(&mut vm, "StopPlayback", &[])?;
+    }
     run(&mut vm, "SetSkipOnDrop", &[Value::I32(0)])?;
+    if stereo && e.since(6000,3) {
+        assert_eq!(run(&mut vm,"GetSkipOnDrop",&[])?,Value::I32(0));
+    }
     get(&mut vm, Some(0))?;
     get(&mut vm, None)?;
     run(&mut vm, "StartPlayback", &[])?;
-    e.clock.lock().unwrap().unscaled_time = 0.65;
+    e.clock.lock().unwrap().unscaled_time += 0.65;
     mgr(&mut vm, "Update", &[])?;
     get(&mut vm, Some(1))?;
     get(&mut vm, Some(2))?;
@@ -921,9 +1159,132 @@ fn installed_kks_2019_pull_video_keeps_texture_frame_and_owner() -> anyhow::Resu
     get(&mut vm, None)?;
     run(&mut vm, "SeekToTime", &[Value::F64(0.65), Value::Null])?;
     get(&mut vm, Some(3))?;
-    run(&mut vm, "SetAdjustToLinearSpace", &[Value::I32(1)])?;
-    mgr(&mut vm, "ReleaseVideoPlayback", std::slice::from_ref(&player))?;
+    if !e.unity_version.starts_with("2019.1.") {
+        run(&mut vm, "SetAdjustToLinearSpace", &[Value::I32(1)])?;
+        run(&mut vm, "SeekToFrame", &[Value::I64(1), Value::Null])?;
+        let dst = Value::ByRef(ManagedByRef::ArrayElement { array, index: 0 });
+        assert_eq!(run(&mut vm, "GetTexture", &[Value::Object(texture), dst])?, Value::I32(1));
+        let pixels = e.gfx()?.textures[&id].rgba.clone();
+        assert_ne!(*pixels, golden[1]);
+        for (raw, linear) in golden[1].chunks_exact(4).zip(pixels.chunks_exact(4)) {
+            assert_eq!(raw[3], linear[3]);
+            assert!(linear[..3].iter().zip(raw).all(|(x, y)| x <= y));
+        }
+        run(&mut vm, "SetAdjustToLinearSpace", &[Value::I32(0)])?;
+        run(&mut vm, "SeekToFrame", &[Value::I64(0), Value::Null])?;
+        get(&mut vm, Some(0))?;
+    }
+    if stereo {
+        // Run a second stream under a distinct owner. Its no-argument
+        // callbacks pause the first stream. Neither completion may be
+        // delivered from the open thread or a different manager's Update.
+        use crysirror_dotnet::clr::value::{DelegateTarget, ObjectData};
+        let ty = vm.find_type(video, "UnityEngineInternal.Video.VideoPlaybackMgr+Callback")?;
+        let method = vm.find_method(video, V, "PausePlayback", 0)?;
+        let pause = vm.heap.allocate(ObjectData::Delegate {
+            ty,
+            invocations: vec![DelegateTarget {
+                method,
+                target: player.clone(),
+            }],
+        })?;
+        let sibling = |vm: &mut Runtime, key: &str, a: &[Value]| {
+            call(vm, M, &Value::Object(other), key, a)
+        };
+        let mut params = args.clone();
+        params[2] = Value::Object(pause);
+        params[3] = Value::Object(pause);
+        run(&mut vm, "StartPlayback", &[])?;
+        let peer = sibling(&mut vm, "CreateVideoPlayback", &params)?;
+        let _peer = vm.root(peer.as_object()?)?;
+        mgr(&mut vm, "Update", &[])?;
+        assert_eq!(run(&mut vm, "IsPlaying", &[])?, Value::I32(1));
+        let started = Instant::now();
+        while call(&mut vm, V, &peer, "IsReady", &[])?.as_i32()? == 0 {
+            sibling(&mut vm, "Update", &[])?;
+            assert!(started.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(run(&mut vm, "IsPlaying", &[])?, Value::I32(0));
+        run(&mut vm, "StartPlayback", &[])?;
+        call(&mut vm, V, &peer, "StartPlayback", &[])?;
+        sibling(&mut vm, "Update", &[])?;
+        assert_eq!(run(&mut vm, "IsPlaying", &[])?, Value::I32(1));
+        e.clock.lock().unwrap().unscaled_time += 1.2;
+        sibling(&mut vm, "Update", &[])?;
+        assert_eq!(run(&mut vm, "IsPlaying", &[])?, Value::I32(0));
+        run(&mut vm, "StartPlayback", &[])?;
+        sibling(&mut vm, "Update", &[])?;
+        assert_eq!(run(&mut vm, "IsPlaying", &[])?, Value::I32(1));
+        sibling(&mut vm, "ReleaseVideoPlayback", &[peer])?;
+    }
+    let source_provider = if stereo {
+        use crate::native::bind::core;
+        let scene = e.world()?.new_scene("Audio", "Audio.unity", 0);
+        e.world()?.active_scene = scene;
+        let go = core::create_game_object(&e, &mut vm, None, "speaker", false)?;
+        let ty = e.managed_type(&vm, "UnityEngine.AudioSource")?;
+        let source = core::add_component(&e, &mut vm, go, &ty)?;
+        let obj = e.world()?.wrapper(source)?;
+        run(
+            &mut vm,
+            "SetAudioTarget",
+            &[Value::I32(0), Value::I32(1), Value::I32(0), obj],
+        )?;
+        let p = run(&mut vm, "GetAudioSampleProviderId", &[Value::I32(0)])?.as_i32()?;
+        assert_eq!(e.audio()?.provider_sources.get(&p), Some(&Some(source)));
+        Some(p)
+    } else {
+        None
+    };
+    mgr(
+        &mut vm,
+        "ReleaseVideoPlayback",
+        std::slice::from_ref(&player),
+    )?;
+    if let Some(p) = source_provider {
+        assert!(crate::native::bind::audio::provider::format(&e, p)?.is_none());
+        assert!(!e.audio()?.provider_sources.contains_key(&p));
+        assert!(run(&mut vm, "IsReady", &[]).is_err());
+    }
     assert_eq!(mgr(&mut vm, "get_videoPlaybackCount", &[])?, Value::I64(0));
+    if stereo {
+        // Dispose with a live stream, without an explicit Release first.
+        let live = mgr(&mut vm, "CreateVideoPlayback", &args)?;
+        let _live = vm.root(live.as_object()?)?;
+        let until = Instant::now();
+        while call(&mut vm, V, &live, "IsReady", &[])?.as_i32()? == 0 {
+            mgr(&mut vm, "Update", &[])?;
+            assert!(until.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        call(
+            &mut vm,
+            V,
+            &live,
+            "SetAudioTarget",
+            &[Value::I32(0), Value::I32(1), Value::I32(0), Value::Null],
+        )?;
+        let live_id = call(
+            &mut vm,
+            V,
+            &live,
+            "GetAudioSampleProviderId",
+            &[Value::I32(0)],
+        )?
+        .as_i32()?;
+        assert!(live_id > 0);
+        assert_eq!(e.audio()?.provider_sources.get(&live_id), Some(&None));
+        call(&mut vm, V, &live, "StartPlayback", &[])?;
+        e.clock.lock().unwrap().unscaled_time += 0.05;
+        mgr(&mut vm, "Update", &[])?;
+        let pcm = crate::native::bind::audio::provider::take_samples(&e, live_id, 4096)?.unwrap();
+        assert!(pcm.iter().step_by(2).any(|s| s.abs() > 0.05));
+        mgr(&mut vm, "Dispose", &[])?;
+        assert!(!e.audio()?.provider_sources.contains_key(&live_id));
+        assert!(crate::native::bind::audio::provider::format(&e, live_id)?.is_none());
+        assert!(call(&mut vm, V, &live, "StartPlayback", &[]).is_err());
+    }
     mgr(&mut vm, "Dispose", &[])?;
     call(&mut vm, M, &Value::Object(other), "Dispose", &[])?;
     Ok(())

@@ -415,7 +415,7 @@ fn leaf_g(d: &[u8]) -> Result<Vec<u8>> {
         }
         page[..4].copy_from_slice(b"OggS");
         page[22..26].fill(0);
-        // arc_unpacker stores IEEE CRC32 in big-endian order for this wrapper.
+        // This wrapper stores IEEE CRC32 in big-endian order.
         let mut crc = flate2::Crc::new();
         crc.update(&page);
         page[22..26].copy_from_slice(&crc.sum().to_be_bytes());

@@ -17,6 +17,7 @@ impl Presenter {
         host: &mut SharedHost,
         canvas: [u32; 2],
         surface: [u32; 2],
+        top: u32,
     ) -> anyhow::Result<()> {
         if let Some((client, open, issued)) = host.text_input.take_ime_presentation() {
             let other_editor=host.engine.ui.focused_text_field() && host.engine.ui.focus.is_some_and(|widget| widget.owner!=client.0);
@@ -42,7 +43,8 @@ impl Presenter {
             .presentation_scale
             .map(|(_, mode)| mode)
             .unwrap_or_default();
-        let vp = Viewport::with_mode(canvas, surface, mode);
+        let mut vp = Viewport::with_mode(canvas, surface, mode);
+        vp.y += top as f32;
         let key = (
             info.handle,
             info.revision,
