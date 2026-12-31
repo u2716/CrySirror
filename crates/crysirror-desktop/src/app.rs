@@ -2,6 +2,8 @@
 #[cfg(feature = "embedded-host")]
 pub mod embedded;
 mod frame_clock;
+mod foreground;
+mod contacts;
 mod panel_window;
 use crate::native_menu::HostCommand;
 use frame_clock::FrameClock;
@@ -287,6 +289,7 @@ pub struct App {
     ctrl_sides: u8,
     /// Held keys outside the buttons mask (`InputSourcesFrame::extended_keys`).
     extended_keys: u64,
+    contacts: contacts::Contacts,
     focused: bool,
     ime_composing: bool,
     text_input: crate::text_input::Presenter,
@@ -521,6 +524,7 @@ impl App {
             input: InputFrame::default(),
             ctrl_sides: 0,
             extended_keys: 0,
+            contacts: Default::default(),
             focused: true,
             ime_composing: false,
             text_input: Default::default(),
@@ -687,6 +691,7 @@ impl App {
         self.core.rt().host.window_minimized=window.is_minimized();
         self.core.rt().host.window_maximized = Some(window.is_maximized());
         self.core.rt().host.window_fullscreen=Some(window_is_fullscreen(&window));
+        self.core.rt().host.window_dpi=Some([(window.scale_factor()*96.).round().max(1.) as u32;2]);
         self.core.rt().host.window_geometry=Some(crysirror_core::service::WindowGeometry{
             inner_size:[window.inner_size().width,window.inner_size().height],
             outer_size:[window.outer_size().width,window.outer_size().height],
@@ -701,7 +706,7 @@ impl App {
             if w > 0 && h > 0 {
                 self.core.rt().host.display = Some(crysirror_core::service::DisplayInfo {
                     screen: [w, h],
-                    work: [0, 0, w as i32, h as i32],
+                    work: [monitor.position().x, monitor.position().y, w as i32, h as i32],
                 });
             }
         }
@@ -1033,6 +1038,10 @@ impl App {
             if let Some(gamepad)=&self.gamepad{sources.controller_backend=gamepad.ready;sources.controllers=if self.focused {gamepad.controller_samples()} else {vec![]};}
             #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
             if self.settings.model.visible { sources.keyboard_pointer=InputFrame::default();sources.extended_keys=0;sources.controllers.clear();frame_input=InputFrame::default(); }
+            if !self.focused { self.contacts.clear(); }
+            #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
+            if self.settings.model.visible { self.contacts.clear(); }
+            sources.touches = self.contacts.sample();
             if let Some(replay)=self.options.window_track.as_ref(){
                 // Replay at simulation boundaries. Presentation and GPU-readiness
                 // polls may occur more often; none may advance the track.
@@ -1040,6 +1049,8 @@ impl App {
                 sources=replay.sources_at(self.replay_tick,frame_input);
             }
             self.core.rt().host.publish_input_sources(sources)?;
+            use crysirror_core::service::extended_keys as wheel;
+            self.extended_keys &= !(wheel::WHEEL_LEFT | wheel::WHEEL_RIGHT);
             self.core.rt().host.presentation_clock_ms = presentation_ms;
             // A monitor-sized native game can start its normal script
             // cadence as soon as its real window exists, even when AppKit
@@ -1067,6 +1078,7 @@ impl App {
         self.core.rt().host.window_minimized=w.window.is_minimized();
         self.core.rt().host.window_maximized = Some(w.window.is_maximized());
         self.core.rt().host.window_fullscreen=Some(window_is_fullscreen(&w.window));
+        self.core.rt().host.window_dpi=Some([(w.window.scale_factor()*96.).round().max(1.) as u32;2]);
         self.core.rt().host.window_geometry=Some(crysirror_core::service::WindowGeometry{
             inner_size:w.game_size(),
             outer_size:[w.window.outer_size().width,w.window.outer_size().height],
@@ -1177,6 +1189,9 @@ impl App {
         }
         if let Some((_,visible))=self.core.rt().host.engine.ui.window_requests.visible.take(){w.window.set_visible(visible);}
         if let Some((_,minimized))=self.core.rt().host.engine.ui.window_requests.minimized.take(){w.window.set_minimized(minimized);}
+        if let Some((_, activate)) = self.core.rt().host.engine.ui.window_requests.foreground.take() {
+            foreground::request(&w.window, activate);
+        }
         if self.core.rt().host.engine.ui.window_requests.drag.take().is_some(){
             w.window.drag_window().context("native window drag request")?;
         }
@@ -1324,6 +1339,7 @@ impl App {
         let rt = self.core.rt();
         let render_span = profiler.span(profiler.frame(), "desktop.render");
         w.renderer.set_presentation_scale(scale);
+        w.renderer.set_presentation_background(rt.host.presentation_background())?;
         w.renderer.set_scene3d(snapshot.simple.as_ref())?;
         w.renderer.set_pbr_scene(snapshot.pbr.clone())?;
         w.renderer.set_engine_frame(snapshot.layers.clone())?;
@@ -1398,6 +1414,16 @@ impl App {
         if self.error.is_some() {
             el.exit();
             return Ok(());
+        }
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. })
+            && let Some(monitor)=self.window.as_ref().and_then(|w| w.window.current_monitor()) {
+            let pos=monitor.position();
+            let size=monitor.size();
+            if size.width>0 && size.height>0 {
+                self.core.rt().host.display=Some(crysirror_core::service::DisplayInfo{
+                    screen:[size.width,size.height],work:[pos.x,pos.y,size.width as i32,size.height as i32],
+                });
+            }
         }
         if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
             | WindowEvent::Occluded(false) | WindowEvent::Focused(true))
@@ -1475,6 +1501,7 @@ impl App {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                if !focused { self.contacts.clear(); }
                 #[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]
                 if !self.settings.model.visible { self.settings.model.reset_controls(); }
                 self.core.rt().host.text_input.focus(focused);
@@ -1659,10 +1686,14 @@ impl App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.focused {
-                    let y = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y as f64,
-                        MouseScrollDelta::PixelDelta(p) => p.y,
+                    use crysirror_core::service::extended_keys as wheel;
+                    let (x, y) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (x as f64, y as f64),
+                        MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                     };
+                    if x != 0.0 {
+                        self.extended_keys |= if x > 0.0 { wheel::WHEEL_RIGHT } else { wheel::WHEEL_LEFT };
+                    }
                     if y != 0.0 {
                         self.input.buttons_pressed |= if y > 0.0 {
                             buttons::WHEEL_UP
@@ -1681,6 +1712,15 @@ impl App {
                 };
                 if let Some(bit) = bit {
                     update_button(&mut self.input, bit, state == ElementState::Pressed);
+                }
+            }
+            WindowEvent::Touch(touch) => {
+                if let Some(w) = &self.window && !w.minimized && self.focused {
+                    let mode = self.core.rt().host.engine.ui.presentation_scale.map(|(_,m)|m).unwrap_or_default();
+                    let canvas = self.core.rt().project.canvas;
+                    let point = Viewport::with_mode(canvas,w.game_size(),mode)
+                        .pointer(touch.location.x,touch.location.y - f64::from(w.top()),canvas);
+                    self.contacts.event(touch.id, touch.phase, point);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1746,6 +1786,8 @@ impl ApplicationHandler for App {
         self.core.rt().host.window_maximized = None;
         self.core.rt().host.window_fullscreen=None;
         self.core.rt().host.window_geometry=None;
+        self.core.rt().host.window_dpi=None;
+        self.contacts.clear();
         self.core.rt().host.pointer_observation = Default::default();
         if let Err(error) = self.audio.pause() {
             self.fail(el, error);

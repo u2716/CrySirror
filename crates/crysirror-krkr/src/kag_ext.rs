@@ -106,6 +106,30 @@ pub(super) fn assign_values(
         .array_elements(member(rt, source, "__kag_locals")?)
         .ok_or_else(|| error("ExtKAGParser localVariables array missing"))?
         .to_vec();
+    assign_arguments(rt, destination, source)?;
+    let macros = rt.object_members(member(rt, source, "__kag_pmacros")?);
+    let aliases = copy_dict(rt, member(rt, source, "__kag_aliases")?);
+    rt.set_object_member(destination, "__kag_aliases", Variant::Object(aliases));
+    let destination_locals = member(rt, destination, "__kag_locals")?;
+    rt.array_clear(destination_locals);
+    for value in locals {
+        rt.array_push(destination_locals, value);
+    }
+    let destination_macros = member(rt, destination, "__kag_pmacros")?;
+    for (name, _) in rt.object_members(destination_macros) {
+        rt.delete_object_member(destination_macros, &name);
+    }
+    for (name, value) in macros {
+        rt.set_object_member(destination_macros, name, value);
+    }
+    Ok(())
+}
+/// Shallow copies of the live argument dictionaries of all macro levels.
+pub(super) fn assign_arguments(
+    rt: &mut Rt,
+    destination: ObjectHandle,
+    source: ObjectHandle,
+) -> Result<()> {
     let source_args = rt
         .array_elements(member(rt, source, "__kag_arg_stack")?)
         .ok_or_else(|| error("ExtKAGParser argument stack missing"))?
@@ -124,14 +148,6 @@ pub(super) fn assign_values(
         .last()
         .cloned()
         .ok_or_else(|| error("ExtKAGParser argument base missing"))?;
-    let macros = rt.object_members(member(rt, source, "__kag_pmacros")?);
-    let aliases = copy_dict(rt, member(rt, source, "__kag_aliases")?);
-    rt.set_object_member(destination, "__kag_aliases", Variant::Object(aliases));
-    let destination_locals = member(rt, destination, "__kag_locals")?;
-    rt.array_clear(destination_locals);
-    for value in locals {
-        rt.array_push(destination_locals, value);
-    }
     let stack = rt.alloc_array_object(arguments);
     rt.set_object_member(destination, "__kag_arg_stack", Variant::Object(stack));
     rt.set_object_member(
@@ -140,13 +156,6 @@ pub(super) fn assign_values(
         Variant::Integer(depth as i64),
     );
     rt.set_object_member(destination, "__kag_params", params);
-    let destination_macros = member(rt, destination, "__kag_pmacros")?;
-    for (name, _) in rt.object_members(destination_macros) {
-        rt.delete_object_member(destination_macros, &name);
-    }
-    for (name, value) in macros {
-        rt.set_object_member(destination_macros, name, value);
-    }
     Ok(())
 }
 pub(super) fn initialize(rt: &mut Rt, h: ObjectHandle) {
@@ -172,6 +181,20 @@ pub(super) fn reset_arguments(rt: &mut Rt, h: ObjectHandle) {
     rt.set_object_member(h, "__kag_arg_depth", Variant::Integer(0));
     rt.set_object_member(h, "__kag_params", Variant::Object(base));
     rt.delete_object_member(h, "__kag_tag_values");
+}
+/// `clearCallStack` drops the arguments of all macro levels. An expansion that
+/// is still in progress goes on without them.
+pub(super) fn drop_arguments(rt: &mut Rt, h: ObjectHandle) -> Result<()> {
+    let depth = rt.object_member(h, "__kag_arg_depth").to_integer()?;
+    let frames: Vec<_> = (0..=depth)
+        .map(|_| Variant::Object(rt.alloc_dictionary_object()))
+        .collect();
+    let current = frames.last().cloned().unwrap_or(Variant::Void);
+    let stack = rt.alloc_array_object(frames);
+    rt.set_object_member(h, "__kag_arg_stack", Variant::Object(stack));
+    rt.set_object_member(h, "__kag_params", current);
+    rt.delete_object_member(h, "__kag_tag_values");
+    Ok(())
 }
 pub(super) fn restore_arguments(rt: &mut Rt, h: ObjectHandle, p: &KagParser) -> Result<()> {
     let depth = p.macro_argument_depth();
@@ -343,6 +366,7 @@ fn parameters_in_sync(
 
 pub(super) fn read(rt: &Rt, h: ObjectHandle, parser: &mut KagParser) -> Result<()> {
     if !parser.is_ext_kag() {
+        parser.set_macro_params(macro_values(rt, h)?);
         return Ok(());
     }
     if parser.is_exb() {
@@ -376,7 +400,7 @@ fn read_parameter_macros(rt: &Rt, macros: ObjectHandle, parser: &mut KagParser) 
 }
 pub(super) fn publish(rt: &mut Rt, h: ObjectHandle, parser: &KagParser) -> Result<()> {
     if !parser.is_ext_kag() {
-        return Ok(());
+        return publish_arguments(rt, h, parser);
     }
     let locals = member(rt, h, "__kag_locals")?;
     let mut values = rt
@@ -391,43 +415,7 @@ pub(super) fn publish(rt: &mut Rt, h: ObjectHandle, parser: &KagParser) -> Resul
     for v in values {
         rt.array_push(locals, v);
     }
-    let stack = member(rt, h, "__kag_arg_stack")?;
-    let mut frames = rt
-        .array_elements(stack)
-        .ok_or_else(|| error("ExtKAGParser argument stack missing"))?
-        .to_vec();
-    let depth = parser.macro_argument_depth();
-    let previous = rt.object_member(h, "__kag_arg_depth").to_integer()? as usize;
-    if depth > previous {
-        if depth != previous + 1 {
-            return Err(error("ExtKAGParser unobserved macro argument push"));
-        }
-        let incoming = dict(rt, parser.macro_params())?;
-        apply_tag_values(rt, h, incoming)?;
-        if depth == frames.len() {
-            frames.push(Variant::Object(incoming));
-        } else {
-            let destination = frames[depth]
-                .object_handle()
-                .ok_or_else(|| error("ExtKAGParser macro argument dictionary missing"))?;
-            for (name, _) in rt.object_members(destination) {
-                rt.delete_object_member(destination, &name);
-            }
-            for (name, value) in rt.object_members(incoming) {
-                rt.set_object_member(destination, name, value);
-            }
-        }
-    }
-    let current = frames
-        .get(depth)
-        .cloned()
-        .ok_or_else(|| error("ExtKAGParser argument base missing"))?;
-    rt.array_clear(stack);
-    for frame in frames {
-        rt.array_push(stack, frame);
-    }
-    rt.set_object_member(h, "__kag_params", current);
-    rt.set_object_member(h, "__kag_arg_depth", Variant::Integer(depth as i64));
+    publish_arguments(rt, h, parser)?;
     if parser.is_exb() {
         let aliases = member(rt, h, "__kag_aliases")?;
         let values: std::collections::BTreeMap<_,_> = parser.attribute_aliases().collect();
@@ -506,6 +494,48 @@ pub(super) fn publish(rt: &mut Rt, h: ObjectHandle, parser: &KagParser) -> Resul
     if let Some(state) = rt.host_mut().parsers.get_mut(&h.0) {
         state.parameters = parameters;
     }
+    Ok(())
+}
+/// Follow the macro levels of the parser: a new level gets its own dictionary,
+/// a finished level gives the dictionary below back to `mp`.
+fn publish_arguments(rt: &mut Rt, h: ObjectHandle, parser: &KagParser) -> Result<()> {
+    let stack = member(rt, h, "__kag_arg_stack")?;
+    let mut frames = rt
+        .array_elements(stack)
+        .ok_or_else(|| error("ExtKAGParser argument stack missing"))?
+        .to_vec();
+    let depth = parser.macro_argument_depth();
+    let previous = rt.object_member(h, "__kag_arg_depth").to_integer()? as usize;
+    if depth > previous {
+        if depth != previous + 1 {
+            return Err(error("ExtKAGParser unobserved macro argument push"));
+        }
+        let incoming = dict(rt, parser.macro_params())?;
+        apply_tag_values(rt, h, incoming)?;
+        if depth == frames.len() {
+            frames.push(Variant::Object(incoming));
+        } else {
+            let destination = frames[depth]
+                .object_handle()
+                .ok_or_else(|| error("ExtKAGParser macro argument dictionary missing"))?;
+            for (name, _) in rt.object_members(destination) {
+                rt.delete_object_member(destination, &name);
+            }
+            for (name, value) in rt.object_members(incoming) {
+                rt.set_object_member(destination, name, value);
+            }
+        }
+    }
+    let current = frames
+        .get(depth)
+        .cloned()
+        .ok_or_else(|| error("ExtKAGParser argument base missing"))?;
+    rt.array_clear(stack);
+    for frame in frames {
+        rt.array_push(stack, frame);
+    }
+    rt.set_object_member(h, "__kag_params", current);
+    rt.set_object_member(h, "__kag_arg_depth", Variant::Integer(depth as i64));
     Ok(())
 }
 fn local(rt: &Rt, h: ObjectHandle, previous: bool) -> Result<Option<ObjectHandle>> {

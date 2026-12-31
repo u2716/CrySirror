@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use crysirror_core::{service::AssetReader, state::ClientId};
 use crysirror_nexas::{
     Script, config as tdm,
-    vm::{Machine, Stop},
+    vm::{Machine, Memory, Stop},
 };
 use crysirror_resource::{DecodeContext, FormatRegistry, read_all};
 use std::{
@@ -110,17 +110,23 @@ fn main() -> Result<()> {
                 continue;
             }
             let bytes = read_all(reader.as_ref(), cx.limits.max_entry_size)?;
+            let bytes = crysirror_nexas::normalize(&e.path, bytes);
+            if e.path.eq_ignore_ascii_case("__global.bin") {
+                Script::globals(&bytes).with_context(|| e.path.clone())?;
+                continue;
+            }
             let script = Script::parse(&bytes).with_context(|| e.path.clone())?;
             total += 1;
             system |= e.path.eq_ignore_ascii_case("system.bin");
             if verify {
-                let mut vm = Machine::default();
-                // No host or variable state is fabricated. Stop at the first request.
+                // No host state is fabricated. Stop at the first request.
+                let mut memory = Memory::default();
+                let mut vm = Machine::load(&script, &mut memory).with_context(|| e.path.clone())?;
                 match vm
-                    .run(&script, &mut [], true, 1_000_000)
+                    .run(&script, &mut memory, true, 1_000_000)
                     .with_context(|| format!("{} record {}", e.path, vm.pc()))?
                 {
-                    Stop::Call { selector, args } => {
+                    Stop::Call { selector, args, .. } => {
                         stops += 1;
                         if e.path.eq_ignore_ascii_case("system.bin") {
                             println!(
@@ -134,7 +140,8 @@ fn main() -> Result<()> {
                     Stop::End => {}
                 }
             }
-            for inst in script.instructions() {
+            let functions = script.functions.values().flat_map(|f| f.instructions());
+            for inst in script.instructions().chain(functions) {
                 if inst.opcode == 7 {
                     *calls.entry(inst.operand as u16).or_default() += 1;
                 }

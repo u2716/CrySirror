@@ -7,13 +7,15 @@ use crysirror_core::{
     path::{Mount, VfsPath},
     service::{AssetReader, ClientStorage},
 };
-use crysirror_formats_arc::rugp::{self, Index, Refer, Tree};
+use crysirror_formats_arc::rugp::{self, Index, Refer, Tree, vorbis::Setups};
 use crysirror_tasks::Cancellation;
 use unicode_normalization::UnicodeNormalization;
 use std::{collections::HashMap, sync::Arc};
 
 /// The largest object that is read.
 const LIMIT: u32 = 256 << 20;
+/// What the list of the pictures of a film lies in.
+const FILM_HEAD: u32 = 2 << 20;
 
 struct Archive {
     reader: Arc<dyn AssetReader>,
@@ -24,6 +26,8 @@ pub(crate) struct World {
     storage: Arc<dyn ClientStorage>,
     /// The library of the scripts of the original, for texts that only it has.
     pub library: Option<Arc<[u8]>>,
+    /// What sounds of the third version need of the program.
+    pub setups: Setups,
     archives: Vec<Archive>,
     /// Paths without the project they begin with.
     names: HashMap<String, (usize, usize)>,
@@ -88,6 +92,7 @@ pub(crate) fn tree(reader: &dyn AssetReader) -> Result<Tree> {
 /// Media are not kept, they are read when something shows or plays them.
 fn heavy(class: &str) -> bool {
     class.starts_with("CRip") || matches!(class, "CS5i" | "CBmp" | "CWave" | "CrelicHicompAudio" | "CIcon")
+        || matches!(class, "CAC7Ti" | "Cr6Ti" | "Cr8CT" | "CBg2d" | "CRsi" | "COptimizedObs")
 }
 
 fn inside(folder: &str, name: &str) -> String {
@@ -95,13 +100,55 @@ fn inside(folder: &str, name: &str) -> String {
 }
 
 impl World {
+    /// One of objects that are there already, for tests.
+    #[cfg(test)]
+    pub fn of(storage: Arc<dyn ClientStorage>, objects: Vec<(&str, Object)>, style: rugp::Style) -> Self {
+        struct Nothing;
+        impl AssetReader for Nothing {
+            fn len(&self) -> crysirror_core::Result<u64> {
+                Ok(0)
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> crysirror_core::Result<usize> {
+                Ok(0)
+            }
+        }
+        let mut tree = Tree::default();
+        tree.style = style;
+        let class = rugp::Class::new("CRio", 1);
+        tree.nodes.push(rugp::Node { name: "".into(), class, typed: false, index: 0, flags: 0, place: None, up: None, kids: vec![] });
+        Self {
+            storage,
+            library: None,
+            setups: Setups::default(),
+            archives: vec![Archive { reader: Arc::new(Nothing), tree }],
+            names: objects.iter().map(|(key, _)| ((*key).to_owned(), (0, 0))).collect(),
+            arguments: HashMap::new(),
+            objects: objects.into_iter().map(|(key, own)| (key.to_owned(), Arc::new(own))).collect(),
+            folder: String::new(),
+        }
+    }
+    /// The paths of all objects of a class.
+    pub fn keys_of(&self, class: &str) -> Vec<String> {
+        let tree = &self.archives[0].tree;
+        let found = tree.nodes.iter().enumerate().filter(|(_, node)| node.place.is_some() && &*node.class.name == class);
+        found.map(|(node, _)| tree.path(node)).collect()
+    }
     pub fn load(storage: Arc<dyn ClientStorage>, file: &str, cancel: &Cancellation) -> Result<Self> {
         let open = |name: &str| -> Result<Arc<dyn AssetReader>> {
             Ok(storage.open_asset(&VfsPath::new(Mount::Asset, name)?).with_context(|| name.to_owned())?)
         };
         let main = open(file)?;
+        let (tree_, reader) = if file.to_ascii_lowercase().ends_with(".ici") {
+            let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let index = read(main.as_ref(), 0, usize::try_from(main.len()?)?)?;
+            let (reader, tree, _) = joined(&index, |name| open(&inside(folder, name)))?;
+            (tree, reader)
+        } else {
+            (tree(main.as_ref())?, main)
+        };
         let mut world = Self {
-            archives: vec![Archive { tree: tree(main.as_ref())?, reader: main }],
+            setups: Setups::default(),
+            archives: vec![Archive { tree: tree_, reader }],
             names: HashMap::new(),
             arguments: HashMap::new(),
             objects: HashMap::new(),
@@ -117,6 +164,9 @@ impl World {
             world.library = Some(data.into());
         }
         world.enter(0, "");
+        if world.hidden() {
+            return world.later(cancel);
+        }
         // Oceans that were taken out of the archive lie in folders beside it.
         let beside = format!("{file}.Op");
         for ocean in storage.list(Mount::Asset, &beside).unwrap_or_default() {
@@ -145,6 +195,45 @@ impl World {
             world.objects.insert(name, Arc::new(object));
         }
         Ok(world)
+    }
+    /// The third version reads its objects when they are asked for, but its
+    /// sounds need something of the program.
+    fn later(mut self, cancel: &Cancellation) -> Result<Self> {
+        for name in self.storage.list(Mount::Asset, &self.folder)? {
+            cancel.check()?;
+            if !name.to_ascii_lowercase().ends_with(".exe") {
+                continue;
+            }
+            let reader = self.storage.open_asset(&VfsPath::new(Mount::Asset, &inside(&self.folder, &name))?)?;
+            let size = reader.len()?;
+            if size > 64 << 20 {
+                continue;
+            }
+            if let Ok(own) = Setups::find(&read(reader.as_ref(), 0, size as usize)?) {
+                self.setups = own;
+                break;
+            }
+        }
+        if self.setups.is_empty() {
+            log::warn!("rUGP: no program beside the game, so there is no sound");
+        }
+        Ok(self)
+    }
+    /// Whether it is a game of the third version.
+    pub fn hidden(&self) -> bool {
+        self.archives[0].tree.style.hidden
+    }
+    /// The first object of a class.
+    pub fn sole(&self, class: &str) -> Option<String> {
+        let tree = &self.archives[0].tree;
+        let node = tree.nodes.iter().position(|node| node.place.is_some() && &*node.class.name == class)?;
+        Some(tree.path(node))
+    }
+    /// Some bytes of an object that is known by its place.
+    pub fn slice(&self, key: &str, at: u64, size: u32) -> Result<Vec<u8>> {
+        let (_, place) = rugp::placed(key.rsplit('/').next().unwrap_or_default()).context("no place")?;
+        ensure!(at + u64::from(size) <= u64::from(place.size), "beyond the end of {key}");
+        read(self.archives[0].reader.as_ref(), place.at + at, size as usize)
     }
     fn enter(&mut self, archive: usize, before: &str) {
         let tree = &self.archives[archive].tree;
@@ -213,8 +302,15 @@ impl World {
         let Some(&(archive, node)) = self.names.get(key) else {
             let own = rugp::refer(key).with_context(|| format!("no object {key}"))?;
             let place = own.place.with_context(|| format!("{key} has no content"))?;
-            ensure!(place.size <= LIMIT, "{key} is too large");
             let Archive { reader, tree } = &self.archives[0];
+            if &*own.class.name == "CRsi" {
+                let data = read(reader.as_ref(), place.at, place.size.min(FILM_HEAD) as usize)?;
+                let object = model::load(&data, &own.class.clone(), own, tree.style)?.0;
+                let ends = |own: &model::Frames| own.at + u64::from(own.size) <= u64::from(place.size);
+                ensure!(!matches!(&object, Object::Film(film) if !film.frames.iter().all(ends)), "{key} ends early");
+                return Ok(object);
+            }
+            ensure!(place.size <= LIMIT, "{key} is too large");
             let data = read(reader.as_ref(), place.at, place.size as usize)?;
             return Ok(model::load(&data, &own.class.clone(), own, tree.style)?.0);
         };

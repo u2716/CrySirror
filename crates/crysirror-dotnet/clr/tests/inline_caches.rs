@@ -103,6 +103,39 @@ fn reference_sites_match_mono_and_preserve_step_boundaries() {
 
 #[test]
 #[ignore = "requires mcs and mono"]
+fn scalar_constructors_preserve_field_order_precision_and_copies() {
+    run("scalar-constructors", "Program", r#"
+using System;
+struct Point {
+    public float X, Y;
+    public int Tag;
+    public Point(float x, float y) { Y = y; Tag = 19; X = x; }
+}
+class Holder { public Point P; }
+class Program {
+    static float Read(Holder h) { return h.P.Y; }
+    static Point Offset(Point p, float dx) {
+        return new Point(p.X + dx, p.Y - dx);
+    }
+    static void Main() {
+        Holder h = new Holder();
+        h.P = new Point(16777216f, 100f);
+        for (int i = 0; i < 16; i++) {
+            Point old = h.P;
+            h.P = Offset(old, 1f);
+            Console.WriteLine(h.P.X == 16777216f && h.P.Y == old.Y - 1f && h.P.Tag == 19);
+            old.X = 0;
+            Console.WriteLine(Read(h) == 99f - i);
+        }
+        try { Read(null); }
+        catch (NullReferenceException) { Console.WriteLine(Read(h) == 84f); }
+    }
+}
+"#);
+}
+
+#[test]
+#[ignore = "requires mcs and mono"]
 fn overlapping_local_and_folded_struct_stores_match_mono() {
     run("overlay-stores", "OverlayStores", include_str!("harness/OverlayStores.cs"));
 }

@@ -312,6 +312,7 @@ enum Shape {
         ty: TypeHandle,
         ptr_field: String,
         guest_offset: u64,
+        operation: bool,
     },
 }
 
@@ -621,7 +622,12 @@ fn shape(
                     && let Ok(Some(class)) = metadata.class_for_type(vm, guest, m, &ty)
                     && let Ok(Some(guest_offset)) = guest.field_offset_opt(m, class, &ptr_field)
                 {
+                    let operation = match find(vm, "UnityEngine.AsyncOperation") {
+                        Some(base) => vm.type_assignable(&ty, &base).ok()?,
+                        None => false,
+                    };
                     Shape::NativePtr {
+                        operation,
                         ty,
                         ptr_field,
                         guest_offset,
@@ -2223,7 +2229,11 @@ impl GuestBridge {
                 ty,
                 ptr_field,
                 guest_offset,
+                operation,
             } => {
+                if *operation {
+                    return self.operation_receiver(m, vm, raw, ty, ptr_field, *guest_offset);
+                }
                 if ptr_field == "m_NativePtr" {
                     let expected = self.class_for(m, vm, ty)?;
                     let actual = self.guest.class_of(m, raw)?;
@@ -2803,6 +2813,7 @@ impl GuestBridge {
                 ty,
                 ptr_field,
                 guest_offset,
+                ..
             } => self.native_ptr_value_to_guest(m, vm, &value, ty, ptr_field, *guest_offset)?,
         })
     }

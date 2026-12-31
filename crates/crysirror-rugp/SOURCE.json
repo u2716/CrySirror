@@ -1,0 +1,23 @@
+{
+  "sources": [
+    {
+      "project": "GARbro",
+      "path": "ArcFormats/rUGP",
+      "author": "morkt",
+      "license": "MIT",
+      "scope": "the archive tree and the picture formats CRip, CRip007, CS5i and RHA. The decoders in crysirror-formats-arc and crysirror-image follow it."
+    }
+  ],
+  "research": [
+    {
+      "program": "rUGP of 1999, 2001 and 2016, as named in docs/native-api/rugp.md",
+      "author": "age",
+      "scope": "the later object formats, commands and behaviour, from the installed programs. No code or data of them is included."
+    }
+  ],
+  "local": {
+    "implementation": "written in Rust over CrySirror services",
+    "license": "MPL-2.0",
+    "tests": "constructed values; no game data is included"
+  }
+}

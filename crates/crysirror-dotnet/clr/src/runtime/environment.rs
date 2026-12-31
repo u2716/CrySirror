@@ -85,7 +85,7 @@ fn environment(vm: &mut Runtime, e: &ExternalMethod, args: &[Value]) -> Option<V
 
 fn os_version(vm: &mut Runtime) -> Result<Value> {
     let ty = vm.builtin_type("System.OperatingSystem");
-    let version = core_identity::version_object(vm, [10, 0, 19041, 0])?;
+    let version = core_identity::version_object(vm, [10, 0, 26100, 0])?;
     let fields = [(field(&ty, PLATFORM), Value::I32(2)), (field(&ty, VERSION), version)].into_iter().collect();
     let value = Value::Object(vm.heap.allocate(ObjectData::Instance { ty, fields })?);
     Ok(value)

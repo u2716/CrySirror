@@ -500,7 +500,7 @@ pub(crate) fn install(vm: &mut Runtime, e: &Shared) {
         (&["GetGraphicsDeviceName", "get_graphicsDeviceName"], "CrySirror wgpu"),
         (&["GetGraphicsDeviceVendor", "get_graphicsDeviceVendor"], "CrySirror"),
         (&["GetGraphicsDeviceVersion", "get_graphicsDeviceVersion"], "Direct3D 11.0 [level 11.1]"),
-        (&["GetOperatingSystem", "get_operatingSystem"], "Windows 10  (10.0.0) 64bit"),
+        (&["GetOperatingSystem", "get_operatingSystem"], "Windows 11 (10.0.26100) 64bit"),
         (&["GetProcessorType", "get_processorType"], "CrySirror CPU"),
         (&["GetDeviceUniqueIdentifier", "get_deviceUniqueIdentifier"], VIRTUAL_DEVICE_ID),
     ] {

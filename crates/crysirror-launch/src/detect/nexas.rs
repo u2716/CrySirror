@@ -26,6 +26,7 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
         }
         let source = SourceFile::open(path)?.into_reader();
         if format.probe(source.as_ref())?.confidence == 0 {
+            log::info!("NeXAS: {file} has no PAC index this reader knows");
             return Ok(None);
         }
         let archive = format.open(source, &cx)?;
@@ -34,10 +35,11 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
             .iter()
             .find(|e| e.path.eq_ignore_ascii_case(entry))
         else {
+            log::info!("NeXAS: {file} has no {entry} in {} entries", archive.entries().len());
             return Ok(None);
         };
         let reader = archive.open(item.id, &cx)?;
-        Ok(Some(read_all(reader.as_ref(), cx.limits.max_entry_size)?))
+        Ok(Some(crysirror_nexas::normalize(entry, read_all(reader.as_ref(), cx.limits.max_entry_size)?)))
     };
     let Some(bytes) = read(script, "System.bin")? else {
         return Ok(None);
@@ -62,6 +64,7 @@ pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<O
         "Voice3",
         "Voice4",
         "Thumbnail",
+        "Effect",
     ] {
         let Some(file) = find(names, &format!("{kind}.pac")) else {
             continue;

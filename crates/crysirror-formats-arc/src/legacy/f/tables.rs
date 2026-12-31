@@ -541,7 +541,7 @@ pub(super) fn gamedat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row
     let ns = if v == b'K' { 16 } else { 32 };
     let t = index(s, cx, 16, n as u64 * (ns + 8))?;
     let data = 16 + n as u64 * (ns + 8);
-    (0..n)
+    let rows: Vec<Row> = (0..n)
         .map(|i| {
             let path = sjis(zstr(&t[i * ns as usize..(i + 1) * ns as usize]))?;
             let r = n * ns as usize + i * 8;
@@ -564,7 +564,29 @@ pub(super) fn gamedat(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row
                 }),
             ))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    // PAC2 writers can append identical copies of e.g. solid colour plates.
+    // Keep one only if the entire payload agrees. Don't relax the shared VFS
+    // uniqueness check for collisions or spend an unbounded budget comparing.
+    let mut seen = std::collections::BTreeMap::new();
+    let mut result = Vec::with_capacity(n);
+    let mut remaining = 4u64 << 20;
+    for row in rows {
+        if let Some(&(offset, size)) = seen.get(&row.path) {
+            ensure!(
+                row.size == size
+                    && size <= remaining
+                    && bytes(s, offset, size, remaining)? == bytes(s, row.offset, size, remaining)?,
+                "conflicting GAMEDAT entry {}",
+                row.path
+            );
+            remaining -= size;
+        } else {
+            seen.insert(row.path.clone(), (row.offset, row.size));
+            result.push(row);
+        }
+    }
+    Ok(result)
 }
 pub(super) fn probe_gpda(s: &dyn AssetReader) -> Result<bool> {
     Ok(magic(s, 0, b"GPDA")? && u64::from(u32_at(s, 4)?) == length(s)?)

@@ -66,6 +66,21 @@ fn voice_key(path: &str) -> Option<u8> {
     path.rsplit('/').next()?.as_bytes().get(3).map(u8::to_ascii_uppercase)
 }
 
+// Keep the active actor index, including during asynchronous preparation.
+// A profile owns both the resource naming rule and the set of mixer strips.
+pub(super) trait Mixer {
+    fn actor(&self, path: &str) -> usize;
+    fn gain(&self, channel: usize, actor: usize) -> f32;
+}
+impl Mixer for super::settings::Settings {
+    fn actor(&self, path: &str) -> usize {
+        voice_key(path).map_or(6, voice_actor)
+    }
+    fn gain(&self, channel: usize, actor: usize) -> f32 {
+        self.gain(channel, actor)
+    }
+}
+
 fn voice_actor(key: u8) -> usize {
     // 0x49e570 and 0x49e470 share this order, including E before D.
     match key {
@@ -246,10 +261,18 @@ impl Sound {
         settings: &super::settings::Settings,
     ) -> Result<()> {
         self.bgm(host, client, page.scene.music)?;
-        let voice = page.voice.as_deref().filter(|_| start != SpeechStart::Skipped);
-        if settings.stop_voice || start == SpeechStart::Restored || voice.is_some() {
-            self.voice(host, client, voice, settings)?;
-        }
+        let voice = page
+            .voice
+            .as_deref()
+            .filter(|_| start != SpeechStart::Skipped);
+        self.present_voice(
+            host,
+            client,
+            voice,
+            settings,
+            None,
+            settings.stop_voice || start == SpeechStart::Restored,
+        )?;
         if start == SpeechStart::Restored || page.stop_effect {
             self.stop(host, client, 2)?;
         }
@@ -344,13 +367,13 @@ impl Sound {
         host: &mut dyn HostServices,
         client: ClientId,
         path: Option<&str>,
-        settings: &super::settings::Settings,
+        settings: &impl Mixer,
     ) -> Result<()> {
         let channel = FIRST_BACKGROUND + 1;
         self.stop(host, client, channel)?;
         if let Some(path) = path {
             crate::profile::check_asset(path, "voice", ".OGG")?;
-            let actor = voice_key(path).map_or(6, voice_actor);
+            let actor = settings.actor(path);
             self.background[1].actor = Some(actor);
             self.gain[channel] = Some(settings.gain(1, actor));
             self.start(host, client, channel, path, false, None)?;
@@ -364,12 +387,26 @@ impl Sound {
     ) -> Result<bool> {
         self.channel_busy(host, client, FIRST_BACKGROUND + 1)
     }
+    pub(super) fn present_voice(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        path: Option<&str>,
+        settings: &impl Mixer,
+        frame: Option<u64>,
+        stop_previous: bool,
+    ) -> Result<()> {
+        if stop_previous || path.is_some() {
+            self.voice_at(host, client, path, settings, frame)?;
+        }
+        Ok(())
+    }
     pub fn voice(
         &mut self,
         host: &mut dyn HostServices,
         client: ClientId,
         path: Option<&str>,
-        settings: &super::settings::Settings,
+        settings: &impl Mixer,
     ) -> Result<()> {
         self.voice_at(host, client, path, settings, None)
     }
@@ -378,13 +415,13 @@ impl Sound {
         host: &mut dyn HostServices,
         client: ClientId,
         path: Option<&str>,
-        settings: &super::settings::Settings,
+        settings: &impl Mixer,
         frame: Option<u64>,
     ) -> Result<()> {
         self.stop(host, client, 1)?;
         if let Some(path) = path {
             self.primary_key = voice_key(path);
-            self.actor = self.primary_key.map_or(6, voice_actor);
+            self.actor = settings.actor(path);
             self.gain[1] = Some(settings.gain(1, self.actor));
             self.start_at(host, client, 1, path, false, None, frame)?;
         }
@@ -403,7 +440,7 @@ impl Sound {
         &mut self,
         host: &mut dyn HostServices,
         client: ClientId,
-        settings: &super::settings::Settings,
+        settings: &impl Mixer,
     ) -> Result<()> {
         for channel in 0..self.gain.len() {
             let gain = if channel >= FIRST_BACKGROUND {
@@ -551,6 +588,32 @@ pub(crate) mod tests {
         assert_eq!((whole.loop_start, whole.loop_end, whole.loop_passes), (0, None, None));
         Ok(())
     }
+    #[test]
+    fn narrator_preserves_pending_speech_unless_click_stop_or_restore() -> Result<()> {
+        let mut host = AudioHost::default();
+        let mut sound = Sound::default();
+        let id = ClientId(1);
+        let mut settings = Settings::default();
+        for (i, (stop, restore)) in [(true, false), (false, true)].into_iter().enumerate() {
+            settings.stop_voice = false;
+            sound.voice(&mut host, id, Some("silky/voice/VA0001.OGG"), &settings)?;
+            sound.present_voice(&mut host, id, None, &settings, None, false)?;
+            assert!(sound.channel_busy(&mut host, id, 1)?);
+            settings.stop_voice = stop;
+            sound.present_voice(
+                &mut host,
+                id,
+                None,
+                &settings,
+                None,
+                settings.stop_voice || restore,
+            )?;
+            assert!(!sound.channel_busy(&mut host, id, 1)?);
+            assert_eq!(host.released.len(), i + 1);
+        }
+        Ok(())
+    }
+
     #[test]
     fn restored_voice_uses_source_position_only_on_the_requested_play() -> Result<()> {
         let mut host = AudioHost::default();

@@ -2485,6 +2485,17 @@ pub trait HostServices: FileSystem {
     }
     /// Maximized state of the client's presenting window, if the host models it.
     fn window_maximized(&self, _client: ClientId) -> Result<Option<bool>> { Ok(None) }
+    /// Physical units per logical inch reported by the window owner.
+    fn window_dpi(&self, _client: ClientId) -> Result<Option<[u32; 2]>> {
+        Ok(None)
+    }
+    /// Set a stretched RGBA8 sRGB backing for the unused area outside
+    /// the game viewport. This does not modify the game canvas or OS wallpaper.
+    fn set_presentation_background(
+        &mut self, _client: ClientId, _image: Option<([u32;2], Arc<[u8]>)>,
+    ) -> Result<()> {
+        Err(crate::Error::Unsupported("presentation background"))
+    }
     /// Actual fullscreen state published by the physical or explicitly virtual window owner.
     /// An accepted UI request alone does not establish this observation.
     /// None means neither a physical nor virtual window observation is available.

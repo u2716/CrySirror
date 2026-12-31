@@ -12,6 +12,7 @@ pub(crate) enum Effect {
         phase: f64,
         rate: u32,
     },
+    Room(Box<Room>),
     Reverb {
         graph: LateReverb,
         input: f32,
@@ -37,6 +38,13 @@ impl Effect {
                     rate,
                 })
             }
+            StereoEffectSpec::RoomReverb {
+                wet,
+                diffusion,
+                room_feet,
+            } => Ok(Self::Room(Box::new(Room::prepare(
+                rate, wet, diffusion, room_feet,
+            )?))),
             StereoEffectSpec::Reverb {
                 input_gain,
                 wet,
@@ -105,6 +113,7 @@ impl Effect {
                     input[c] * (1. - wet) + delayed[c] * wet
                 }))
             }
+            Self::Room(room) => room.process(input),
             Self::Reverb {
                 graph,
                 input: gain,
@@ -115,5 +124,121 @@ impl Effect {
                 Ok(std::array::from_fn(|c| dry[c] + tail[c] * *wet))
             }
         }
+    }
+}
+
+// Native room reverb controls, implemented with the engine's portable
+// late FDN and two Schroeder all-pass diffusers. These are not bit-identical
+// XAudio2 filters. The 5 ms early and 5 ms late delays and 1 s decay follow
+// xaudio2fx.h defaults. The Windows SDK describes RoomSize in feet:
+// https://learn.microsoft.com/windows/win32/api/xaudio2fx/ns-xaudio2fx-xaudio2fx_reverb_parameters
+pub(crate) struct Room {
+    wet: f32,
+    reflections: Delay,
+    early: Delay,
+    predelay: Delay,
+    late: Delay,
+    diffusion: f32,
+    graph: LateReverb,
+}
+
+struct Delay {
+    buffer: Vec<[f32; 2]>,
+    cursor: usize,
+}
+impl Delay {
+    fn new(rate: u32, seconds: f64) -> Result<Self> {
+        let len = (rate as f64 * seconds).round().max(1.) as usize;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(len)?;
+        buffer.resize(len, [0.; 2]);
+        Ok(Self { buffer, cursor: 0 })
+    }
+    fn tick(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let out = std::mem::replace(&mut self.buffer[self.cursor], input);
+        self.cursor = (self.cursor + 1) % self.buffer.len();
+        out
+    }
+    fn scatter(&mut self, input: [f32; 2], gain: f32) -> [f32; 2] {
+        if gain == 1. {
+            return input;
+        }
+        let history = self.buffer[self.cursor];
+        let out = std::array::from_fn(|i| gain * input[i] + history[i]);
+        self.tick(std::array::from_fn(|i| input[i] - gain * out[i]));
+        out
+    }
+}
+impl Room {
+    fn prepare(rate: u32, wet: f32, diffusion: u8, feet: u8) -> Result<Self> {
+        let metres = f64::from(feet) * 0.3048;
+        let graph = LateReverb::prepare(
+            rate,
+            ReverbSpec {
+                room_size_metres: metres.max(1.),
+                decay_seconds: 1.,
+                damping: 0.,
+            },
+        )?;
+        // Use two distinct path lengths to decorrelate early and late
+        // reflections. The direct all-pass coefficient is the cosine
+        // of a mixing angle: zero diffusion passes through; at maximum
+        // half the impulse energy is scattered into subsequent taps.
+        let travel = metres / 343.;
+        Ok(Self {
+            wet,
+            reflections: Delay::new(rate, 0.005)?,
+            predelay: Delay::new(rate, 0.005)?,
+            early: Delay::new(rate, travel * 0.113)?,
+            late: Delay::new(rate, travel * 0.173)?,
+            diffusion: (f32::from(diffusion) * std::f32::consts::FRAC_PI_4 / 15.).cos(),
+            graph,
+        })
+    }
+    fn process(&mut self, input: [f32; 2]) -> Result<[f32; 2]> {
+        if self.wet == 0. {
+            return Ok(input);
+        }
+        let reflected = self.reflections.tick(input);
+        let early = self.early.scatter(reflected, self.diffusion);
+        let delayed = self.predelay.tick(early);
+        let tail = self
+            .late
+            .scatter(self.graph.process_frame(delayed)?, self.diffusion);
+        Ok(std::array::from_fn(|i| {
+            input[i] * (1. - self.wet) + (early[i] + tail[i]) * self.wet
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_limits_and_reflection_timing_at_distinct_rates() -> Result<()> {
+        let room = |wet, diffusion, room_feet| StereoEffectSpec::RoomReverb {
+            wet,
+            diffusion,
+            room_feet,
+        };
+        for spec in [
+            room(f32::NAN, 0, 1),
+            room(1.1, 0, 1),
+            room(1., 16, 1),
+            room(1., 0, 0),
+            room(1., 0, 101),
+        ] {
+            assert!(spec.validate().is_err());
+        }
+        for rate in [8000, 48000] {
+            let mut r = Effect::prepare(rate, room(0.75, 0, 1))?;
+            assert_eq!(r.process([0.5, -0.5])?, [0.125, -0.125]);
+            for _ in 1..rate / 200 {
+                assert_eq!(r.process([0.; 2])?, [0.; 2]);
+            }
+            assert_eq!(r.process([0.; 2])?, [0.375, -0.375]);
+        }
+        Ok(())
     }
 }

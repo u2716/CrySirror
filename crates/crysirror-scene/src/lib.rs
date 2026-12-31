@@ -7,6 +7,7 @@ pub mod animation;
 pub mod animgraph;
 pub mod canvas;
 pub mod checkpoint;
+pub mod cmo;
 pub mod components;
 pub mod gameplay;
 pub mod grid;

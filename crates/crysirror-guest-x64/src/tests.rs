@@ -728,6 +728,20 @@ fn build_mock_pe64(exports: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn windows_11_24h2_keeps_nt_version_and_reports_the_guest_build() {
+    for jit in [false, true] {
+        let (mut m, _) = machine(jit, &[0xc3]);
+        let info = m.alloc(276).unwrap();
+        m.w32(info, 276).unwrap();
+        let get_version = m.stub("GetVersionExW");
+        assert_eq!(m.call(get_version, &[info]).unwrap(), 1);
+        for (i, expected) in [276, 10, 0, 26100, 2].into_iter().enumerate() {
+            assert_eq!(m.r32(info + 4 * i as u64).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn calendar_conversion_obeys_guest_values_and_rejects_invalid_dates() {
     for jit in [false, true] {
         let (mut m, _) = machine(jit, &[0xc3]);

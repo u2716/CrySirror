@@ -3,22 +3,31 @@
 //! services.
 #![forbid(unsafe_code)]
 mod areas;
+mod extra;
+#[cfg(test)]
+mod trial;
 mod files;
 mod keyboard;
 mod kn;
 mod kn_movie;
 mod kn_roll;
+mod later;
 mod machine;
 mod messages;
+#[expect(dead_code, reason = "the survey prints all that is read")]
 mod model;
+mod overlay;
+mod paper;
 mod player;
 mod save;
 mod shape;
+#[expect(dead_code, reason = "the survey prints all that is read")]
 mod shapes;
 mod sound;
 mod stage;
 pub mod survey;
 mod talk;
+#[expect(dead_code, reason = "the survey prints all that is read")]
 mod third;
 mod vars;
 mod window;
@@ -76,6 +85,7 @@ impl VmAdapter for player::Vm {
     fn diagnostics(&self) -> Vec<u8> {
         match self {
             Self::Running(player) => player.diagnostics(),
+            Self::Later(player, _) => player.diagnostics(),
             _ => b"{}".to_vec(),
         }
     }

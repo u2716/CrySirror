@@ -749,7 +749,7 @@ impl Machine {
         let mut out = vec![];
         if let Some(light) = self.eye.look(self.now, self.stage.size) {
             let light = self.files.upload(h, self.stage.size.map(|n| n as u32), light)?;
-            out.push(Art { opaque: false, ..Art::picture(&light, [0; 2]) }.with("blend", json!("add")));
+            out.push(Art { opaque: false, ..Art::picture(&light, [0; 2]) }.with("blend", crate::stage::added()));
         }
         if !self.rain.falls {
             return Ok(out);
@@ -763,7 +763,7 @@ impl Machine {
         if let Some(own) = canvas {
             let size = own.size.map(|n| n as u32);
             let light = self.files.upload(h, size, own.light)?;
-            out.push(Art { opaque: false, ..Art::picture(&light, [0; 2]) }.with("blend", json!("add")));
+            out.push(Art { opaque: false, ..Art::picture(&light, [0; 2]) }.with("blend", crate::stage::added()));
             if own.foams {
                 out.push(Art::picture(&self.files.upload(h, size, own.foam)?, [0; 2]));
             }

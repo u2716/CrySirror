@@ -247,6 +247,8 @@ impl MobileInput {
                 self.navigation.controller_samples()
             },
             extended_keys: 0,
+            touches: Vec::new(),
+            touch_gesture: None,
         };
         let (down, pressed) = self.navigation.navigation_buttons();
         if !self.settings.visible {

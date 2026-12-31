@@ -42,6 +42,13 @@ pub enum StereoEffectSpec {
         frequency_hz: f32,
         phase_degrees: f32,
     },
+    /// Fractional wet/dry reverb with independent diffusion and room scale.
+    /// Both the early and late paths use the same diffusion index (0..15).
+    RoomReverb {
+        wet: f32,
+        diffusion: u8,
+        room_feet: u8,
+    },
     Reverb {
         input_gain: f32,
         wet: f32,
@@ -68,6 +75,11 @@ impl StereoEffectSpec {
                     && bounded(frequency_hz, 0., 10.)
                     && bounded(phase_degrees, -180., 180.)
             }
+            Self::RoomReverb {
+                wet,
+                diffusion,
+                room_feet,
+            } => bounded(wet, 0., 1.) && diffusion <= 15 && (1..=100).contains(&room_feet),
             Self::Reverb {
                 input_gain,
                 wet,

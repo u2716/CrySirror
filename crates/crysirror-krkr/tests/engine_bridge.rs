@@ -119,6 +119,44 @@ fn exb_aliases_are_recursive_editable_and_independent_of_saved_copies() {
 }
 
 #[test]
+fn macro_parameters_of_the_plain_parser_stay_live_at_each_level() {
+    let (_dir, mut rt) = fixture(r#"
+        var p = new KAGParser(), row;
+        p.ignoreCR = true;
+        p.onScenarioLoad = function(n) {
+            return "*start\n"
+                + "[macro name=inner][eval exp=\"mp.value = mp.value + '!'\"][item where=inner value=%value][endmacro]\n"
+                + "[macro name=outer][eval exp=\"mp.layers = '1 2 3'\" cond=\"mp.layers === void\"]"
+                + "[eval exp=\"mp.list = mp.layers.split(/ /)\"][inner value=a][item where=outer layers=%layers list=%list value=%value][endmacro]\n"
+                + "[outer][outer layers=9][done value=%layers]\n";
+        };
+        p.loadScenario("live.ks");
+        // The host runs `eval`; the parser returns it as a tag.
+        function next() {
+            var t;
+            while ((t = p.getNextTag()).tagname == "eval") Scripts.eval(t.exp, , , p);
+            return t;
+        }
+        row = next();
+        if (row.where != "inner" || row.value != "a!") throw "written parameter in a tag";
+        var inner = p.mp;
+        if (inner !== p.macroParams) throw "the dictionary changes between reads";
+        row = next();
+        if (row.where != "outer" || row.layers != "1 2 3") throw "written parameter after a nested macro";
+        if (row.value !== void) throw "parameter of a nested macro in its caller";
+        if (typeof row.list != "Object" || row.list.count != 3) throw "array value through %list";
+        if (next().value != "a!") throw "second call";
+        row = next();
+        if (row.layers != "9" || row.list.count != 1) throw "values of an earlier call";
+        if (next().tagname != "done") throw "end";
+        p.clearCallStack();
+        if (p.mp.layers !== void) throw "clearCallStack keeps parameters";
+        Debug.message("live macro parameters ok");
+    "#, &[]);
+    wait_for_startup_log(&mut rt, InputFrame::default(), "live macro parameters ok");
+}
+
+#[test]
 fn ext_return_reloads_changed_caller_or_runs_owner_fallback() {
     let (_dir, mut rt) = fixture(r#"
         Plugins.link("ExtKAGParser.dll");

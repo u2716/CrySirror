@@ -192,6 +192,8 @@ impl GameRun {
             controller_backend: false,
             controllers: Vec::new(),
             extended_keys: 0,
+            touches: Vec::new(),
+            touch_gesture: None,
         })?;
         self.core
             .begin_tick(&mut self.audio, dt, input)

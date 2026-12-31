@@ -141,9 +141,23 @@ impl Receipt {
         Ok(result)
     }
     pub fn restore(&self, scripts: &Scripts) -> Result<Flow> {
+        self.restore_in(scripts, None)
+    }
+    // The current session, never a save file, supplies the recall identity.
+    pub(super) fn restore_in(&self, scripts: &Scripts, scene: Option<u8>) -> Result<Flow> {
         ensure!(self.valid(), "invalid checkpoint");
+        if let Some(id) = scene {
+            ensure!(
+                id < 9
+                    && self
+                        .route
+                        .as_ref()
+                        .is_some_and(|r| r.module == format!("FK_SCENE_{:02}.MES", id + 1)),
+                "wrong recall"
+            );
+        }
         let legacy = self.route.is_none();
-        let flow = self.replay(scripts, legacy)?;
+        let flow = self.replay(scripts, legacy, scene)?;
         ensure!(
             Self::capture(&flow)? == *self,
             "checkpoint does not match script and input history"
@@ -151,12 +165,16 @@ impl Receipt {
         // Verify old bytes using the old presenter first. Re-evaluate the
         // very same wait with the independent voice latch when upgrading.
         if legacy {
-            return self.replay(scripts, false);
+            return self.replay(scripts, false, None);
         }
         Ok(flow)
     }
-    fn replay(&self, scripts: &Scripts, legacy: bool) -> Result<Flow> {
-        let mut flow = Flow::new(self.seed, self.movies);
+    fn replay(&self, scripts: &Scripts, legacy: bool, scene: Option<u8>) -> Result<Flow> {
+        let mut flow = if let Some(id) = scene {
+            Flow::recall(scripts, self.seed, self.movies, id)?
+        } else {
+            Flow::new(self.seed, self.movies)
+        };
         flow.legacy = legacy;
         let mut started = false;
         let target = match &self.route {
@@ -215,7 +233,7 @@ impl Receipt {
                     started = true;
                     Some(1)
                 }
-                Command::Title => break,
+                Command::Title | Command::Gallery(_) => break,
                 Command::Staff => bail!("past final staff presentation"),
                 Command::VoiceBusy
                 | Command::EffectBusy(_)
@@ -276,6 +294,8 @@ pub(super) struct Data {
     version: u32,
     script: String,
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "super::options::Speakers::is_default")]
+    pub speakers: super::options::Speakers,
     pub slots: [Option<Receipt>; 8],
     #[serde(default)]
     pub automatic: Vec<Receipt>,
@@ -293,7 +313,8 @@ impl Default for Data {
             profile: spec::PROFILE.into(),
             version: 3,
             script: spec::PATCH.into(),
-            settings: Settings::default(),
+            settings: super::options::defaults(),
+            speakers: Default::default(),
             slots: Default::default(),
             automatic: vec![],
             previews: Default::default(),
@@ -344,6 +365,14 @@ impl Data {
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut data: Self = serde_json::from_slice(bytes)?;
         ensure!(
+            data.slots.iter().flatten().chain(&data.automatic).all(|r| r
+                .route
+                .as_ref()
+                .is_none_or(|v| !v.module.starts_with("FK_SCENE_")
+                    && !matches!(v.module.as_str(), "OMAKE.MES" | "SCMODE.MES"))),
+            "collection cannot be a main story save"
+        );
+        ensure!(
             data.profile == spec::PROFILE
                 && matches!(data.version, 1..=3)
                 && data
@@ -359,6 +388,7 @@ impl Data {
                     )
                 && data.script == spec::PATCH
                 && data.settings.valid()
+                && data.speakers.volume.iter().all(|&v| v <= 100)
                 && data.automatic.len() <= 100
                 && data.automatic.iter().all(|r| data.version >= 2
                     && r.valid()
@@ -423,6 +453,53 @@ impl Data {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_voice_defaults_and_invalid_mixer_records() -> Result<()> {
+        let mut old = serde_json::to_value(Data::default())?;
+        old.as_object_mut().unwrap().remove("speakers");
+        let data = Data::decode(&serde_json::to_vec(&old)?)?;
+        assert_eq!(
+            data.speakers.volume,
+            [100, 95, 90, 100, 100, 90, 90, 90, 90, 100]
+        );
+        old["speakers"] = serde_json::to_value(&data.speakers)?;
+        old["speakers"]["volume"][9] = serde_json::json!(101);
+        assert!(Data::decode(&serde_json::to_vec(&old)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn collection_receipts_stay_out_of_story_slots_and_chapter_saves() -> Result<()> {
+        let mut flow = Flow::new(1, false);
+        flow.vm.random_seed = Some(1);
+        flow.vm.label = Some(0);
+        flow.pages = 1;
+        flow.text = "sample".into();
+        for module in ["FK001.MES", "OMAKE.MES", "SCMODE.MES", "FK_SCENE_09.MES"] {
+            flow.module = module.into();
+            for chapter in [false, true] {
+                flow.archiving = chapter;
+                let receipt = Receipt::capture(&flow)?;
+                let mut data = Data::default();
+                if chapter {
+                    data.automatic.push(receipt);
+                } else {
+                    data.slots[0] = Some(receipt);
+                }
+                let restored = Data::decode(&serde_json::to_vec(&data)?);
+                if module == "FK001.MES" {
+                    restored?;
+                } else {
+                    assert_eq!(
+                        restored.err().unwrap().to_string(),
+                        "collection cannot be a main story save"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn upgrade_and_validate_preview_bank_without_replacing_receipts() -> Result<()> {
         let mut old = serde_json::to_value(Data::default())?;

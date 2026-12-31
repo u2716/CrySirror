@@ -41,6 +41,8 @@ impl Slot {
 
 pub(super) struct Show {
     index: i32,
+    /// Motion of the sheet.
+    pose: i32,
     pub id: i32,
     point: [i32; 2],
     delta: [i32; 2],
@@ -78,6 +80,7 @@ impl Show {
             Self {
                 id,
                 index,
+                pose: assets.poses.get(index as usize).map_or(0, |&n| n.max(0)),
                 point,
                 paint,
                 delta: slide(style, assets.canvas),
@@ -181,7 +184,8 @@ impl Stage {
     }
 
     pub fn install(&mut self, show: &Show, atlas: &Atlas, now: u64) -> Result<()> {
-        let mut sprite = Sprite::new(atlas, 0, show.point[0], show.point[1])?;
+        let (frame, _) = atlas.sheet.sample(show.pose, 0)?;
+        let mut sprite = Sprite::new(atlas, frame, show.point[0], show.point[1])?;
         sprite.tracks.pivot = Some([0, 0]);
         sprite.tracks.initial_scale(show.scale);
         if show.ms == 0 {
@@ -384,6 +388,7 @@ fn entry_exit_and_swapping_preserve_local_coordinates() -> Result<()> {
         let local = [offset, 0];
         let show = Show {
             index: id + 10,
+            pose: 0,
             id,
             point: pos.point(local)?,
             local,
@@ -415,5 +420,52 @@ fn entry_exit_and_swapping_preserve_local_coordinates() -> Result<()> {
     stage.animate(300, &mut seed)?;
     assert!(!stage.busy(1, 15));
     assert!(stage.active.contains_key(&2));
+    Ok(())
+}
+
+#[test]
+fn a_figure_takes_the_pose_of_its_table_row() -> Result<()> {
+    // Two poses of one sheet, each on its own page.
+    let mut d = b"SPM VER-2.00\0".to_vec();
+    d.extend(1u32.to_le_bytes());
+    d.extend([0; 44]);
+    d.extend(1u32.to_le_bytes());
+    d.extend(b"a.png\0");
+    let mut sheet = crate::spm::parse(&d)?;
+    sheet.frames = [0, 1]
+        .map(|texture| {
+            vec![crate::spm::Part {
+                rect: [0, 0, 10, 20],
+                source: [0, 0, 10, 20],
+                texture,
+                alpha: 1.,
+            }]
+        })
+        .into();
+    let atlas = Atlas {
+        sheet,
+        textures: ["a.png", "b.png"]
+            .map(|name| Some((name.to_owned(), [10, 20])))
+            .into(),
+    };
+    let mut stage = Stage::default();
+    let show = |pose| Show {
+        index: 3,
+        pose,
+        id: 1,
+        point: [0; 2],
+        local: [0; 2],
+        delta: [0; 2],
+        paint: Default::default(),
+        scale: 100,
+        ms: 0,
+        wait: false,
+    };
+    for (pose, page) in [(0, "a.png"), (1, "b.png")] {
+        stage.install(&show(pose), &atlas, 0)?;
+        let part = &stage.active[&1].sprite.parts[0].1;
+        assert_eq!(part["paint"]["asset"], page);
+    }
+    assert!(stage.install(&show(2), &atlas, 0).is_err());
     Ok(())
 }

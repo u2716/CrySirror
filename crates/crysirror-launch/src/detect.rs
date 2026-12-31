@@ -55,6 +55,7 @@ mod leaf;
 mod illusion;
 mod livemaker;
 mod azsystem;
+mod adv_machines;
 mod comicmaker;
 mod rugp;
 mod lucifen;
@@ -255,6 +256,13 @@ pub fn detect_source_with_entry(dir: &SourcePath, entry: Option<&str>) -> Result
             inputs.insert(scoped(&relative));
         }
     }
+    if matches!(plan.engine, "ArcGameEngine" | "NekoSDK" | "Pajamas") {
+        for key in ["entry", "text", "names"] {
+            if let Some(path) = config[key].as_str().filter(|path| client_dir.join(path).is_file()) {
+                inputs.insert(scoped(path));
+            }
+        }
+    }
     if plan.engine == "RFVP" {
         inputs.extend(with_ext(&names, "hcb").map(|p|scoped(p)));
     }
@@ -358,6 +366,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>, _unity_executable
     if let Some(plan) = lucifen::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = azsystem::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = rugp::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = adv_machines::detect(dir, &names, &name, entry)? { return Ok(plan); }
     if let Some(plan) = comicmaker::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = nexas::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = sugarpot::detect(dir,&names,&name)? {return Ok(plan);}

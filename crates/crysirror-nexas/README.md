@@ -20,15 +20,62 @@ little-endian unsigned 32-bit values. The records below occur in order.
 | Auxiliary strings | Variable | Same framing, independent indices |
 | Trailing records | 68 bytes | Entry ID, eight destination slots, eight defaults |
 
-The parser borrows the input. Instruction indices start at zero in the code
-array. The parser rejects incomplete sections, trailing bytes and the
-distinct zero-prefixed block layout. Original string bytes survive parsing
+Instruction indices start at zero in the code array. The parser rejects
+incomplete sections and trailing bytes. Original string bytes survive parsing
 and the Windows adapter decodes CP932 at the host boundary. See
 [NXSBinEditor BINv1Struct](https://github.com/marcussacana/NXSBinEditor/blob/cfc37d4312cf13baf39bb85a02895bcf3a359d49/NXSBinEditor/Bin.cs)
 for the serialized fields.
 
 See the [engine page](../../docs/wiki/engines/nexas.md) for inspection commands
 and the limits of the profile.
+
+## Files with script functions
+
+Later programs write a second layout. The first profile is the web trial of
+Majikoi! S (PE timestamp `0x4ea646ab`, version 1.20). `Script::parse` tries
+both layouts and accepts the one that uses every byte.
+
+| Order | Section | Contents |
+| --- | --- | --- |
+| 1 | Start code | Runs at each load of the file and sets variables |
+| 2 | Main code | Same 8-byte records |
+| 3 | Strings | Constants of the main code |
+| 4 | Integer names | Their count is the size of the integer bank |
+| 5 | String names | Their count is the size of the string bank |
+| 6 | Trailing records | Same 68-byte records |
+| 7 | Functions, until the end | Number, start code, code, three pools, records |
+
+The program reads the start code and the records of a function, but does not
+use them. `__GLOBAL.bin` holds three pools and a start code: integer names,
+string names and constants of the variables that all files share.
+
+Releases from 2020 on put `VER-1.00` and a NUL byte in front of this layout and
+store UTF-8. `normalize` rewrites their text to CP932. Their host function
+numbers are a third table, which this crate does not know yet. The first call
+stops with an error that says so.
+
+The step function is `0x4e4f70` with the jump table `0x4e5ce8`. Only the
+differences are listed:
+
+| Decimal opcode | Action |
+| --- | --- |
+| 1-3, 27, 30-33, 36-42, 57-60 | No effect |
+| 5 | A nonzero operand resolves the string in A at once |
+| 7 | Bit 15 of the selector calls a function of the file. A missing one does nothing |
+| 9, 25, 26 | A nonzero operand joins or compares strings |
+| 12, 13, 50, 51 | A zero divisor leaves the value |
+| 14, 34, 35, 47-56 | Operand `0xffffffff` takes the index from A and the value from B |
+| 61, 66 | Change the indexed register from number to text, or from text to number |
+| 62 | Return. A nonzero operand returns a string |
+| 63, 64, 65 | Jump behind the operand: always, if A is zero, if A is not zero |
+
+In an index, bit 31 selects the string variables and bit 30 the shared
+variables. An index outside the bank reads and writes one spare cell. String
+results use three buffers in turn. A fourth holds the text of a number.
+
+`adapter/split.rs` translates the 426 host function numbers of this program
+(table `0x57a670`) to the numbers of the older one. Text functions, pointer
+questions and menu settings have no older number and are answered there.
 
 ## TDM45 configuration
 
@@ -102,6 +149,25 @@ with their original entry IDs. This is a compatibility choice for flat
 indices containing repeated leaf names. The generic mount still rejects
 duplicate paths.
 
+Objects are drawn in the order of a number (`0x47fbc0`, in the later program
+`0x4ef8c0`). Pictures without one of the flags 1, 2, 0x40 and 0x80 lie behind
+the stands. The others lie before them in the order 1, 0x40, 2, 0x80. The slot
+decides between pictures of the same kind.
+
+The last column of `Stand.dat` is the motion of the sheet that shows the pose.
+
+A script gives a file name without its archive. The adapter looks in the
+archive where the older program keeps such files, then in all others. The
+programs go on without a file that is not there, and trials rely on this:
+
+- A sheet names the pages of all its frames. Parts on a missing page draw
+  nothing. A sheet without any page is an error.
+- Selector 30 tries `SystemVoice%02d%02d` as Ogg, then as Wave (`0x4095d0`),
+  and stays silent without both. A negative character number means the
+  character of the title.
+- Dialogue without its voice waits for the reader.
+- Function 281 of the second layout makes an empty picture object.
+
 The ordinary x86 dispatcher reads 32-bit values in source order. Tag 1
 indexes the primary byte-string pool. A selector that starts a task or
 wait keeps opcode 7 pending until completion. A fresh code image receives
@@ -135,7 +201,7 @@ image decoding, animation sampling and layer composition.
 | 226–230 | Load the one-based `Rule%02d.fil` from the system pack on a worker. The two u32 dimensions precede one byte per canvas pixel. The adapter retains the outgoing frame during loading and submits a shared soft mask with a 16-level edge. Bits 16, 17 and 18 independently reflect columns, reflect rows and invert the rule levels. |
 | 241–280, 282–287 | Colour, shake, waves, blur, scale, tilt, sampling scale, offset, speed lines, radial lines and independent waits. Selector 282 waits on the pan track. Selector 262 sets the final pixel size. Selectors 265 and 266 set viewport edges and matte RGB. The scene pass reads those tracks at `0x47c456` and divides both sample dimensions by one plus the amount at `0x47d68e`. |
 | 288–342 | Pose replacement, eight entry and exit directions, position exchange, translation, scale, rotation, tilt, shake, opacity and waits. `Stand.dat` column 3 names the sheet. `StandPos.dat` supplies the anchor and off-stage flag. Local offsets follow each actor across swaps. |
-| 343–349 | Begin and close a message and submit a speaker and line. A line at `0x4458bf` sets wait bit 4. The adapter resolves a leading eight-digit `@v` cue and supports `@n`, trailing `@k`, `@h` portrait references and `@s` line sizes. Selector 346 appends text and waits again. |
+| 343–349 | Begin and close a message and submit a speaker and line. A line at `0x4458bf` sets wait bit 4. The adapter resolves a leading eight-digit `@v` cue and supports `@n`, trailing `@k`, `@h` portrait references, `@s` line sizes and `@r` readings (shown without the reading), and skips the marks for pauses and speed. Selector 346 appends text and waits again. |
 | 350–361 | Six independent word banks, even selectors write and odd selectors read. The persistent banks use a separate client-scoped file. |
 | 362–367 | External and local jumps, calls and return. Event jumps resolve the script and label from columns 4 and 5 of `Event.dat`. The target search at `0x51f4b0` selects opcode 27. Parameter binding at `0x51f6b0` stops at a negative destination and substitutes the corresponding default for `99999`. The live adapter retains a caller PC instead of rebuilding it from a saved read marker. |
 

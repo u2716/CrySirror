@@ -273,10 +273,11 @@ mod tests {
         let data = low("0  0 1 0 0  0 0  1");
         let own = whole(&data, 2, 2, OWN)?;
         assert_eq!(own, [66, 66, 66, 255].repeat(4));
-        // A change is against 128: thirty steps up from the half leave two.
+        // Thirty steps of two up from the half of 128 make 124, and what that
+        // lacks to 128 is added twice.
         let mut next = own.clone();
         change(&low("0  0 1 0 11 11 11 10 0  0 0  1"), &mut next, 2, 2, OWN)?;
-        assert_eq!(next[..4], [62, 62, 62, 255]);
+        assert_eq!(next[..4], [58, 58, 58, 255]);
         Ok(())
     }
 

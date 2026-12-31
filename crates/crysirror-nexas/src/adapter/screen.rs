@@ -7,7 +7,9 @@ use serde_json::Value;
 
 // The visual and stand tables (0x424584 / 0x422f18) dispatch to the
 // same raster operations. 0x509680 multiplies RGB, 0x5094d0 multiplies
-// the complement, 0x509820 inverts the sampled pixel.
+// the complement, 0x509820 inverts the sampled pixel. The second program adds
+// the plain mean (4), RGB products (9) and complement products (10), and a
+// softened copy (0x100000) with a radius in the first two parameters.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Paint {
     mirror: [bool; 2],
@@ -15,22 +17,26 @@ pub(super) struct Paint {
 }
 impl Paint {
     pub fn parse(mode: i32, r: i32, g: i32, b: i32) -> Result<Self> {
-        ensure!(mode & !0x3ffff == 0, "unsupported NeXAS paint flags {mode}");
+        ensure!(
+            mode & !0x13ffff == 0 && (mode & 0x100000 == 0 || [r, g] == [0; 2]),
+            "unsupported NeXAS paint flags {mode} with radius {r},{g}"
+        );
         let amount = (r.clamp(0, 100) * 256 / 100) as f32 / 256.;
+        let rgb = [r, g, b].map(|x| f32::from(x as u8) / 255.);
+        let screen = |c: [f32; 3]| Some(json!({"multiply":c.map(|x| 1. - x),"add":c}));
+        let multiply = |c: [f32; 3]| Some(json!({"multiply":c}));
+        let mean = [1. / 3.; 3];
         let filter = match mode & 0xffff {
             0 => None,
-            1 => Some(json!({"dark":1.-amount})),
-            2 => Some(json!({"bright":amount})),
-            3 | 5..=8 => {
-                let rgb = match mode & 0xffff {
-                    3 => [255, 240, 200],
-                    5 => [255, 0, 0],
-                    6 => [0, 255, 0],
-                    7 => [0, 0, 255],
-                    _ => [r, g, b],
-                };
-                Some(json!({"multiply":rgb.map(|x|(x as u8) as f32/255.)}))
-            }
+            1 => multiply([amount; 3]),
+            2 => screen([amount; 3]),
+            3 => multiply([1., 240. / 255., 200. / 255.]),
+            4 => Some(json!({"mono":1.0,"luma_weights":mean})),
+            5 => multiply([1., 0., 0.]),
+            6 => multiply([0., 1., 0.]),
+            7 => multiply([0., 0., 1.]),
+            8 | 9 => multiply(rgb),
+            10 => screen(rgb),
             11 => Some(json!({"invert":1.0})),
             kind => bail!("unsupported NeXAS paint mode {kind}"),
         };
@@ -41,8 +47,14 @@ impl Paint {
     }
     pub fn apply(&self, layer: &mut Value, pivot: [i32; 2]) {
         if let Some(filter) = &self.filter {
+            let tint = layer["filter"]["multiply"].clone();
             for (key, value) in filter.as_object().unwrap() {
                 layer["filter"][key] = value.clone();
+            }
+            if let (Some(tint), Some(own)) = (tint.as_array(), filter["multiply"].as_array()) {
+                let product =
+                    |(a, b): (&Value, &Value)| a.as_f64().unwrap_or(1.) * b.as_f64().unwrap_or(1.);
+                layer["filter"]["multiply"] = tint.iter().zip(own).map(product).collect();
             }
         }
         if self.mirror == [false; 2] {
@@ -61,7 +73,42 @@ impl Paint {
 
 pub(super) struct Atlas {
     pub sheet: Sheet,
-    pub textures: Vec<(String, [u32; 2])>,
+    /// A sheet names the pages of all its frames. Trials leave out the pages that
+    /// they do not show, and the program then draws nothing for them.
+    pub textures: Vec<Option<(String, [u32; 2])>>,
+}
+impl Atlas {
+    pub fn load(
+        storage: &dyn crysirror_core::service::ClientStorage,
+        meta: &dyn crysirror_core::service::ImageMetadata,
+        assets: &Assets,
+        pack: &str,
+        name: &str,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let sheet = assets.sheet(storage, pack, name, check)?;
+        let mut textures = Vec::new();
+        let mut missing = None;
+        for file in &sheet.files {
+            check()?;
+            textures.push(match assets.path(pack, &assets::decode(file)?) {
+                Ok(path) => {
+                    let size = meta.size(&path)?;
+                    Some((path, size))
+                }
+                Err(err) => {
+                    missing = Some(err);
+                    None
+                }
+            });
+        }
+        if let Some(err) = missing
+            && textures.iter().all(Option::is_none)
+        {
+            return Err(err);
+        }
+        Ok(Self { sheet, textures })
+    }
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Position {
@@ -191,7 +238,9 @@ impl Sprite {
             .get(frame as usize)
             .context("bad NeXAS SPM frame")?
         {
-            let (file, [w, h]) = &atlas.textures[part.texture];
+            let Some((file, [w, h])) = &atlas.textures[part.texture] else {
+                continue;
+            };
             let [a, b, c, d] = part.source;
             ensure!(c <= *w && d <= *h, "SPM source outside texture");
             let [dx, dy, width, height] = part.rect;
@@ -221,6 +270,18 @@ impl Sprite {
             tracks: Default::default(),
             remove: false,
         })
+    }
+    /// Place in the draw order. The program adds the slot to a base number that
+    /// the flags select (0x47fbc0, in later programs 0x4ef8c0). The stands have
+    /// their place between the pictures without such a flag and the others.
+    pub fn plane(&self) -> u8 {
+        match self.tracks.flags {
+            f if f & 0x80 != 0 => 4,
+            f if f & 2 != 0 => 3,
+            f if f & 0x40 != 0 => 2,
+            f if f & 1 != 0 => 1,
+            _ => 0,
+        }
     }
     pub fn fade(&mut self, now: u64, ms: u64, to: i32) -> Result<()> {
         ensure!((0..=100).contains(&to), "unsupported sprite opacity");
@@ -667,6 +728,40 @@ impl Screen {
         self.focus
             .filter(|_| pressed(buttons::ENTER | buttons::SPACE))
     }
+    fn draw(&mut self, order: &[(u8, i32)], next: &mut Vec<Value>) -> Result<()> {
+        for &(_, id) in order {
+            let Some(sprite) = self.sprites.get_mut(&id) else {
+                continue;
+            };
+            let start = next.len();
+            for (rect, base) in &sprite.parts {
+                let [x, y, w, h] = *rect;
+                let mut layer = base.clone();
+                let [dx, dy] = sprite.pos.offset;
+                if [dx, dy] != [0, 0] {
+                    layer["rect"] = json!([x.saturating_add(dx), y.saturating_add(dy), w, h]);
+                }
+                layer["opacity"] = json!(
+                    (base["opacity"].as_u64().unwrap_or(255) * u64::from(sprite.opacity) + 127)
+                        / 255
+                );
+                sprite.tracks.apply(
+                    &mut layer,
+                    [
+                        x.saturating_sub(sprite.pos.origin[0]),
+                        y.saturating_sub(sprite.pos.origin[1]),
+                    ],
+                    [w, h],
+                );
+                if self.choices.is_empty() && sprite.button && self.focus == Some(id) {
+                    layer["filter"] = json!({"bright":0.25});
+                }
+                picture::emit(sprite, layer, self.sync_time, [w as u32, h as u32], next)?;
+            }
+            sprite.tracks.history(next, start);
+        }
+        Ok(())
+    }
     pub fn publish(
         &mut self,
         host: &mut dyn HostServices,
@@ -707,42 +802,17 @@ impl Screen {
             rings["filter"]["program"] = json!(program);
             next.push(rings);
         }
+        let mut order: Vec<_> = self
+            .sprites
+            .iter()
+            .map(|(&id, sp)| (sp.plane(), id))
+            .collect();
+        order.sort_unstable();
+        let (behind, front) = order.split_at(order.partition_point(|&(plane, _)| plane == 0));
+        self.draw(behind, &mut next)?;
         self.stage.publish(&mut next);
         self.effects.emit(&mut next);
-        for (&id, sprite) in &mut self.sprites {
-            let start = next.len();
-            for (rect, base) in &sprite.parts {
-                let [x, y, w, h] = *rect;
-                let mut layer = base.clone();
-                let [dx, dy] = sprite.pos.offset;
-                if [dx, dy] != [0, 0] {
-                    layer["rect"] = json!([x.saturating_add(dx), y.saturating_add(dy), w, h]);
-                }
-                layer["opacity"] = json!(
-                    (base["opacity"].as_u64().unwrap_or(255) * u64::from(sprite.opacity) + 127)
-                        / 255
-                );
-                sprite.tracks.apply(
-                    &mut layer,
-                    [
-                        x.saturating_sub(sprite.pos.origin[0]),
-                        y.saturating_sub(sprite.pos.origin[1]),
-                    ],
-                    [w, h],
-                );
-                if self.choices.is_empty() && sprite.button && self.focus == Some(id) {
-                    layer["filter"] = json!({"bright":0.25});
-                }
-                picture::emit(
-                    sprite,
-                    layer,
-                    self.sync_time,
-                    [w as u32, h as u32],
-                    &mut next,
-                )?;
-            }
-            sprite.tracks.history(&mut next, start);
-        }
+        self.draw(front, &mut next)?;
         if [&self.uniform, &self.pan, &self.camera, &self.offset]
             .iter()
             .any(|p| p.offset != [0; 2])
@@ -916,10 +986,23 @@ impl Screen {
     }
 }
 
+/// Marks that only pace the letter animation: digits after the letter, and the
+/// text behind the letter.
+fn pacing(body: &str) -> Option<(usize, &str)> {
+    let mut rest = body.strip_prefix('@')?.chars();
+    let digits = match rest.next()? {
+        't' | 'w' => 4,
+        'o' => 3,
+        'f' | 'i' | 'm' => 2,
+        'a' | 'c' | 'd' | 'e' | 'l' | 'p' | '+' | '-' => 0,
+        _ => return None,
+    };
+    Some((digits, rest.as_str()))
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Dialogue {
     speaker: String,
-    face: Option<String>,
+    pub face: Option<String>,
     lines: Vec<(String, u32)>,
 }
 impl Dialogue {
@@ -937,7 +1020,7 @@ impl Dialogue {
     ) -> Result<()> {
         while !body.is_empty() {
             let (line, size) = self.lines.last_mut().unwrap();
-            if let Some(rest) = body.strip_prefix("@h") {
+            if let Some(rest) = body.strip_prefix("@h").or_else(|| body.strip_prefix("@H")) {
                 let end = rest
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .unwrap_or(rest.len());
@@ -959,6 +1042,25 @@ impl Dialogue {
             } else if let Some(rest) = body.strip_prefix("@k") {
                 // The selector already holds the line until confirmation.
                 ensure!(rest.is_empty(), "unsupported inline NeXAS key wait");
+                body = rest;
+            } else if let Some(rest) = body.strip_prefix("@r") {
+                // Base text and reading, each closed by its own mark.
+                let (base, rest) = rest.split_once('@').context("open NeXAS reading")?;
+                let (_, rest) = rest.split_once('@').context("open NeXAS reading")?;
+                ensure!(line.len() + base.len() < 65536, "NeXAS line too long");
+                line.push_str(base);
+                body = rest;
+            } else if let Some(rest) = body.strip_prefix("@@") {
+                line.push('@');
+                body = rest;
+            } else if let Some((digits, rest)) = pacing(body) {
+                // Speed, pauses and advance marks of the letter animation:
+                // the whole line appears at once here.
+                let (value, rest) = rest.split_at_checked(digits).context("short NeXAS mark")?;
+                ensure!(
+                    value.bytes().all(|n| n.is_ascii_digit()),
+                    "invalid NeXAS text mark"
+                );
                 body = rest;
             } else if let Some(rest) = body.strip_prefix('\n') {
                 let height = *size;
@@ -1011,6 +1113,16 @@ fn continuation_keeps_speaker_and_resolves_face() -> Result<()> {
         vec![("First".into(), 23), ("Second".into(), 50)]
     );
     assert!(line.append("@h../", |_| unreachable!()).is_err());
+    Ok(())
+}
+
+#[test]
+fn pacing_marks_and_readings_leave_the_base_text() -> Result<()> {
+    let mut line = Dialogue::new(String::new());
+    line.append("@a@t0150A@w0500\n@m32@rB@C@ @@D@e@k", |_| unreachable!())?;
+    assert_eq!(line.lines, vec![("A".into(), 23), ("B @D".into(), 23)]);
+    assert!(line.append("@t01x0", |_| unreachable!()).is_err());
+    assert!(line.append("@w05", |_| unreachable!()).is_err());
     Ok(())
 }
 
@@ -1168,8 +1280,26 @@ fn paint_combines_reflection_with_existing_transform() -> Result<()> {
     Paint::parse(0x10001, 50, 100, 100)?.apply(&mut layer, [50, 50]);
     assert_eq!(layer["transform"]["scale_x"], -2.);
     assert_eq!(layer["transform"]["pivot_x"], 3);
-    assert_eq!(layer["filter"]["dark"], 0.5);
+    assert_eq!(layer["filter"]["multiply"], json!([0.5, 0.5, 0.5]));
     assert!(Paint::parse(0x40000, 0, 0, 0).is_err());
+    // A softened copy without a radius is the picture itself.
+    assert!(Paint::parse(0x100000, 0, 0, 100)?.filter.is_none());
+    assert!(Paint::parse(0x100000, 4, 4, 100).is_err());
+    Ok(())
+}
+
+#[test]
+fn colour_products_and_complements() -> Result<()> {
+    let mut layer = json!({"filter":{"multiply":[0.5,1.,1.]}});
+    Paint::parse(9, 0, 255, 255)?.apply(&mut layer, [0; 2]);
+    assert_eq!(layer["filter"]["multiply"], json!([0., 1., 1.]));
+    let mut layer = json!({});
+    Paint::parse(10, 255, 0, 0)?.apply(&mut layer, [0; 2]);
+    assert_eq!(layer["filter"]["multiply"], json!([0., 1., 1.]));
+    assert_eq!(layer["filter"]["add"], json!([1., 0., 0.]));
+    let mut layer = json!({});
+    Paint::parse(4, 100, 100, 100)?.apply(&mut layer, [0; 2]);
+    assert_eq!(layer["filter"]["mono"], 1.);
     Ok(())
 }
 
@@ -1217,5 +1347,48 @@ fn rgb_retargets_without_covering_the_scene() -> Result<()> {
     assert_eq!(screen.rgb[0].offset, [48, 96]);
     assert_eq!(screen.rgb[1].offset, [144, 0]);
     assert!(screen.scene_busy(267));
+    Ok(())
+}
+
+#[test]
+fn parts_on_a_page_that_is_not_there_draw_nothing() -> Result<()> {
+    // One frame with one part on the only page.
+    let mut data = b"SPM VER-2.00\0".to_vec();
+    for word in [
+        1i32, 1, 50, 20, -25, -10, 25, 10, 0, 0, 0, 0, 0, -25, -10, 25, 10, 50, 20, 8, 4, 58, 24,
+        0, 128, 0, 1,
+    ] {
+        data.extend(word.to_le_bytes());
+    }
+    data.extend(b"tile.png\0");
+    let sheet = crate::spm::parse(&data)?;
+    let page = |there: bool| there.then(|| ("tile.png".to_owned(), [64, 32]));
+    let mut atlas = Atlas {
+        sheet,
+        textures: vec![page(false)],
+    };
+    assert!(Sprite::new(&atlas, 0, 5, 5)?.parts.is_empty());
+    atlas.textures = vec![page(true)];
+    let parts = Sprite::new(&atlas, 0, 5, 5)?.parts;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].0, [-20, -5, 50, 20]);
+    Ok(())
+}
+
+#[test]
+fn flags_put_pictures_behind_or_before_the_stands() -> Result<()> {
+    let mut screen = Screen::default();
+    // Slots 0 to 4: background, topmost, front, both upper flags, plain again.
+    for (id, flags) in [4, 0x80, 1 | 4, 2 | 0x40, 0].into_iter().enumerate() {
+        let layer = json!({"slot": id, "rect": [0, 0, 8, 8], "paint": {"kind": "solid"}});
+        let sprite = Sprite::plain([0, 0, 8, 8], layer, flags);
+        screen.sprites.insert(id as i32, sprite);
+    }
+    let planes = screen.sprites.values().map(Sprite::plane);
+    assert_eq!(planes.collect::<Vec<_>>(), [0, 4, 1, 3, 0]);
+    let mut layers = Vec::new();
+    screen.draw(&[(1, 2), (3, 3), (4, 1)], &mut layers)?;
+    let slots: Vec<_> = layers.iter().filter_map(|l| l["slot"].as_i64()).collect();
+    assert_eq!(slots, [2, 3, 1]);
     Ok(())
 }

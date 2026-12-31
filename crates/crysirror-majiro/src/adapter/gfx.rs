@@ -318,6 +318,24 @@ impl Gfx {
         dst: u32,
         f: impl FnOnce(&Plane, &mut Plane, Option<&Plane>, Option<&mut Plane>) -> R,
     ) -> Option<R> {
+        let src_alpha_id = self.pages.get(&src)?.alpha;
+        let target_alpha = self.pages.get(&dst)?.alpha;
+        let used = [Some(src), src_alpha_id];
+        if target_alpha != Some(dst) && !used.contains(&Some(dst)) && (target_alpha.is_none() || !used.contains(&target_alpha)) {
+            // Different pictures: move the target out for the call. A copy of
+            // both pictures per drawn tile is far too slow on the console.
+            let mut page = self.pages.remove(&dst)?;
+            let mut alpha = target_alpha.and_then(|a| self.pages.remove(&a));
+            let result = self.pages.get(&src).map(|source| {
+                let mask = src_alpha_id.and_then(|a| self.pages.get(&a)).map(|p| &p.plane);
+                f(&source.plane, &mut page.plane, mask, alpha.as_mut().map(|p| &mut p.plane))
+            });
+            self.pages.insert(dst, page);
+            if let (Some(id), Some(alpha)) = (target_alpha, alpha) {
+                self.pages.insert(id, alpha);
+            }
+            return result;
+        }
         let source = self.pages.get(&src)?.clone();
         let src_alpha = source.alpha.and_then(|a| self.pages.get(&a)).map(|p| p.plane.clone());
         let dst_alpha_id = self.pages.get(&dst)?.alpha;
@@ -418,12 +436,11 @@ impl Gfx {
                     }
                     let t = s.transparency;
                     if src == u32::MAX {
-                        let temp = s.temp.clone().unwrap();
-                        let mask = s.temp_mask.clone();
-                        if let Some(page) = self.pages.get_mut(&page) {
-                            match &mask {
-                                Some(m) => planes::masked_blend(&temp, m, r, &mut page.plane, None, a, t),
-                                None => planes::blend(&temp, r, &mut page.plane, a, t),
+                        // Borrow the picture: a copy per tile cost 50 ms a frame.
+                        if let (Some(temp), Some(page)) = (&s.temp, self.pages.get_mut(&page)) {
+                            match &s.temp_mask {
+                                Some(m) => planes::masked_blend(temp, m, r, &mut page.plane, None, a, t),
+                                None => planes::blend(temp, r, &mut page.plane, a, t),
                             }
                         }
                     } else {
@@ -1740,5 +1757,51 @@ impl MajiroVm {
             _ => return Ok(None),
         };
         Ok(Some(out))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn page(g: &mut Gfx, format: PlaneFormat, value: u8) -> u32 {
+        let mut plane = Plane::new(2, 1, format).unwrap();
+        plane.pixels.fill(value);
+        g.alloc_page(plane).unwrap()
+    }
+    #[test]
+    fn a_pair_call_changes_only_the_target_and_its_mask() {
+        let mut g = Gfx::default();
+        let (src, src_mask) = (page(&mut g, PlaneFormat::Bgr24, 1), page(&mut g, PlaneFormat::Index8, 2));
+        let (dst, dst_mask) = (page(&mut g, PlaneFormat::Bgr24, 3), page(&mut g, PlaneFormat::Index8, 4));
+        g.pages.get_mut(&src).unwrap().alpha = Some(src_mask);
+        g.pages.get_mut(&dst).unwrap().alpha = Some(dst_mask);
+        g.with_pair(src, dst, |s, d, sa, da| {
+            d.pixels.fill(s.pixels[0] + 10);
+            da.unwrap().pixels.fill(sa.unwrap().pixels[0] + 10);
+        })
+        .unwrap();
+        let first = |id: u32| g.pages[&id].plane.pixels[0];
+        assert_eq!([src, src_mask, dst, dst_mask].map(first), [1, 2, 11, 12]);
+    }
+    #[test]
+    fn a_pair_call_reads_the_old_pixels_of_a_shared_page() {
+        let mut g = Gfx::default();
+        let (a, b, mask) = (page(&mut g, PlaneFormat::Bgr24, 1), page(&mut g, PlaneFormat::Bgr24, 3), page(&mut g, PlaneFormat::Index8, 5));
+        g.pages.get_mut(&a).unwrap().alpha = Some(mask);
+        g.pages.get_mut(&b).unwrap().alpha = Some(mask);
+        // The same picture on both sides.
+        g.with_pair(a, a, |s, d, _, _| {
+            d.pixels.fill(9);
+            assert_eq!(s.pixels[0], 1);
+        })
+        .unwrap();
+        // Two pictures with one common mask.
+        g.with_pair(a, b, |_, _, sa, da| {
+            da.unwrap().pixels.fill(7);
+            assert_eq!(sa.unwrap().pixels[0], 5);
+        })
+        .unwrap();
+        assert_eq!([a, b, mask].map(|id| g.pages[&id].plane.pixels[0]), [9, 3, 7]);
+        assert!(g.with_pair(a, 99, |_, _, _, _| ()).is_none());
+        assert_eq!(g.pages.len(), 3);
     }
 }

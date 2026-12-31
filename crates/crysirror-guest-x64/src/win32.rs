@@ -540,7 +540,7 @@ fn call_named(m: &mut Machine, name: &str) -> Res<Out> {
         "GetVersionExW" => {
             m.w32(a + 4, 10)?;
             m.w32(a + 8, 0)?;
-            m.w32(a + 12, 19045)?;
+            m.w32(a + 12, 26100)?; // Windows 11 24H2, NT 10.0
             m.w32(a + 16, 2)?;
             m.write(a + 20, &[0; 256])?;
             ret!(1)

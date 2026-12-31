@@ -38,7 +38,7 @@ CrySirror matches the game executable and its ARC archives, including `script.ar
 
 ## References
 
-[Fuyukuru 1.01 routes and saves](../../../crates/crysirror-silky/FUYUKURU.md)
+[Fuyukuru 1.01 routes, saves, collections and settings](../../../crates/crysirror-silky/FUYUKURU.md)
 
 [Adapter guide](../../../crates/crysirror-silky/README.md)
 

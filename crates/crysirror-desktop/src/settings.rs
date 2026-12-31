@@ -129,6 +129,8 @@ pub fn application_input(
                 app.navigation.controller_samples()
             },
             extended_keys: 0,
+            touches: Vec::new(),
+            touch_gesture: None,
         };
         let (d, p) = app.navigation.navigation_buttons();
         if !app.host.model.visible {

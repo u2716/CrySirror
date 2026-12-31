@@ -1,9 +1,14 @@
 //! Host for profiles which enter via START, not a precomputed opening.
 mod backlog;
+mod bonus;
+#[cfg(test)]
+mod bonus_tests;
 mod checkpoint;
+mod collection_view;
 mod credits;
 mod display;
 mod flow;
+mod options;
 mod photo;
 mod presentation;
 mod preview;
@@ -37,6 +42,8 @@ struct Assets {
     buttons: Vec<profile::Button>,
     slot_areas: Vec<profile::Area>,
     log_areas: Vec<profile::Area>,
+    controls: options::Controls,
+    gallery: bonus::Gallery,
     rules: BTreeMap<u16, Arc<crysirror_core::image_processing::RgbaImage>>,
     loops: BTreeMap<String, crysirror_resource::WaveLoop>,
     data: Data,
@@ -73,6 +80,8 @@ impl Assets {
             "save atlas"
         );
         Ok(Self {
+            gallery: bonus::Gallery::load(s, &scripts.catalogue)?,
+            controls: options::Controls::load(s)?,
             log_areas: spec::log_areas(s)?,
             slot_areas: profile::areas(
                 s,
@@ -91,6 +100,7 @@ impl Assets {
 enum Screen {
     Running,
     Title,
+    Collection,
     Message,
     Choice,
     Movie,
@@ -147,13 +157,14 @@ struct Restore {
 enum Write {
     Settings,
     Slot(usize),
-    Rolling,
+    // Persist without leaving the active selector (rolling archive or music volume).
+    Silent,
     Exit,
 }
 enum Job {
     Open(Arc<dyn AssetReader>),
     Stored(Box<Data>, Write),
-    Archived(Box<Data>),
+    Persisted(Box<Data>),
     Loaded(Restore),
 }
 pub(super) struct Controller {
@@ -170,6 +181,8 @@ struct Session {
     buttons: Vec<profile::Button>,
     slot_areas: Vec<profile::Area>,
     log_areas: Vec<profile::Area>,
+    controls: options::Controls,
+    gallery: bonus::Gallery,
     rules: BTreeMap<u16, String>,
     data: Data,
     sound: Sound,
@@ -180,6 +193,12 @@ struct Session {
     job: Option<Task<Job>>,
     screen: Screen,
     menu: Option<Menu>,
+    preferences: options::Panel,
+    confirm: options::Dialog,
+    close: Option<options::Dialog>,
+    window_offset: i32,
+    window_drag: Option<(i32, i32)>,
+    hint_since: u64,
     pressed: Option<usize>,
     hover: Option<usize>,
     clock: MessageClock,
@@ -201,7 +220,7 @@ struct Session {
     bank: slots::Bank,
     capture: Option<Box<preview::Capture>>,
     thumbnails: [Option<String>; 8],
-    overwrite: Option<usize>,
+    pending_slot: Option<usize>,
     last: BTreeMap<u32, Value>,
     notice: String,
     notice_time: u64,
@@ -292,6 +311,8 @@ impl Session {
             buttons: a.buttons,
             slot_areas: a.slot_areas,
             log_areas: a.log_areas,
+            controls: a.controls,
+            gallery: a.gallery,
             log: Default::default(),
             rules,
             photos: photo::Photos::default(),
@@ -303,6 +324,12 @@ impl Session {
             job: None,
             screen: Screen::Running,
             menu: None,
+            preferences: Default::default(),
+            confirm: Default::default(),
+            close: None,
+            window_offset: 0,
+            window_drag: None,
+            hint_since: 0,
             pressed: None,
             hover: None,
             clock: MessageClock::default(),
@@ -322,7 +349,7 @@ impl Session {
             bank: Default::default(),
             capture: None,
             thumbnails: Default::default(),
-            overwrite: None,
+            pending_slot: None,
             snow: None,
             last: BTreeMap::new(),
             notice: String::new(),
@@ -331,6 +358,9 @@ impl Session {
         })
     }
     fn publish_progress(&mut self) {
+        if self.gallery.recall.is_some() {
+            return;
+        }
         self.flow.collect_flags();
         self.data.progress.merge(&self.flow.earned);
         self.flow.earned = Default::default();
@@ -353,6 +383,7 @@ impl Session {
         if let Some(i) = slot {
             ensure!(
                 matches!(self.screen, Screen::Message | Screen::Choice)
+                    && self.gallery.recall.is_none()
                     && i < candidate.slots.len(),
                 "invalid save request"
             );
@@ -369,7 +400,7 @@ impl Session {
     fn archive(&mut self, h: &mut dyn HostServices, pool: &TaskPool) -> Result<()> {
         let mut candidate = self.data.clone();
         candidate.rotate(&self.flow)?;
-        self.write(h, pool, candidate, Write::Rolling)
+        self.write(h, pool, candidate, Write::Silent)
     }
     fn write(
         &mut self,
@@ -383,8 +414,8 @@ impl Session {
             cancel.check()?;
             candidate.store(storage.as_ref())?;
             let data = Box::new(candidate);
-            Ok(if matches!(write, Write::Rolling) {
-                Job::Archived(data)
+            Ok(if matches!(write, Write::Silent) {
+                Job::Persisted(data)
             } else {
                 Job::Stored(data, write)
             })
@@ -416,10 +447,15 @@ impl Session {
         rec: Receipt,
     ) -> Result<()> {
         let scripts = self.scripts.clone();
+        let scene = self.gallery.recall.as_ref().map(|r| r.id);
         let storage = h.storage(self.client)?;
         self.job = Some(pool.spawn(move |cancel| {
             cancel.check()?;
-            let flow = rec.restore(&scripts)?;
+            let flow = if scene.is_some() {
+                rec.restore_in(&scripts, scene)?
+            } else {
+                rec.restore(&scripts)?
+            };
             flow.check_assets(storage.as_ref())?;
             let reader = flow
                 .looping
@@ -474,7 +510,7 @@ impl Session {
             .as_ref()
             .filter(|_| restored)
             .map(|c| c.voice_frame);
-        self.sound.voice_at(
+        self.sound.present_voice(
             h,
             self.client,
             if frame == Some(None) {
@@ -482,8 +518,9 @@ impl Session {
             } else {
                 self.flow.voice.as_deref()
             },
-            &self.data.settings,
+            &self.data,
             frame.flatten(),
+            restored || self.data.settings.stop_voice,
         )
     }
     fn prepare_photos(&mut self, h: &mut dyn HostServices) -> Result<bool> {
@@ -501,7 +538,7 @@ impl Session {
         }
         if let Some(Restore { flow, reader }) = self.restoring.take() {
             self.bank = slots::Bank::Manual;
-            self.overwrite = None;
+            self.pending_slot = None;
             self.menu = None;
             self.auto = false;
             self.skip = false;
@@ -524,6 +561,7 @@ impl Session {
                 self.sound.play_music_member(h, self.client, track)?;
             }
             self.flow = *flow;
+            self.gallery.returned = false;
             self.publish_progress();
             self.snow = None;
             if self.flow.archiving {
@@ -558,7 +596,7 @@ impl Session {
             Err(e) => return Err(e),
         };
         self.job = None;
-        if let Job::Archived(data) = done {
+        if let Job::Persisted(data) = done {
             self.data = *data;
             if self.flow.archiving {
                 self.flow.reply(None)?;
@@ -570,7 +608,7 @@ impl Session {
             return Ok(());
         }
         self.bank = slots::Bank::Manual;
-        self.overwrite = None;
+        self.pending_slot = None;
         self.menu = None;
         if !matches!(done, Job::Open(_)) {
             self.auto = false;
@@ -594,18 +632,22 @@ impl Session {
                 self.surface = Some(surface.relative().to_string());
                 self.flow.reply(None)?;
             }
-            Job::Archived(_) => unreachable!(),
+            Job::Persisted(_) => unreachable!(),
             Job::Stored(data, write) => {
                 self.data = *data;
                 self.notice = match write {
                     Write::Slot(7) => "Quick saved".into(),
                     Write::Slot(i) => format!("Saved {:03}", i + 1),
-                    Write::Settings => "Saved".into(),
+                    Write::Settings => {
+                        self.auto = self.data.settings.auto && self.screen == Screen::Message;
+                        self.start = h.now_ms();
+                        String::new()
+                    }
                     Write::Exit => {
                         self.exiting = true;
                         String::new()
                     }
-                    Write::Rolling => unreachable!(),
+                    Write::Silent => unreachable!(),
                 };
             }
             Job::Loaded(_) => unreachable!(),
@@ -621,7 +663,7 @@ impl Session {
         let c = self.client;
         let now = h.now_ms();
         self.sound.poll(h, c)?;
-        self.sound.update_gains(h, c, &self.data.settings)?;
+        self.sound.update_gains(h, c, &self.data)?;
         if self.capture.is_some() {
             self.poll_capture(h, pool)?;
             return Ok(false);
@@ -636,10 +678,21 @@ impl Session {
         let pressed = input.buttons_pressed;
         let advance = pressed & (buttons::MOUSE_LEFT | buttons::ENTER | buttons::WHEEL_DOWN) != 0;
         let cancel = pressed & (buttons::MOUSE_RIGHT | buttons::ESCAPE) != 0;
-        if self.read_only && !self.data.has_read(&self.flow) {
+        if self.close.is_some() {
+            self.track_clock = None;
+            self.window_drag = None;
+            self.pressed = None;
+            self.close_input(h, pool, input, cancel)?;
+            return Ok(false);
+        }
+        if self.read_only && self.gallery.recall.is_none() && !self.data.has_read(&self.flow) {
             self.skip = false;
         }
-        let fast = self.skip || input.buttons_down & buttons::CTRL != 0;
+        let fast = self.skip
+            || (input.buttons_down & buttons::CTRL != 0
+                && (!self.data.settings.read_only_skip
+                    || self.gallery.recall.is_some()
+                    || self.data.has_read(&self.flow)));
         if self.menu.is_some() {
             self.track_clock = None;
             return self.menu_input(h, pool, input, cancel);
@@ -648,6 +701,10 @@ impl Session {
             *t = (*t + 1) % snow::PERIOD;
         }
         match self.screen {
+            Screen::Collection => {
+                self.collection_input(h, pool, input)?;
+                return Ok(false);
+            }
             Screen::Title => {
                 self.hover = self
                     .buttons
@@ -658,12 +715,13 @@ impl Session {
                     .or_else(|| (pressed & buttons::ENTER != 0).then_some(0));
                 match choice {
                     Some(0) => {
-                        if self.flow.pages > 0 {
+                        if self.flow.pages > 0 || self.gallery.returned {
                             self.restart(h)?;
                             self.new_game = true;
                             return Ok(false);
                         }
                         self.flow.movies = self.data.settings.movies;
+                        self.auto = self.data.settings.auto;
                         self.flow.reply(Some(1))?;
                         self.screen = Screen::Running;
                         self.notice.clear();
@@ -683,6 +741,7 @@ impl Session {
                     Some(3) => self.menu = Some(Menu::Settings),
                     Some(4) => {
                         self.menu = Some(Menu::Bonus);
+                        self.gallery.title_pointer = None;
                         self.hover = None;
                     }
                     Some(5) => self.menu = Some(Menu::Exit),
@@ -729,7 +788,15 @@ impl Session {
             Screen::Running => {}
         }
         if let Some(wait) = &mut self.wait {
+            let double = self.data.settings.effects == 1;
             let skip = fast || advance || cancel || self.data.settings.effects == 2;
+            let advance_surface = |t: &mut room::SurfaceTween| {
+                t.advance(skip);
+                if double && !t.done() {
+                    t.advance(false);
+                }
+                t.done()
+            };
             match wait {
                 Wait::Time(until) if now < *until && !fast && !advance && !cancel => {
                     return Ok(false);
@@ -749,28 +816,25 @@ impl Session {
                     return Ok(false);
                 }
                 Wait::Cover { reveal, tween } => {
-                    tween.advance(skip);
-                    if !tween.done() {
+                    if !advance_surface(tween) {
                         return Ok(false);
                     }
                     self.flow.covered = !*reveal;
                 }
                 Wait::Surface(tween) => {
-                    tween.advance(skip);
-                    if !tween.done() {
+                    if !advance_surface(tween) {
                         return Ok(false);
                     }
                     self.flow.finish_surface()?;
                 }
                 Wait::Stage(tween) => {
-                    tween.advance(skip);
-                    if !tween.done() {
+                    if !advance_surface(tween) {
                         return Ok(false);
                     }
                     self.flow.finish_join()?;
                 }
                 Wait::Transition(t) => {
-                    t.step += 1;
+                    t.step += 1 + u32::from(double);
                     if !skip && t.step < t.steps {
                         return Ok(false);
                     }
@@ -781,8 +845,7 @@ impl Session {
                     }
                 }
                 Wait::Blend(tween) => {
-                    tween.advance(skip);
-                    if !tween.done() {
+                    if !advance_surface(tween) {
                         return Ok(false);
                     }
                     self.flow.previous = None;
@@ -803,8 +866,23 @@ impl Session {
                     self.flow.reply(None)?;
                     return Ok(false);
                 }
+                Gallery(tab) => {
+                    if self.gallery.recall.is_some() {
+                        ensure!(tab == 1, "unexpected recall destination");
+                        self.finish_recall(h, true)?;
+                    } else {
+                        self.open_collection(h, tab)?;
+                    }
+                    return Ok(false);
+                }
                 Title => {
-                    if self.flow.pages != 0 {
+                    if self.gallery.leaving {
+                        self.gallery.leaving = false;
+                        self.gallery.returned = true;
+                        self.gallery.title_pointer = None;
+                        self.hover = None;
+                        self.menu = Some(Menu::Bonus);
+                    } else if self.flow.pages != 0 {
                         // MAIN returned through the script, including all teardown.
                         // The Log survives title changes in this process.
                         self.skip = false;
@@ -813,6 +891,7 @@ impl Session {
                     }
                     if self.new_game {
                         self.new_game = false;
+                        self.auto = self.data.settings.auto;
                         self.flow.reply(Some(1))?;
                         continue;
                     }
@@ -821,14 +900,17 @@ impl Session {
                     return Ok(false);
                 }
                 Archive => {
+                    ensure!(self.gallery.recall.is_none(), "archive in recall");
                     self.archive(h, pool)?;
                     return Ok(false);
                 }
                 Choice => {
-                    self.skip = false;
-                    self.auto = false;
+                    self.skip &= self.data.settings.continue_skip;
+                    self.auto &= self.data.settings.continue_auto;
                     self.message(h, false)?;
-                    self.archive(h, pool)?;
+                    if self.data.settings.choice_save {
+                        self.archive(h, pool)?;
+                    }
                     return Ok(false);
                 }
                 Join(steps) => self.wait = Some(Wait::Stage(room::SurfaceTween::new(None, steps))),
@@ -921,9 +1003,12 @@ impl Session {
     }
 
     fn restart(&mut self, h: &mut dyn HostServices) -> Result<()> {
+        self.gallery.returned = false;
+        self.window_drag = None;
+        self.window_offset = 0;
         self.wait = None;
         self.bank = slots::Bank::Manual;
-        self.overwrite = None;
+        self.pending_slot = None;
         self.pointed = None;
         self.focus = None;
         self.silence(h)?;
@@ -947,6 +1032,16 @@ impl Session {
 impl VmAdapter for Controller {
     fn engine_id(&self) -> &'static str {
         "silky"
+    }
+    fn request_close(&mut self) -> bool {
+        let Some(s) = &mut self.active else {
+            return false;
+        };
+        // The host may ask again while waiting for a write or a modal answer.
+        if s.menu != Some(Menu::Exit) && !s.exiting {
+            s.close.get_or_insert_with(Default::default);
+        }
+        true
     }
     fn snapshot_schema(&self) -> u32 {
         1
@@ -980,11 +1075,15 @@ impl VmAdapter for Controller {
         if let Some(s) = &self.active {
             let f = &s.flow;
             data["phase"] = json!(format!("{:?}", s.screen).to_lowercase());
+            data["settings"] = json!(s.data.settings);
+            data["speakers"] = json!(s.data.speakers);
+            data["hidden"] = json!(s.hidden);
             data["log"] = s.log.summary();
+            data["collection"] = s.gallery.summary();
             data["progress"] = json!(s.data.progress.summary());
             data["scenario"] = json!({"module":f.module,"pc":f.vm.pc,"label":f.vm.label,"pages":f.pages,
                 "background":f.bg.path,"portrait":f.portrait,"music":f.music,"voice":f.voice,"movies":f.results,"frames":s.movie_frames,
-                "hover":s.hover,"menu":s.menu.map(|m|format!("{m:?}")),"shown":s.shown,"auto":s.auto,"skip":s.skip,
+                "hover":s.hover,"menu":if s.close.is_some(){Some("Exit".to_string())}else{s.menu.map(|m|format!("{m:?}"))},"shown":s.shown,"auto":s.auto,"skip":s.skip,
                 "archives":s.data.automatic.len(),"options":f.choices.len(),"history":f.history,"var18":f.vm.vars.global_int(18).ok(),
                 "stage":f.planes,"track":f.track,"loop":f.looping,"overlay":f.bg.overlay,"snow":f.snow,"prepared":s.sound.prepared,
                 "last":s.data.last,"restored":s.restored,"notice":s.notice});

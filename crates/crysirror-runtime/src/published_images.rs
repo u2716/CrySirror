@@ -97,6 +97,10 @@ impl PublishedImages {
             .map_err(|_| Error::Invalid("uploaded resource lease lock"))?;
         let key = (client, path.to_owned());
         if state.entries.contains_key(&key) {
+            // A layer or checkpoint may still be holding this content after
+            // the previous owner released it. The upload renews ownership,
+            // so dropping that layer must not reclaim the reissued path.
+            state.retired.remove(&key);
             return Ok(());
         }
         if state

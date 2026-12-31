@@ -3,10 +3,13 @@
 //! beside them.
 use crate::{
     areas::Pick,
+    extra::Extra,
     files::{Answer, Files, Halt},
     keyboard::Keyboard,
     kn,
     model::{Command, Given, Kind, Object, Pointer, Script, Value},
+    overlay::Overlay,
+    paper::Paper,
     shape::{ONE, Shape},
     sound::Sounds,
     stage::{HIDDEN, Job, LOCKED, Period, Stage},
@@ -45,6 +48,9 @@ pub(crate) struct Input {
     pub wheel: i32,
     /// Held to read fast.
     pub fast: bool,
+    /// Asks for a save at once, and for what was read.
+    pub keep: bool,
+    pub back: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +93,8 @@ pub(crate) enum Wait {
     Media { key: String, until: Option<u64>, skip: bool, stop: bool },
     Job(u64),
     Move(u64),
+    /// Until pictures that follow each other have ended.
+    Reel(u64),
     #[serde(skip)]
     Own(kn::Scene),
     /// The user looks for a save.
@@ -161,6 +169,11 @@ pub(crate) struct Machine {
     pub ui: Vec<Json>,
     pub rain: kn::Rain,
     pub eye: kn::Eye,
+    pub extra: Extra,
+    pub overlays: BTreeMap<i32, Overlay>,
+    pub papers: Vec<(Paper, Option<String>)>,
+    /// Saves that a script protects.
+    pub locked: BTreeSet<i32>,
 }
 
 impl Machine {
@@ -206,6 +219,10 @@ impl Machine {
             ui: vec![],
             rain: kn::Rain::default(),
             eye: kn::Eye::default(),
+            extra: Extra::default(),
+            overlays: BTreeMap::new(),
+            papers: vec![],
+            locked: BTreeSet::new(),
             files,
             world,
         };
@@ -359,6 +376,7 @@ impl Machine {
             return Ok(());
         }
         self.beside();
+        self.turn_pages(h)?;
         if !matches!(self.wait, Some(Wait::Keys { .. })) {
             self.keys.clear();
         }
@@ -786,6 +804,7 @@ impl Machine {
                 over || !self.sounds.playing(key)
             }
             Wait::Job(id) => !self.jobs.iter().any(|(own, _)| own == id),
+            Wait::Reel(id) => !self.extra.runs.iter().any(|own| own.id == *id),
             Wait::Move(id) => !self.moves.iter().any(|(own, _)| own == id),
             Wait::Own(scene) => self.scene(h, scene)?,
             Wait::Browse => false,
@@ -848,6 +867,18 @@ impl Machine {
     }
     pub fn show(&mut self, h: &mut dyn HostServices, i: usize, picture: &Slot, at: [i32; 2], now: bool, mode: u8) -> Answer {
         self.turn_dial(h)?;
+        if let Slot::Object(key) = picture
+            && let Some(all) = self.extra.sorted.get(key).cloned()
+        {
+            let mut arts = vec![];
+            for (by, key) in &all {
+                if let Some(image) = self.files.image(key)? {
+                    arts.push(Art::picture(&image.picture, [at[0] + by[0] + image.at[0], at[1] + by[1] + image.at[1]]));
+                }
+            }
+            self.stage.draw(i, arts);
+            return Ok(());
+        }
         let image = self.files.slot(picture)?;
         if mode == 1 {
             if let Some(image) = image {

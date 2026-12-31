@@ -22,7 +22,7 @@ fn image(name: &str, size: [i32; 2]) -> Image {
         pixels: vec![].into(),
         bin: Default::default(),
     };
-    Image { size, at: [0; 2], picture: Arc::new(picture) }
+    Image { size, at: [0; 2], picture: Arc::new(picture), facts: crate::files::Facts::flat(size) }
 }
 /// The screen, a hidden box, a wall and a sprite before it.
 fn stage() -> Stage {

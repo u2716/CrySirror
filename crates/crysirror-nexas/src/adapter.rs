@@ -10,14 +10,15 @@ mod quake;
 mod receivers;
 mod save;
 mod screen;
+mod split;
 mod stage;
 use self::{
     assets::Assets,
     screen::{Atlas, Screen, Sprite},
 };
 use crate::{
-    Script,
-    vm::{Argument, Machine, Stop},
+    Layout, Script,
+    vm::{Argument, Machine, Memory, Stop},
 };
 use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::{
@@ -47,11 +48,11 @@ enum Return {
     Local(usize),
     External {
         #[serde(skip)]
-        code: Arc<[u8]>,
+        script: Arc<Script>,
         name: String,
         #[serde(with = "crate::vm::MachineState")]
         machine: Machine,
-        vars: Vec<i32>,
+        vars: Memory,
     },
 }
 
@@ -63,7 +64,7 @@ enum Wait {
     Field(i32, [i32; 3], Task<Atlas>),
     FieldAlpha(i32),
     Preload(i32, String, Task<Arc<[u8]>>),
-    Receiver(i32, String, [i32; 3], [i32; 8], Task<Arc<[u8]>>),
+    Receiver(i32, String, [i32; 3], [i32; 8], Task<Arc<Script>>),
     Saving(Task<()>),
     Loading(Task<Box<Session>>),
     Slots(bool),
@@ -72,7 +73,7 @@ enum Wait {
     Notice,
     Movie(String),
     Script {
-        task: Task<Arc<[u8]>>,
+        task: Task<Arc<Script>>,
         name: String,
         label: u32,
         args: [i32; 8],
@@ -90,7 +91,6 @@ enum Wait {
     Camera(u16),
     Picture(i32, String, [i32; 2], i32, screen::Paint, Task<[u32; 2]>),
 
-    Voice(Task<String>),
     Time(u64),
     SkippableTime(u64),
     Key,
@@ -151,11 +151,11 @@ struct Session {
 
     #[serde(with = "crate::vm::MachineState")]
     machine: Machine,
-    vars: Vec<i32>,
+    vars: Memory,
     banks: [BTreeMap<i32, i32>; 6],
     returns: Vec<Return>,
     #[serde(skip)]
-    code: Arc<[u8]>,
+    script: Arc<Script>,
     name: String,
     window_flag: bool,
     sprite_sources: BTreeMap<i32, SpriteSource>,
@@ -172,6 +172,12 @@ struct Session {
     wait: Option<Wait>,
     halted: bool,
     last_selector: Option<u16>,
+    /// The number that the script itself used for the last call.
+    #[serde(skip)]
+    issued: Option<u16>,
+    /// The input of this frame, for scripts that ask for the pointer.
+    #[serde(skip)]
+    input: InputFrame,
     history_enabled: bool,
     pending_choices: BTreeMap<i32, String>,
     chapter: String,
@@ -206,26 +212,59 @@ fn random(seed: &mut u32) -> i32 {
 fn duration(value: i32) -> u64 {
     (ticks(value) * 1000).div_ceil(60)
 }
-fn message(line: &str) -> Result<(Option<String>, String)> {
+/// Splits the voice cue from a line. The older program takes eight digits, the
+/// newer one every following letter, digit and underscore.
+fn message(line: &str, layout: Layout) -> Result<(Option<String>, String)> {
     let (voice, body) = if let Some(rest) = line.strip_prefix("@v") {
-        let (cue, body) = rest.split_at_checked(8).context("short NeXAS voice cue")?;
-        ensure!(
-            cue.bytes().all(|n| n.is_ascii_digit()),
-            "bad NeXAS voice cue"
-        );
+        let (cue, body) = match layout {
+            Layout::Single => {
+                let (cue, body) = rest.split_at_checked(8).context("short NeXAS voice cue")?;
+                ensure!(
+                    cue.bytes().all(|n| n.is_ascii_digit()),
+                    "bad NeXAS voice cue"
+                );
+                (cue, body)
+            }
+            Layout::Split => {
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                ensure!(end > 0, "empty NeXAS voice cue");
+                rest.split_at(end)
+            }
+        };
         (Some(cue.to_owned()), body)
     } else {
         (None, line)
     };
     Ok((voice, body.replace("@n", "\n")))
 }
-fn filename(script: &Script<'_>, arg: Argument) -> Result<String> {
-    ensure!(arg.tag == 1, "expected string argument");
-    assets::decode(
-        crate::strings(script.strings)
-            .nth(arg.value as usize)
-            .context("bad NeXAS string index")?,
-    )
+/// The strings that the arguments of one call name by index.
+#[derive(Clone, Copy)]
+struct Names<'a> {
+    script: &'a Script,
+    texts: &'a [Vec<u8>],
+}
+impl<'a> Names<'a> {
+    fn raw(self, arg: Argument) -> Result<&'a [u8]> {
+        ensure!(arg.tag == 1, "expected string argument");
+        let index = arg.value as usize;
+        match self.script.layout {
+            Layout::Single => self.script.main.strings.get(index),
+            Layout::Split => self.texts.get(index).map(Vec::as_slice),
+        }
+        .context("bad NeXAS string index")
+    }
+}
+fn filename(names: Names<'_>, arg: Argument) -> Result<String> {
+    assets::decode(names.raw(arg)?)
+}
+/// The variables of a script that no other script has set yet.
+fn blank(script: &Script) -> Memory {
+    match script.layout {
+        Layout::Single => vec![0; 65536].into(),
+        Layout::Split => Memory::default(),
+    }
 }
 fn integer<const N: usize>(args: &[Argument]) -> Result<[i32; N]> {
     ensure!(
@@ -243,35 +282,6 @@ fn moving(sp: &Sprite, kind: u16) -> bool {
         _ => sp.pos.moving() || sp.motion.is_some() || sp.tracks.busy(),
     }
 }
-fn voice(
-    pool: &TaskPool,
-    host: &mut dyn HostServices,
-    client: ClientId,
-    root: String,
-    cue: String,
-) -> Result<Wait> {
-    let storage = host.storage(client)?;
-    ensure!(
-        !cue.contains(['/', '\\', ':']) && !cue.is_empty(),
-        "invalid voice name"
-    );
-    Ok(Wait::Voice(pool.spawn(move |cancel| {
-        for pack in ["voice", "voice2", "voice3", "voice4"] {
-            cancel.check()?;
-            for extension in ["ogg", "wav"] {
-                let name = cue
-                    .strip_suffix(".ogg")
-                    .or_else(|| cue.strip_suffix(".wav"))
-                    .unwrap_or(&cue);
-                let asset = format!("{root}/{pack}/{name}.{extension}");
-                if storage.exists(&VfsPath::new(Mount::Asset, &asset)?) {
-                    return Ok(asset);
-                }
-            }
-        }
-        bail!("unresolved NeXAS voice {cue}")
-    })?))
-}
 fn load_atlas(
     pool: &TaskPool,
     host: &mut dyn HostServices,
@@ -283,15 +293,14 @@ fn load_atlas(
     let storage = host.storage(client)?;
     let meta = host.image_metadata(client)?;
     Ok(pool.spawn(move |cancel| {
-        let sheet = assets.sheet(storage.as_ref(), pack, &name, &|| cancel.check())?;
-        let mut textures = Vec::new();
-        for file in &sheet.files {
-            cancel.check()?;
-            let path = assets.path(pack, &assets::decode(file)?)?;
-            let size = meta.size(&path)?;
-            textures.push((path, size));
-        }
-        Ok(Atlas { sheet, textures })
+        Atlas::load(
+            storage.as_ref(),
+            meta.as_ref(),
+            &assets,
+            pack,
+            &name,
+            &|| cancel.check(),
+        )
     })?)
 }
 fn play(
@@ -309,7 +318,7 @@ fn play(
     let parameters = AudioParameters {
         looping,
         bus: match channel {
-            80 => crysirror_core::service::PcmBus::Voice,
+            80 | 82 => crysirror_core::service::PcmBus::Voice,
             1 => crysirror_core::service::PcmBus::Ui,
             _ => crysirror_core::service::PcmBus::Sfx,
         },
@@ -476,10 +485,10 @@ impl Adapter {
                 }
             }
             Wait::Receiver(id, name, labels, args, task) => {
-                let Some(bytes) = task.try_take()? else {
+                let Some(script) = task.try_take()? else {
                     return Ok(false);
                 };
-                let child = receivers::Receiver::new(name.clone(), bytes, *labels, *args)?;
+                let child = receivers::Receiver::new(name.clone(), script, *labels, *args)?;
                 s.children.insert(*id, child);
             }
             Wait::Preload(id, path, task) => {
@@ -581,8 +590,7 @@ impl Adapter {
                             s.replay = Some(event);
                             s.wait = Some(Wait::Script {
                                 task: self.pool.spawn(move |cancel| {
-                                    Ok(assets::read(storage.as_ref(), &path, &|| cancel.check())?
-                                        .into())
+                                    assets::script(storage.as_ref(), &path, &|| cancel.check())
                                 })?,
                                 name: name.clone(),
                                 label: *label,
@@ -628,7 +636,7 @@ impl Adapter {
                 loaded.restored = true;
                 loaded.epoch = Some((host.now_ms(), loaded.time));
                 loaded.screen.previous = std::mem::take(&mut s.screen.previous);
-                for channel in s.sound_slots.keys().copied().chain([0, 80, 81]) {
+                for channel in s.sound_slots.keys().copied().chain([0, 80, 81, 82]) {
                     host.submit_audio(
                         self.client,
                         AudioRequest::Stop {
@@ -651,15 +659,20 @@ impl Adapter {
                 args,
                 save,
             } => {
-                let Some(code) = task.try_take()? else {
+                let Some(script) = task.try_take()? else {
                     return Ok(false);
                 };
-                let script = Script::parse(&code)?;
-                let mut vars = vec![0; 65536];
+                // The newer program keeps the values and loads only the start
+                // values of the file over them.
+                let mut vars = match script.layout {
+                    Layout::Single => blank(&script),
+                    Layout::Split if *save => s.vars.clone(),
+                    Layout::Split => std::mem::take(&mut s.vars),
+                };
                 let mut machine = Machine::at_entry(&script, &mut vars, *label, *args)?;
                 machine.suspend_marks = s.machine.suspend_marks;
                 let previous = Return::External {
-                    code: std::mem::replace(&mut s.code, code),
+                    script: std::mem::replace(&mut s.script, script),
                     name: std::mem::take(&mut s.name),
                     machine: std::mem::replace(&mut s.machine, machine),
                     vars: std::mem::replace(&mut s.vars, vars),
@@ -689,13 +702,6 @@ impl Adapter {
                     "NeXAS movie ended without playback: {:?}",
                     info.phase
                 );
-            }
-            Wait::Voice(task) => {
-                let Some(path) = task.try_take()? else {
-                    return Ok(false);
-                };
-                s.wait = Some(play(host, self.client, &path, 80, false, 100)?);
-                return Ok(false);
             }
             Wait::Picture(id, path, [x, y], flags, paint, task) => {
                 let Some([w, h]) = task.try_take()? else {
@@ -906,8 +912,12 @@ impl Adapter {
         if self.assets.is_none() {
             if let Some(task) = self.loading.as_mut() {
                 if let Some(assets) = task.try_take()? {
-                    self.state.name = "System.bin".to_owned();
-                    self.state.code = assets.code.clone();
+                    let s = &mut self.state;
+                    s.name = "System.bin".to_owned();
+                    s.script = assets.script.clone();
+                    s.vars = blank(&s.script);
+                    s.vars.global = assets.globals.clone();
+                    s.machine = Machine::load(&s.script, &mut s.vars)?;
                     self.state.banks = assets.saved_flags.clone();
                     self.assets = Some(Arc::new(assets));
                     self.loading = None;
@@ -925,6 +935,7 @@ impl Adapter {
         let (base, origin) = *self.state.epoch.get_or_insert((0, 0));
         let now = origin.saturating_add(host_now.saturating_sub(base));
         self.state.time = now;
+        self.state.input = input;
         if self.state.restore_channel.is_some() {
             let s = &mut self.state;
             if let Some(Wait::Audio(ticket, _)) = &s.wait {
@@ -987,7 +998,12 @@ impl Adapter {
             if child.ready()? {
                 child.swap(&mut self.state);
                 self.state.active_child = Some(id);
-                let budget = remaining.min(256);
+                let slice = match self.state.script.layout {
+                    Layout::Single => 256,
+                    // Its child routines run to their end in every frame.
+                    Layout::Split => 8192,
+                };
+                let budget = remaining.min(slice);
                 let before = self.state.machine.steps();
                 let run = self.execute(host, InputFrame::default(), budget, false);
                 remaining = remaining.saturating_sub(
@@ -1044,12 +1060,11 @@ impl Adapter {
             return Ok(VmYield::Halted);
         }
         let assets = self.assets.as_ref().unwrap();
-        let code = self.state.code.clone();
-        let script = Script::parse(&code)?;
         let s = &mut self.state;
+        let script = s.script.clone();
         let end = s.machine.steps().saturating_add(u64::from(budget));
         while s.machine.steps() < end {
-            let (op, args) = match s.machine.run(
+            let (issued, args, texts) = match s.machine.run(
                 &script,
                 &mut s.vars,
                 true,
@@ -1060,9 +1075,39 @@ impl Adapter {
                     return Ok(VmYield::Halted);
                 }
                 Stop::Budget => break,
-                Stop::Call { selector, args } => (selector, args),
+                Stop::Call {
+                    selector,
+                    args,
+                    texts,
+                } => (selector, args, texts),
             };
             s.calls += 1;
+            s.issued = Some(issued);
+            let names = Names {
+                script: &script,
+                texts: &texts,
+            };
+            let (op, args) = match script.layout {
+                Layout::Single => (issued, args),
+                Layout::Split => {
+                    s.last_selector = None;
+                    match split::call(s, assets, host, client, issued, args, names)? {
+                        split::Call::Known(op, args) => (op, args),
+                        split::Call::Value(value) => {
+                            s.machine.complete(value)?;
+                            continue;
+                        }
+                        split::Call::Text(text) => {
+                            s.machine.complete_text(text)?;
+                            continue;
+                        }
+                        split::Call::Wait(wait) => {
+                            s.wait = Some(wait);
+                            break;
+                        }
+                    }
+                }
+            };
             s.last_selector = Some(op);
             let a = &args[..];
             let mut value = 0;
@@ -1071,7 +1116,7 @@ impl Adapter {
                     let [arg] = a else {
                         bail!("expected configuration name")
                     };
-                    let file = filename(&script, *arg)?;
+                    let file = filename(names, *arg)?;
                     ensure!(
                         file.eq_ignore_ascii_case("System.dat"),
                         "unsupported NeXAS configuration {file}"
@@ -1180,15 +1225,13 @@ impl Adapter {
                         bail!("invalid byte lookup")
                     };
                     ensure!(string.tag == 1 && index.tag == 0, "invalid byte lookup");
-                    let raw = crate::strings(script.strings)
-                        .nth(string.value as usize)
-                        .context("bad string index")?;
+                    let raw = names.raw(*string)?;
                     value = i32::from(raw.get(index.value as usize).copied().unwrap_or(0));
                 }
                 14 => {
                     // 0x44f440 raises wait bit 0x8000 until the movie owner finishes.
                     ensure!(a.len() == 3, "bad movie request");
-                    let name = filename(&script, a[0])?;
+                    let name = filename(names, a[0])?;
                     ensure!(
                         !name.contains(['/', '\\', ':'])
                             && name.to_ascii_lowercase().ends_with(".mpg"),
@@ -1199,7 +1242,11 @@ impl Adapter {
                         (0..=100).contains(&volume) && mode == 0,
                         "unsupported NeXAS movie parameters"
                     );
-                    let asset = VfsPath::new(Mount::Asset, &format!("Movie/{name}"))?;
+                    // Short movies of the story lie in the effect archive.
+                    let asset = assets
+                        .path("effect", &name)
+                        .unwrap_or_else(|_| format!("Movie/{name}"));
+                    let asset = VfsPath::new(Mount::Asset, &asset)?;
                     let surface = host.media_request(
                         client,
                         MediaRequest::Play {
@@ -1234,7 +1281,7 @@ impl Adapter {
                 1 => {
                     integer::<0>(a)?;
                     s.screen.reset();
-                    s.vars.fill(0);
+                    s.vars.clear();
                     s.banks[0].clear();
                     s.returns.clear();
                     s.sprite_sources.clear();
@@ -1257,7 +1304,7 @@ impl Adapter {
                     let [label, flag] = a else {
                         bail!("invalid notice")
                     };
-                    let text = filename(&script, *label)?;
+                    let text = filename(names, *label)?;
                     let [modal] = integer(&[*flag])?;
                     s.screen.notice = Some(text);
                     if modal != 0 {
@@ -1316,7 +1363,7 @@ impl Adapter {
                     let [arg] = a else {
                         bail!("missing section label")
                     };
-                    s.subtitle = filename(&script, *arg)?;
+                    s.subtitle = filename(names, *arg)?;
                 }
                 40..=43 | 47..=49 | 51 | 53 | 54 | 58 | 59 => {
                     integer::<0>(a)?;
@@ -1344,13 +1391,13 @@ impl Adapter {
                     }
                 }
                 60..=64 => {
-                    let file = filename(&script, *a.first().context("missing document name")?)?
+                    let file = filename(names, *a.first().context("missing document name")?)?
                         .replace('\\', "/");
                     if op == 60 {
                         ensure!(
                             a.len() == 3
-                                && filename(&script, a[1])?.is_empty()
-                                && filename(&script, a[2])?.is_empty(),
+                                && filename(names, a[1])?.is_empty()
+                                && filename(names, a[2])?.is_empty(),
                             "external command arguments unavailable"
                         );
                     } else {
@@ -1428,29 +1475,31 @@ impl Adapter {
                 50 => {
                     // 0x44f790 formats into a stack buffer discarded by the epilogue.
                     ensure!(a.len() == 9, "bad diagnostic arguments");
-                    filename(&script, a[0])?;
+                    filename(names, a[0])?;
                     integer::<8>(&a[1..])?;
                 }
                 30 => {
                     let [cue, character] = integer(a)?;
-                    let file = format!(
-                        "SystemVoice{character:02}{:02}.ogg",
-                        cue.checked_add(1).context("voice cue")?
-                    );
-                    s.wait = Some(play(
-                        host,
-                        client,
-                        &assets.path("system", &file)?,
-                        1,
-                        false,
-                        100,
-                    )?);
+                    // A negative number means the character of the title. A voice
+                    // that no archive has stays silent.
+                    let character = if character < 0 {
+                        s.voice_character
+                    } else {
+                        character
+                    };
+                    let cue = cue.checked_add(1).context("voice cue")?;
+                    if character >= 0
+                        && let Some(path) =
+                            assets.system_voice(&format!("SystemVoice{character:02}{cue:02}"))
+                    {
+                        s.wait = Some(play(host, client, &path, 1, false, 100)?);
+                    }
                 }
                 33 => {
                     let [name] = a else {
                         bail!("bad NeXAS chapter name")
                     };
-                    s.chapter = filename(&script, *name)?;
+                    s.chapter = filename(names, *name)?;
                 }
                 37 => {
                     s.restored = false;
@@ -1474,7 +1523,7 @@ impl Adapter {
                         ensure!(a.len() == 9, "bad picture arguments");
                         (
                             integer::<1>(&a[..1])?[0],
-                            assets.path("system", &filename(&script, a[1])?)?,
+                            assets.path("system", &filename(names, a[1])?)?,
                             integer(&a[2..])?,
                         )
                     } else {
@@ -1484,7 +1533,7 @@ impl Adapter {
                             .visuals
                             .get(index as usize)
                             .context("invalid visual")?;
-                        let prefix = filename(&script, a[2])?;
+                        let prefix = filename(names, a[2])?;
                         (
                             id,
                             assets.path("visual", &format!("{prefix}{base}"))?,
@@ -1505,7 +1554,7 @@ impl Adapter {
                     ensure!(a.len() == if op == 69 { 6 } else { 7 }, "bad SPM arguments");
                     let [id] = integer(&a[..1])?;
                     ensure!((0..512).contains(&id), "bad sprite slot");
-                    let name = filename(&script, a[1])?;
+                    let name = filename(names, a[1])?;
                     let [frame, phase, x, y, flags] = if op == 70 {
                         integer(&a[2..])?
                     } else {
@@ -1528,7 +1577,7 @@ impl Adapter {
                     }
                 }
                 71..=76 => {
-                    let (id, picture) = picture::create(op, a, &script, &s.screen)?;
+                    let (id, picture) = picture::create(op, a, names, &s.screen)?;
                     s.screen.sprites.insert(id, picture);
                     s.sprite_sources.remove(&id);
                 }
@@ -1703,7 +1752,7 @@ impl Adapter {
                     ensure!(a.len() == 5, "bad particle field");
                     let [id] = integer(&a[..1])?;
                     ensure!((0..1000).contains(&id), "invalid particle field slot");
-                    let name = filename(&script, a[1])?;
+                    let name = filename(names, a[1])?;
                     s.wait = Some(Wait::Field(
                         id,
                         integer(&a[2..])?,
@@ -1738,7 +1787,7 @@ impl Adapter {
                         "invalid or nested child slot"
                     );
                     if !s.children.contains_key(&id) {
-                        let mut name = filename(&script, a[1])?;
+                        let mut name = filename(names, a[1])?;
                         if name.to_ascii_lowercase().ends_with(".src") {
                             name.truncate(name.len() - 4);
                             name.push_str(".bin");
@@ -1746,7 +1795,7 @@ impl Adapter {
                         let path = assets.path("script", &name)?;
                         let storage = host.storage(client)?;
                         let task = self.pool.spawn(move |cancel| {
-                            Ok(assets::read(storage.as_ref(), &path, &|| cancel.check())?.into())
+                            assets::script(storage.as_ref(), &path, &|| cancel.check())
                         })?;
                         s.wait = Some(Wait::Receiver(
                             id,
@@ -1770,7 +1819,7 @@ impl Adapter {
                     value = i32::from(s.active_child == Some(id) || s.children.contains_key(&id));
                 }
                 161..=165 => {
-                    let (id, path) = receivers::preload(op, a, &script, assets)?;
+                    let (id, path) = receivers::preload(op, a, names, assets)?;
                     let storage = host.storage(client)?;
                     let name = path.clone();
                     let task = self.pool.spawn(move |cancel| {
@@ -1803,7 +1852,7 @@ impl Adapter {
                         (0..16).contains(&id) && flags == 0,
                         "unsupported choice slot or flags"
                     );
-                    s.pending_choices.insert(id, filename(&script, *label)?);
+                    s.pending_choices.insert(id, filename(names, *label)?);
                 }
                 169 | 170 => {
                     let [initial, cancel, time, policy] = if op == 169 {
@@ -2262,28 +2311,37 @@ impl Adapter {
                 345 | 346 => {
                     let line = if op == 345 {
                         ensure!(a.len() == 4, "bad NeXAS dialogue");
-                        let [_speaker, _line] = integer(&a[..2])?;
-                        let speaker = filename(&script, a[2])?;
-                        let line = filename(&script, a[3])?;
-                        s.screen.dialogue = Some(screen::Dialogue::new(speaker));
+                        let [_speaker, index] = integer(&a[..2])?;
+                        let speaker = filename(names, a[2])?;
+                        let line = filename(names, a[3])?;
+                        let mut dialogue = screen::Dialogue::new(speaker);
+                        // Files with functions give the stand whose face shows.
+                        dialogue.face = (script.layout == Layout::Split)
+                            .then(|| assets.faces.get(usize::try_from(index).ok()?))
+                            .flatten()
+                            .and_then(|file| assets.path("face", file).ok());
+                        s.screen.dialogue = Some(dialogue);
                         line
                     } else {
                         // 0x445900 appends to the current line and sets wait bit 4.
                         ensure!(a.len() == 1, "bad NeXAS dialogue continuation");
-                        filename(&script, a[0])?
+                        filename(names, a[0])?
                     };
-                    let (cue, body) = message(&line)?;
+                    let (cue, body) = message(&line, script.layout)?;
                     s.screen
                         .dialogue
                         .as_mut()
                         .context("NeXAS continuation without dialogue")?
                         .append(&body, |file| assets.path("face", file))?;
-                    if let Some(cue) = cue.filter(|_| !s.suppress_voice) {
-                        s.cue_time[1] = 0;
-                        s.wait = Some(voice(&self.pool, host, client, self.root.clone(), cue)?);
-                    } else {
-                        s.wait = Some(Wait::Key);
-                    }
+                    let cue = cue.filter(|_| !s.suppress_voice);
+                    // A line without its voice file goes on in silence.
+                    s.wait = Some(match cue.and_then(|cue| assets.voice(&cue)) {
+                        Some(path) => {
+                            s.cue_time[1] = 0;
+                            play(host, client, path, 80, false, 100)?
+                        }
+                        None => Wait::Key,
+                    });
                 }
                 350..=361 => {
                     let bank = &mut s.banks[usize::from((op - 350) / 2)];
@@ -2333,7 +2391,7 @@ impl Adapter {
                     } else {
                         ensure!(a.len() == 10, "bad external call");
                         let [label] = integer(&a[1..2])?;
-                        (filename(&script, a[0])?, label as u32, integer(&a[2..])?)
+                        (filename(names, a[0])?, label as u32, integer(&a[2..])?)
                     };
                     if name.to_ascii_lowercase().ends_with(".src") {
                         name.truncate(name.len() - 4);
@@ -2343,9 +2401,7 @@ impl Adapter {
                     let path = assets.path("script", &name)?;
                     let storage = host.storage(client)?;
                     let task = self.pool.spawn(move |cancel| {
-                        let bytes = assets::read(storage.as_ref(), &path, &|| cancel.check())?;
-                        Script::parse(&bytes)?;
-                        Ok(Arc::<[u8]>::from(bytes))
+                        assets::script(storage.as_ref(), &path, &|| cancel.check())
                     })?;
                     s.wait = Some(Wait::Script {
                         task,
@@ -2359,7 +2415,7 @@ impl Adapter {
                     let [label, p0, p1, p2, p3, p4, p5, p6, p7] = integer(a)?;
                     if op == 366 {
                         ensure!(s.returns.len() < 16, "NeXAS return stack overflow");
-                        s.returns.push(Return::Local(s.machine.pc()));
+                        s.returns.push(Return::Local(s.machine.site()));
                     }
                     s.machine.enter(
                         &script,
@@ -2375,15 +2431,16 @@ impl Adapter {
                     match site {
                         Return::Local(site) => s.machine.resume_after(&script, site)?,
                         Return::External {
-                            code,
+                            script,
                             name,
                             machine,
                             vars,
                         } => {
-                            s.code = code;
+                            s.script = script;
                             s.name = name;
                             s.machine = machine;
-                            s.vars = vars;
+                            // Shared variables keep what the called file wrote.
+                            s.vars.local = vars.local;
                             s.machine.complete(0)?;
                             break;
                         }
@@ -2395,9 +2452,11 @@ impl Adapter {
                         bail!("invalid voice request")
                     };
                     [s.voice_character] = integer(std::slice::from_ref(character))?;
-                    let cue = filename(&script, *name)?;
-                    s.cue_time[1] = 0;
-                    s.wait = Some(voice(&self.pool, host, client, self.root.clone(), cue)?);
+                    let cue = filename(names, *name)?;
+                    if let Some(path) = assets.voice(&cue) {
+                        s.cue_time[1] = 0;
+                        s.wait = Some(play(host, client, path, 80, false, 100)?);
+                    }
                 }
                 369 => {
                     integer::<0>(a)?;
@@ -2427,7 +2486,7 @@ impl Adapter {
                         rest.len() == if op == 374 { 7 } else { 5 },
                         "bad named sound arguments"
                     );
-                    let file = format!("{}.ogg", filename(&script, rest[0])?);
+                    let file = format!("{}.ogg", filename(names, rest[0])?);
                     // The SE constructor at 0x42019c uses the same timed
                     // initial/target gain layout as paired BGM playback.
                     let [time, target, initial, pan, rate, repeat] = if op == 374 {
@@ -2562,7 +2621,6 @@ impl VmAdapter for Adapter {
                     | Wait::Receiver(..)
                     | Wait::Saving(_)
                     | Wait::Loading(_)
-                    | Wait::Voice(_)
                     | Wait::Rule { .. }
                     | Wait::Picture(..)
                     | Wait::Script { .. }
@@ -2585,7 +2643,7 @@ impl VmAdapter for Adapter {
                 self.state.name,
                 self.state.machine.pc(),
                 self.state.machine.source_line(),
-                self.state.last_selector
+                self.state.issued
             ))
         })?;
         // Keep the outgoing frame intact while the worker reads its reveal mask.
@@ -2635,7 +2693,6 @@ impl VmFactory for Factory {
             loading: None,
             assets: None,
             state: Session {
-                vars: vec![0; 65536],
                 seed: 1,
                 ..Default::default()
             },
@@ -2657,12 +2714,17 @@ mod tests {
             [0, 17, 500, 3000]
         );
         assert_eq!(
-            message("@v01234567A@nB")?,
+            message("@v01234567A@nB", Layout::Single)?,
             (Some("01234567".into()), "A\nB".into())
         );
-        assert!(message("@v/../x123bad").is_err());
-        assert!(message("@v123").is_err());
-        assert_eq!(message("plain")?, (None, "plain".into()));
+        assert!(message("@v/../x123bad", Layout::Single).is_err());
+        assert!(message("@v123", Layout::Single).is_err());
+        assert_eq!(message("plain", Layout::Split)?, (None, "plain".into()));
+        assert_eq!(
+            message("@vS212_A1_0001「x」", Layout::Split)?,
+            (Some("S212_A1_0001".into()), "「x」".into())
+        );
+        assert!(message("@v「x」", Layout::Split).is_err());
         Ok(())
     }
     #[test]

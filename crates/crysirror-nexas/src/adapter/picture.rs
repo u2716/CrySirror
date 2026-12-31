@@ -37,7 +37,7 @@ pub(super) fn vacant(screen: &Screen, mut start: i32, end: i32) -> i32 {
 pub(super) fn create(
     op: u16,
     a: &[Argument],
-    script: &Script<'_>,
+    names: Names<'_>,
     screen: &Screen,
 ) -> Result<(i32, Sprite)> {
     let id = integer::<1>(a.get(..1).context("missing picture ID")?)?[0];
@@ -46,9 +46,9 @@ pub(super) fn create(
     let (rect, tail) = match op {
         71 | 72 => {
             ensure!(a.len() == 14, "invalid text picture");
-            let font = filename(script, a[1])?;
+            let font = filename(names, a[1])?;
             let (text, size) = if op == 71 {
-                (filename(script, a[2])?, integer::<1>(&a[3..4])?[0])
+                (filename(names, a[2])?, integer::<1>(&a[3..4])?[0])
             } else {
                 let [a, b] = integer(&a[2..4])?;
                 let bytes = [a as u8, b as u8];

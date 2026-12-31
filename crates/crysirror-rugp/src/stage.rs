@@ -153,6 +153,10 @@ pub(crate) fn shown(art: Art, part: f32) -> Art {
     let part = (part.max(0.0) * 255.0).round() as u8;
     if part == 255 { art } else { art.with("opacity", json!(part)) }
 }
+/// Light is added as in the original, byte by byte.
+pub(crate) fn added() -> serde_json::Value {
+    json!({"stored_byte": {"mode": "add"}})
+}
 fn multiply(part: f32) -> serde_json::Value {
     json!({"multiply": [part, part, part]})
 }

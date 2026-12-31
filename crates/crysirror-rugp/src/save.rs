@@ -95,6 +95,8 @@ pub(crate) struct State {
     rain: kn::Rain,
     #[serde(default)]
     eye: kn::Eye,
+    #[serde(default)]
+    extra: crate::extra::Extra,
     /// Uploads by what they show.
     pictures: BTreeMap<String, String>,
 }
@@ -109,11 +111,20 @@ struct File {
 struct Global {
     tables: BTreeMap<String, Held>,
     seen: BTreeMap<String, BTreeSet<u32>>,
+    /// Saves that are not to be written over.
+    #[serde(default)]
+    locked: BTreeSet<i32>,
 }
 
 /// Properties of layers that drawings of this player have.
 const PROPERTIES: [&str; 4] = ["opacity", "filter", "blend", "transform"];
 
+/// Only the last part of a path counts.
+fn named(path: &str) -> String {
+    let own = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let safe: String = own.chars().map(|c| if c.is_alphanumeric() || "-_".contains(c) { c } else { '_' }).collect();
+    format!("files/{safe}.json")
+}
 fn slot_name(slot: i32) -> String {
     format!("save{slot:02}.json")
 }
@@ -171,7 +182,8 @@ impl Machine {
     /// Reads what holds for all games.
     pub fn recall(&mut self) {
         let global = self.store.get(GLOBAL).and_then(|bytes| serde_json::from_slice::<Global>(bytes).ok());
-        if let Some(Global { tables, seen }) = global {
+        if let Some(Global { tables, seen, locked }) = global {
+            self.locked = locked;
             self.vars.0.extend(tables);
             self.seen = seen;
         }
@@ -179,7 +191,7 @@ impl Machine {
         if let Some(settings) = settings {
             self.settings = settings;
         }
-        self.sounds.enabled = [self.settings.music, self.settings.effects, self.settings.voices];
+        self.sounds.levels = [self.settings.music, self.settings.effects, self.settings.voices].map(|on| f32::from(u8::from(on)));
     }
     pub fn learn(&mut self) -> Result<()> {
         if std::mem::take(&mut self.learned) {
@@ -187,13 +199,14 @@ impl Machine {
             let global = Global {
                 tables: tables.map(|(key, held)| (key.clone(), held.clone())).collect(),
                 seen: self.seen.clone(),
+                locked: self.locked.clone(),
             };
             self.store.put(GLOBAL, serde_json::to_vec(&global)?);
         }
         Ok(())
     }
     pub fn set_settings(&mut self, settings: Settings) -> Result<()> {
-        self.sounds.enabled = [settings.music, settings.effects, settings.voices];
+        self.sounds.levels = [settings.music, settings.effects, settings.voices].map(|on| f32::from(u8::from(on)));
         self.store.put(SETTINGS, serde_json::to_vec(&settings)?);
         self.settings = settings;
         Ok(())
@@ -213,19 +226,50 @@ impl Machine {
         }
     }
     pub fn has_slot(&self, slot: i32) -> bool {
-        self.store.get(&slot_name(slot)).is_some()
+        self.store.get(&slot_name(slot)).is_some_and(|own| !own.is_empty())
     }
     pub fn save_slot(&mut self, slot: i32, time: String) -> Result<()> {
+        if self.locked.contains(&slot) {
+            log::warn!("rUGP: save {slot} is not to be written over");
+            return Ok(());
+        }
         let file = File { time, caption: self.caption.clone(), state: self.state() };
         self.store.put(&slot_name(slot), serde_json::to_vec(&file)?);
         Ok(())
     }
+    /// A place without anything in it is an empty file.
+    pub fn delete_slot(&mut self, slot: i32) {
+        if self.has_slot(slot) && !self.locked.contains(&slot) {
+            self.store.put(&slot_name(slot), vec![]);
+        }
+    }
     pub fn load_slot(&mut self, slot: i32) {
-        let bytes = self.store.get(&slot_name(slot));
+        let bytes = self.store.get(&slot_name(slot)).filter(|own| !own.is_empty());
         match bytes.map(|bytes| serde_json::from_slice::<File>(bytes)) {
             Some(Ok(file)) => self.wait = Some(Wait::Load(Box::new(file.state))),
             Some(Err(error)) => log::warn!("rUGP: save {slot} cannot be read: {error}"),
             None => {}
+        }
+    }
+
+    /// Saves into a file that a script names.
+    pub fn save_as(&mut self, name: &str, time: String) -> Result<()> {
+        if !name.is_empty() {
+            let file = File { time, caption: self.caption.clone(), state: self.state() };
+            self.store.put(&named(name), serde_json::to_vec(&file)?);
+        }
+        Ok(())
+    }
+    /// Loads such a file and tells an object of the loaded game that it did:
+    /// 1. There is 2 without a file, and 3 for one that cannot be read.
+    pub fn load_as(&mut self, name: &str, goal: Option<String>) {
+        let found = self.store.get(&named(name)).map(|bytes| serde_json::from_slice::<File>(bytes));
+        match found {
+            Some(Ok(mut file)) => {
+                file.state.vars.0.extend(goal.map(|key| (key, Held::Number(1))));
+                self.wait = Some(Wait::Load(Box::new(file.state)));
+            }
+            other => self.set(goal.as_ref(), Held::Number(if other.is_some() { 3 } else { 2 })),
         }
     }
 
@@ -280,6 +324,7 @@ impl Machine {
             sounds: self.sounds.lasting(),
             rain: self.rain.clone(),
             eye: self.eye.clone(),
+            extra: self.extra.clone(),
             pictures: BTreeMap::new(),
         };
         let mut pictures = BTreeMap::new();
@@ -391,6 +436,8 @@ impl Machine {
         self.dial = (state.dial.0, all_back(state.dial.1, &new));
         self.rain = state.rain;
         self.eye = state.eye;
+        self.extra = state.extra;
+        self.overlays.clear();
         self.keys.clear();
         self.close_keyboard();
         self.hidden = false;

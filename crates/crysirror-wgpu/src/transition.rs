@@ -6,6 +6,9 @@
 use crysirror_scene::layer::TransitionFrame;
 use wgpu::util::DeviceExt;
 
+#[path = "presentation_background.rs"]
+mod presentation_background;
+
 struct FrameTex {
     texture: wgpu::Texture,
     /// View in the presentation format: render passes write through it.
@@ -38,6 +41,7 @@ pub(super) struct TransitionPipelines {
 pub(crate) struct Transitions {
     pipelines: std::sync::Arc<TransitionPipelines>,
     encode: bool,
+    background: Option<presentation_background::Background>,
     frames: Option<Frames>,
     mask: Option<(String, wgpu::Texture, wgpu::TextureView)>,
 }
@@ -276,7 +280,7 @@ impl TransitionPipelines {
 
 impl Transitions {
     pub(super) fn new(pipelines: std::sync::Arc<TransitionPipelines>, encode: bool) -> Self {
-        Self { pipelines, encode, frames: None, mask: None }
+        Self { pipelines, encode, background: None, frames: None, mask: None }
     }
 
     /// The view this frame composes into.
@@ -342,6 +346,7 @@ impl Transitions {
         target: &wgpu::TextureView,
         transition: Option<&TransitionFrame>,
         canvas: [u32; 2],
+        viewport: Option<crate::geometry::Viewport>,
     ) {
         let f = self.frames.as_mut().expect("begin() before finish()");
         let cur = 1 - f.last;
@@ -484,6 +489,11 @@ impl Transitions {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..3, 0..1);
+        // Presentation-only decoration must stay out of the scene, retained
+        // wipe sources, snapshots and render-target writes.
+        if let (Some(background), Some(vp)) = (&self.background, viewport) {
+            background.draw(&mut pass, f.size, vp);
+        }
         drop(pass);
         // Outside a transition the frame just shown becomes the retained old scene.
         if transition.is_none() {
@@ -510,7 +520,7 @@ mod tests {
         presentation.begin(&gpu.device, size);
 
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        presentation.finish(&gpu.device, &mut encoder, &target.render, None, size);
+        presentation.finish(&gpu.device, &mut encoder, &target.render, None, size, None);
         let frames = presentation.frames.as_ref().unwrap();
         assert!(frames.has_last);
         assert!(frames.out.is_none());
@@ -519,7 +529,7 @@ mod tests {
             owner: 1, serial: 1, code: 0, options: [0; 16], progress: 0.5,
             mask: None, generated_mask: false,
         };
-        presentation.finish(&gpu.device, &mut encoder, &target.render, Some(&wipe), size);
+        presentation.finish(&gpu.device, &mut encoder, &target.render, Some(&wipe), size, None);
         assert!(presentation.frames.as_ref().unwrap().out.is_some());
         gpu.queue.submit([encoder.finish()]);
     }

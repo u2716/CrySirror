@@ -95,6 +95,13 @@ pub(crate) fn sjis_or_gbk(bytes: &[u8]) -> Result<String> {
     let text = encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(bytes);
     Ok(text.context("invalid CP932 or GBK archive filename")?.into_owned())
 }
+/// Newer releases of several engines write UTF-8 names, older ones CP932.
+pub(crate) fn utf8_or_sjis(bytes: &[u8]) -> Result<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(_) => sjis(bytes),
+    }
+}
 pub(crate) fn utf16(bytes: &[u8]) -> Result<String> {
     ensure!(bytes.len().is_multiple_of(2), "odd UTF16 filename size");
     let units: Vec<_> = bytes

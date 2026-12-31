@@ -6,7 +6,7 @@ mod clips;
 use anyhow::bail;
 pub use clips::{DirectXAsset, DirectXClip};
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Token<'a> {
+pub enum Token<'a> {
     Word(&'a [u8]),
     Number(f64),
     Open,
@@ -81,7 +81,29 @@ fn expand(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     Ok(out.into())
 }
 
+/// Visit an uncompressed or MSZIP .X document without imposing joint,
+/// material, or animation conventions. Text numbers are words, binary
+/// lists expand to individual numbers. Strings are still in file encoding.
+/// The token slice and any expanded backing storage are scoped to the call.
+pub fn with_directx_tokens<T>(
+    bytes: &[u8],
+    max_tokens: usize,
+    visit: impl FnOnce(&[Token<'_>]) -> Result<T>,
+) -> Result<T> {
+    ensure!(
+        bytes.starts_with(b"xof ") && bytes.len() <= 64 << 20,
+        "invalid X stream"
+    );
+    ensure!(max_tokens <= 4_000_000, "X token budget");
+    let bytes = expand(bytes)?;
+    let tokens = lex_limited(&bytes, max_tokens)?;
+    visit(&tokens)
+}
+
 fn lex(bytes: &[u8]) -> Result<Vec<Token<'_>>> {
+    lex_limited(bytes, 2_000_000)
+}
+fn lex_limited(bytes: &[u8], limit: usize) -> Result<Vec<Token<'_>>> {
     ensure!(
         bytes.len() >= 16 && matches!(&bytes[4..8], b"0302" | b"0303"),
         "invalid X header"
@@ -93,11 +115,10 @@ fn lex(bytes: &[u8]) -> Result<Vec<Token<'_>>> {
     };
     let mut r = Reader(&bytes[16..]);
     let mut tokens = Vec::new();
-    const MAX: usize = 2_000_000;
     match &bytes[8..12] {
         b"txt " => {
             while !r.0.is_empty() {
-                ensure!(tokens.len() < MAX, "X token budget");
+                ensure!(tokens.len() < limit, "X token budget");
                 if r.0.starts_with(b"//") || r.0[0] == b'#' {
                     let n = r.0.iter().position(|&c| c == b'\n').unwrap_or(r.0.len());
                     r.take(n)?;
@@ -139,7 +160,7 @@ fn lex(bytes: &[u8]) -> Result<Vec<Token<'_>>> {
         }
         b"bin " => {
             while !r.0.is_empty() {
-                ensure!(tokens.len() < MAX, "X token budget");
+                ensure!(tokens.len() < limit, "X token budget");
                 let tag = r.short()?;
                 let t = match tag {
                     1 | 2 => {
@@ -157,7 +178,7 @@ fn lex(bytes: &[u8]) -> Result<Vec<Token<'_>>> {
                     }
                     6 | 7 => {
                         let n = r.int()?;
-                        ensure!(n <= MAX - tokens.len(), "X list size");
+                        ensure!(n <= limit - tokens.len(), "X list size");
                         for _ in 0..n {
                             tokens.push(Number(if tag == 6 {
                                 r.int()? as f64

@@ -71,6 +71,8 @@ pub use lzss::{lzss_decompress, LzssMode, LzssParams};
 pub use registry::{ArchiveMount, FormatRegistry, Probe};
 pub use transforms::{ByteTransform, TransformRegistry, TransformSpec};
 pub use wave::{wave_forward_loop, WaveLoop, WaveSpec};
+mod wave_pcm;
+pub use wave_pcm::PcmWave;
 
 use anyhow::Result;
 use crysirror_core::service::AssetReader;

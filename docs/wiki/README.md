@@ -46,6 +46,7 @@ compatibility ratings.
 | Engine | Adapter ID |
 | --- | --- |
 | [Aoi / AGS](engines/aoi.md) | `aoi` |
+| [ArcGameEngine](engines/arcgameengine.md) | `arcgameengine` |
 | [Artemis](engines/artemis.md) | `artemis` |
 | [AVG32](engines/avg32.md) | `avg32` |
 | [AZ System](engines/azsystem.md) | `azsystem` |
@@ -72,9 +73,11 @@ compatibility ratings.
 | [Malie](engines/malie.md) | `malie` |
 | [minori](engines/minori.md) | `minori` |
 | [N2System](engines/n2system.md) | `n2system` |
+| [NekoSDK](engines/nekosdk.md) | `nekosdk` |
 | [NeXAS](engines/nexas.md) | `nexas` |
 | [NScripter](engines/nscripter.md) | `nscripter` |
 | [N-System](engines/nsystem.md) | `nsystem` |
+| [Pajamas](engines/pajamas.md) | `pajamas` |
 | [Pasture / Prison](engines/pasture.md) | `pasture` |
 | [Propeller / Stuff Script Engine](engines/propeller.md) | `propeller` |
 | [QLIE](engines/qlie.md) | `qlie` |
@@ -82,6 +85,7 @@ compatibility ratings.
 | [Ren'Py](engines/renpy.md) | `renpy` |
 | [RFVP / FAVORITE View Point](engines/rfvp.md) | `rfvp` |
 | [RScript](engines/rscript.md) | `rscript` |
+| [rUGP](engines/rugp.md) | `rugp` |
 | [ShiinaRio](engines/shiinario.md) | `shiinario` |
 | [Silky MES](engines/silky.md) | `silky` |
 | [Siglus](engines/siglus.md) | `siglus` |

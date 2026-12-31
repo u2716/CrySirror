@@ -116,6 +116,39 @@ pub fn stepped_nearest(source: &ImageSurface, destination: [u32; 2]) -> Result<I
     Ok(ImageSurface { width: destination[0], height: destination[1], rgba })
 }
 
+/// Point sample through a smaller render target and back to the input size.
+/// Compose both pixel-centre mappings to avoid allocating the intermediate.
+pub fn point_mosaic(src: &[u8], [w, h]: [u32; 2], grid: [u32; 2]) -> Result<Vec<u8>> {
+    ensure!(src.len() == crate::rgba_len(w, h)?, "invalid source length");
+    ensure!((1..=w).contains(&grid[0]) && (1..=h).contains(&grid[1]), "invalid grid");
+    let axis = |size: u32, cells: u32| {
+        (0..size).map(move |p| {
+            let q = (2 * p + 1) * cells / (2 * size);
+            ((2 * q + 1) * size / (2 * cells)) as usize
+        })
+    };
+    let columns: Vec<_> = axis(w, grid[0]).collect();
+    let mut out = Vec::with_capacity(src.len());
+    for y in axis(h, grid[1]) {
+        for &x in &columns {
+            let offset = (y * w as usize + x) * 4;
+            out.extend_from_slice(&src[offset..offset + 4]);
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn point_mosaic_preserves_channels_and_partial_cells() {
+    let src: Vec<u8> = (0..10).flat_map(|x| [x, 20, 30, 40 + x]).collect();
+    assert_eq!(point_mosaic(&src, [5, 2], [5, 2]).unwrap(), src);
+    let out = point_mosaic(&src, [5, 2], [2, 1]).unwrap();
+    let row = [6, 6, 8, 8, 8].map(|x| [x, 20, 30, 40 + x]).concat();
+    assert_eq!(out, row.repeat(2));
+    assert!(point_mosaic(&src, [5, 2], [0, 1]).is_err());
+    assert!(point_mosaic(&src[..39], [5, 2], [1, 1]).is_err());
+}
+
 /// Nearest-neighbour view of a normalized source rectangle (left, top,
 /// width, height). Areas beyond the source are transparent.
 pub fn sample_view(source: &ImageSurface, destination: [u32; 2], rect: [f64; 4]) -> Result<ImageSurface> {

@@ -538,6 +538,11 @@ pub enum UiCommand {
     SetWindowMinimized {
         minimized: bool,
     },
+    /// Ask the presenter for foreground activation or release. The host
+    /// continues reporting observed focus, even if the OS denies the request.
+    SetWindowForeground {
+        foreground: bool,
+    },
     SetWindowPolicy {
         decorated: bool,
         resizable: bool,
@@ -866,6 +871,9 @@ impl UiSystem {
                 UiCommand::SetWindowMinimized { minimized } => {
                     staged.window_requests.minimized = Some((client.0, *minimized))
                 }
+                UiCommand::SetWindowForeground { foreground } => {
+                    staged.window_requests.foreground = Some((client.0, *foreground))
+                }
                 UiCommand::SetTitle { text } => {
                     ensure!(
                         text.len() <= 1024 && !text.chars().any(char::is_control),
@@ -1116,6 +1124,7 @@ impl UiSystem {
             .chain(self.window_requests.position.as_ref().map(|v| v.0))
             .chain(self.window_requests.visible.as_ref().map(|v| v.0))
             .chain(self.window_requests.minimized.as_ref().map(|v| v.0))
+            .chain(self.window_requests.foreground.as_ref().map(|v| v.0))
             .chain(self.window_requests.icon.as_ref().map(|v| v.0))
             .chain(self.window_requests.drag)
             .chain(self.window_requests.reset_shape)

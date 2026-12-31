@@ -5,7 +5,7 @@ use crate::{
     model::{self, Object},
     world,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crysirror_core::service::AssetReader;
 use crysirror_formats_arc::rugp::{self, Place, Refer, Tree};
 use std::{
@@ -32,6 +32,15 @@ pub fn screen(archive: &dyn AssetReader) -> Option<[u32; 2]> {
         Object::Frame(own) => Some([own.place[2], own.place[3]].map(|n| n.max(1) as u32)),
         _ => None,
     }
+}
+
+/// The size of the screen and the name of a game that is found by its index
+/// file.
+pub fn index(file: &[u8], open: impl Fn(&str) -> Result<Arc<dyn AssetReader>>) -> Result<([u32; 2], String)> {
+    let (_, tree, index) = world::joined(file, open)?;
+    tree.nodes.iter().find(|node| &*node.class.name == "CProcessOcean").context("no process")?;
+    // Its scripts give the boxes this size, whatever they had before.
+    Ok((crate::later::SIZE, index.title))
 }
 
 /// All objects of an archive, or of the one that an index file belongs to.
@@ -83,6 +92,7 @@ pub fn survey(file: &Path, show: &str) -> Result<()> {
             }
             Object::Orders(script) => {
                 println!("== {name} {:x} {:x}", script.id, script.flags);
+                println!("words {:?}\nlinks {:?}", String::from_utf16_lossy(&script.words), script.links);
                 let mut at = 0;
                 for line in &script.lines {
                     println!("{at:5x} {:x} {:?}", line.flags, line.order);

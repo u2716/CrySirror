@@ -1,0 +1,32 @@
+[package]
+name = "crysirror-adv-machines"
+description = "Native PJADV, NekoSDK ADVScript2 and ArcGameEngine script adapters"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crysirror-core.workspace = true
+crysirror-scene.workspace = true
+crysirror-puppet.workspace = true
+crysirror-puppet-live2d.workspace = true
+crysirror-win32.workspace = true
+na_mpeg2_decoder = { package = "crysirror-codec-mpeg", path = "../crysirror-codec-mpeg" }
+crysirror-image.workspace = true
+crysirror-io.workspace = true
+crysirror-video = { path = "../crysirror-video" }
+pelite = { version = "=0.10.0", default-features = false, features = ["std"] }
+crysirror-resource.workspace = true
+crysirror-runtime.workspace = true
+crysirror-tasks.workspace = true
+encoding_rs = "0.8"
+glam = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+crysirror-audio.workspace = true

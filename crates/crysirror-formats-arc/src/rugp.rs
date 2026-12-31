@@ -774,13 +774,16 @@ impl Index {
         if version >= 8 {
             r.u32()?;
         }
-        let title = r.text()?;
+        let mut title = r.text()?;
         r.u32()?;
         r.text()?;
         r.u32()?;
-        // Between two texts lie the numbers of the title in some versions.
-        for _ in 0..3 {
-            r.text()?;
+        // A key, the path in the registry, and the name that the window shows.
+        r.text()?;
+        r.text()?;
+        let own = r.text()?;
+        if title.is_empty() {
+            title = own;
         }
         r.u32()?;
         r.text()?;

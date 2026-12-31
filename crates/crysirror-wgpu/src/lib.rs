@@ -2572,6 +2572,7 @@ impl Renderer {
             target.view,
             self.transition.as_ref(),
             canvas,
+            owned_frame.then_some(vp),
         ); }
         self.gpu_timings.end(encoder, gpu_sample);
         let submission = owned.map(|frame| {

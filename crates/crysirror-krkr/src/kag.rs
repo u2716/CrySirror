@@ -76,9 +76,7 @@ fn dict(rt: &mut Rt, attrs: &[Attribute]) -> Result<ObjectHandle> {
 }
 fn tag(rt: &mut Rt, t: &Tag, extended: bool, owner: ObjectHandle) -> Result<Variant> {
     let h = dict(rt, &t.attributes)?;
-    if state(rt, owner)?.parser.is_ext_kag() {
-        extended::apply_tag_values(rt, owner, h)?;
-    }
+    extended::apply_tag_values(rt, owner, h)?;
     if extended {
         // KAGParserEx ArgValue::add appends every written name, starting
         // with tagname; duplicate attributes remain in the ordered array.
@@ -210,8 +208,7 @@ fn get(rt: &mut Rt, t: Option<ObjectHandle>, field: &str) -> Result<Variant> {
                 }
                 rt.object_member(h, "__kag_params")
             } else {
-                let attrs = p.macro_params().to_vec();
-                Variant::Object(dict(rt, &attrs)?)
+                rt.object_member(h, "__kag_params")
             }
         }
         _ => return Err(error("unknown KAG parser property")),
@@ -257,6 +254,8 @@ fn construct(rt: &mut Rt, t: Option<ObjectHandle>, profile: Profile) -> Result<V
         }
         if parser.is_ext_kag() {
             extended::initialize(rt, h);
+        } else {
+            extended::reset_arguments(rt, h);
         }
         rt.host_mut().parsers.insert(h.0, ParserState {
             extended: parser.uses_parameter_pairs(),
@@ -335,8 +334,8 @@ fn install_profile(rt: &mut Rt, profile: Profile) {
                 operate(rt, t, |p, h| {
                     if p.is_ext_kag() {
                         extended::reset_locals(h.rt, h.owner).map_err(|e| h.wrap(e))?;
-                        extended::reset_arguments(h.rt, h.owner);
                     }
+                    extended::reset_arguments(h.rt, h.owner);
                     p.clear();
                     h.rt.host_mut()
                         .parsers
@@ -352,6 +351,9 @@ fn install_profile(rt: &mut Rt, profile: Profile) {
                         extended::reset_locals(h.rt, h.owner).map_err(|e| h.wrap(e))?;
                     }
                     p.clear_call_stack();
+                    if !p.is_ext_kag() {
+                        extended::drop_arguments(h.rt, h.owner).map_err(|e| h.wrap(e))?;
+                    }
                     Ok(Variant::Void)
                 })
             }),
@@ -426,8 +428,10 @@ fn install_profile(rt: &mut Rt, profile: Profile) {
                         "KAGParser.assign requires matching native parser classes",
                     ));
                 }
-                operate(rt, t, |p, h| {
+                operate(rt, t, |p, bridge| {
                     p.assign(&src);
+                    extended::assign_arguments(bridge.rt, bridge.owner, h).map_err(|e| bridge.wrap(e))?;
+                    let h = bridge;
                     h.rt.host_mut()
                         .parsers
                         .get_mut(&h.owner.0)
@@ -472,6 +476,9 @@ fn install_profile(rt: &mut Rt, profile: Profile) {
                     if profile.0 {
                         extended::restore_values(h.rt, h.owner, data, p, profile.1, profile.2)
                             .map_err(|e| h.wrap(e))?;
+                    } else {
+                        // `validate` admits only saves without macro arguments.
+                        extended::reset_arguments(h.rt, h.owner);
                     }
                     h.rt.host_mut()
                         .parsers
@@ -570,6 +577,9 @@ impl Bridge<'_> {
     }
 }
 impl KagHost for Bridge<'_> {
+    fn live_macro_arguments(&self) -> bool {
+        true
+    }
     fn restore_macro_argument_state(&mut self, p: &KagParser) -> crysirror_kag::Result<()> {
         extended::restore_arguments(self.rt, self.owner, p).map_err(|e| self.wrap(e))
     }

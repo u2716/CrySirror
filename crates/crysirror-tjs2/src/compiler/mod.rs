@@ -1983,6 +1983,18 @@ mod tests {
     }
 
     #[test]
+    fn assignment_to_a_literal_yields_the_value() {
+        assert_eq!(
+            execute_source(
+                "inline.tjs",
+                "function rgb(v) { return [v, 2]; } var a = [] = rgb(7), b = %[] = 5; return a[0] * 10 + b;"
+            )
+            .expect("execute"),
+            Variant::Integer(75)
+        );
+    }
+
+    #[test]
     fn ignore_prop_member_update_uses_raw_member_access() {
         let direct = disassemble_top_level("var o = %[]; o.p = 1; (&o.p)++; return o.p;");
         assert!(direct.iter().any(|line| line.contains("gpds")));

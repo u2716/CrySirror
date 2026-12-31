@@ -40,11 +40,15 @@ pub(crate) enum Object {
     Media(Media),
     Fade(Fade),
     Reel(Vec<(u16, Pointer)>),
+    /// Pictures of a box with their places, each before it waits.
+    Sequence(Vec<(u16, [i16; 2], Pointer)>),
     Figure(Figure),
     Scenery(Scenery),
     Film(Film),
     /// A film as a script shows it.
     Showing { film: Pointer, sound: Pointer, size: [u16; 2] },
+    /// Lines of text and pictures that go up over the screen.
+    Roll(Roll),
     /// A sound of the third version, which needs what the program knows.
     Packed(Vec<u8>),
     Speaker(String),
@@ -72,6 +76,7 @@ pub(crate) struct Frame {
     /// Month, day and time of a clock.
     pub clock: Vec<Pointer>,
     pub edges: Pointer,
+    pub gauge: Option<Gauge>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -82,6 +87,8 @@ pub(crate) enum Kind {
     Talk,
     Areas,
     Clock,
+    /// Something in the room of a screen.
+    Figure,
 }
 
 /// A picture that is packed.
@@ -119,6 +126,8 @@ pub(crate) struct Figure {
     /// Its size where it is shown.
     pub place: Bounds,
     pub packing: [u8; 4],
+    /// How long each picture stays, or nothing for the usual time.
+    pub time: u16,
     pub frames: Vec<Part>,
     pub marks: Vec<Mark>,
 }
@@ -126,6 +135,8 @@ pub(crate) struct Figure {
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
     pub rows: u16,
+    /// 0 when it follows the others without end, 1 for eyes that close and 2
+    /// for a mouth that speaks.
     pub kind: u32,
     pub data: Vec<u8>,
 }
@@ -164,6 +175,8 @@ pub(crate) struct Frames {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FilmCode {
     Blocks(crysirror_image::rip::blocks::Blocks),
+    /// Four bits that tell how much of each pixel shows, the lower ones first.
+    Shades,
 }
 
 /// Areas of a picture that can be chosen.
@@ -254,6 +267,65 @@ pub(crate) struct Media {
     pub track: Option<u32>,
 }
 
+/// Lines of text and pictures below each other.
+#[derive(Debug)]
+pub(crate) struct Roll {
+    /// 0 is the middle, 1 left and 2 right.
+    pub side: u32,
+    pub ground: Option<u32>,
+    /// The fonts of headings and of ordinary lines.
+    pub fonts: [(String, i32); 2],
+    pub colour: u32,
+    pub place: [i32; 4],
+    pub text: String,
+    pub pictures: Vec<Pointer>,
+}
+
+/// What the instruments of a cockpit are drawn with.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Gauge {
+    pub pictures: Vec<Pointer>,
+    /// Where each of an array lies.
+    pub places: Vec<[i32; 2]>,
+    /// Digits as pictures, from small to large.
+    pub digits: Pointer,
+    pub mirrored: bool,
+    /// Of what is good, of what is low, and of what lies under zero.
+    pub colours: Vec<u32>,
+}
+impl Gauge {
+    fn read(class: &Class, r: &mut Read) -> Result<Option<Self>> {
+        let mut out = Self::default();
+        match &*class.name {
+            "CTWFGaugeBox" => {
+                ensure!(r.u16()? == 0x12, "unknown instrument");
+                out.pictures = many(5, || r.link())?;
+                out.digits = r.link()?;
+                out.colours = many(4, || r.u32())?;
+            }
+            "CTWFRemainderBox" => {
+                ensure!(r.u16()? == 0x13, "unknown instrument");
+                out.pictures.push(r.link()?);
+                out.mirrored = r.u32()? & 1 != 0;
+                out.digits = r.link()?;
+                out.colours = many(4, || r.u32())?;
+            }
+            "CImageArrayPropertyBox" => {
+                ensure!(r.u16()? == 0x11 && r.u32()? == 0 && r.u8()? == 2, "unknown instrument");
+                let count = r.u32()?;
+                ensure!(count < 256, "too many pictures");
+                for _ in 0..count {
+                    let own = if r.u8()? == 1 { r.link()? } else { None };
+                    out.pictures.push(own);
+                    out.places.push([r.i32()?, r.i32()?]);
+                }
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(out))
+    }
+}
+
 fn many<T>(count: usize, mut read: impl FnMut() -> Result<T>) -> Result<Vec<T>> {
     (0..count).map(|_| read()).collect()
 }
@@ -329,7 +401,7 @@ impl Frame {
         }
         match kind {
             Kind::Talk if r.style.hidden => out.talk_look(schema, r)?,
-            Kind::Screen | Kind::Picture | Kind::Areas if r.style.hidden => {
+            Kind::Screen | Kind::Picture | Kind::Areas | Kind::Figure if r.style.hidden => {
                 r.u8()?;
                 if schema >= 0x11 {
                     let version = r.u8()?;
@@ -508,14 +580,13 @@ impl Figure {
         r.u8()?;
         ensure!(r.u16()? == 0, "unknown figure");
         let size = [r.u16()?, r.u16()?];
-        let count = if version >= 4 {
+        let (mut count, mut time) = (1, 0);
+        if version >= 4 {
             r.u8()?;
-            let count = r.u32()?;
-            r.bytes(4)?;
-            count
-        } else {
-            1
-        };
+            count = r.u32()?;
+            time = r.u16()?;
+            r.u16()?;
+        }
         ensure!(count < 1 << 12, "too many pictures in a figure");
         let first = r.u32()?;
         let scale = [first, if version >= 5 { r.u32()? } else { 0 }].map(|own| if own == 0 { first } else { own });
@@ -555,7 +626,7 @@ impl Figure {
             frames.push(Part { rows: rows.min(size[1]), kind, data: r.bytes(data)?.to_vec() });
             r.bytes(data.div_ceil(2) * 2 + 4 - data)?;
         }
-        Ok(Self { size, scale, place, packing, frames, marks })
+        Ok(Self { size, scale, place, packing, time, frames, marks })
     }
 }
 
@@ -592,6 +663,7 @@ impl Film {
             let depth = [kind & 7, kind >> 3 & 7, kind >> 6 & 7].map(|bits| bits as u8 + 1);
             let code = match (kind >> 10 & 7, kind & 0x200 != 0) {
                 (1, false) => FilmCode::Blocks(crysirror_image::rip::blocks::Blocks { depth, long: r.u16()? }),
+                (4, true) => FilmCode::Shades,
                 other => bail!("unknown kind of film {other:?}"),
             };
             Ok(Frames { whole, at, size: r.u32()?, code })
@@ -599,6 +671,10 @@ impl Film {
         for own in &mut frames {
             own.at += r.at() as u64;
         }
+        let end = frames.iter().map(|own| own.at + u64::from(own.size)).max().unwrap_or(0) as usize;
+        // Of a long one only the beginning is read.
+        ensure!(end >= r.at() + r.left(), "a film ends early");
+        r.bytes(r.left())?;
         Ok(Self { size, rate, frames })
     }
 }
@@ -890,6 +966,12 @@ impl Model for Classes {
         let schema = class.schema;
         Ok(match &*class.name {
             "CInt" => Object::Number(r.i32()?),
+            "CIntDefaultSaveLoad" => {
+                let own = r.i32()?;
+                // The original does not read what comes after it.
+                r.bytes(r.left())?;
+                Object::Number(own)
+            }
             "CBool" => Object::Switch(r.u8()? != 0),
             "CStrObj" => Object::Text(r.text()?),
             "CStdb" => Object::Table(r.text()?),
@@ -945,6 +1027,26 @@ impl Model for Classes {
                 r.bytes(12)?;
                 r.bytes(20)?;
                 Object::Showing { film, sound, size }
+            }
+            "CLayoutTextImg" => {
+                let version = r.u16()?;
+                let side = r.u32()? & 15;
+                let clear = r.u32()? != 0;
+                let ground = r.u32()?;
+                let mut fonts = [(String::new(), 17), (String::new(), 14)];
+                if version >= 2 {
+                    let names = [r.text()?, r.text()?];
+                    fonts = [(names[0].clone(), r.i32()?), (names[1].clone(), r.i32()?)];
+                }
+                r.u32()?;
+                let colour = r.u32()?;
+                let place = [r.i32()?, r.i32()?, r.i32()?, r.i32()?];
+                r.u32()?;
+                let text = r.text()?;
+                ensure!(r.u8()? == 1, "unknown list");
+                r.kind()?;
+                let pictures = many(r.count()?, || r.link())?;
+                Object::Roll(Roll { side, ground: (!clear).then_some(ground), fonts, colour, place, text, pictures })
             }
             "CBasicArray" => {
                 ensure!(r.u8()? == 1, "unknown list");
@@ -1028,14 +1130,49 @@ impl Model for Classes {
                 ensure!(count < 1 << 16, "too many pictures in a reel");
                 Object::Reel(many(count, || Ok((r.u16()?, r.link()?)))?)
             }
+            "CSequence" => {
+                r.bytes(4)?;
+                let count = r.u32()? as usize;
+                ensure!(count < 1 << 16, "too many steps in a sequence");
+                r.u32()?;
+                let mut out = vec![];
+                for _ in 0..count {
+                    let kind = r.kind()?;
+                    let [own, _] = [r.u8()?, r.u8()?];
+                    let time = r.u16()?;
+                    match &*kind.name {
+                        "CSeqGenericLoadSbm" => out.push((time, [r.i16()?, r.i16()?], r.link()?)),
+                        // The last one only says that it begins again.
+                        _ if own == 1 => {}
+                        other => bail!("unknown step {other} in a sequence"),
+                    }
+                }
+                Object::Sequence(out)
+            }
             "CPostureMoment" if r.style.hidden => Object::Move(shapes::Move::read(schema, r)?),
             "CDcAgesModelQsT" if r.style.hidden => Object::Mesh(shapes::Mesh::read(schema, r)?),
-            "CMoveAcsOngen" if r.style.hidden => Object::Way(shapes::Way::read(schema, r)?),
+            "CMoveAcsOngen" if r.style.hidden => {
+                let way = shapes::Way::read(schema, r)?;
+                // Many go on with 27 bytes that the original never reads.
+                if r.left() == 27 {
+                    r.bytes(27)?;
+                }
+                Object::Way(way)
+            }
             "CImgBox" => Object::Frame(Frame::read(class, Kind::Picture, r)?.into()),
             "CFrameBuffer" => Object::Frame(Frame::read(class, Kind::Screen, r)?.into()),
             "CImgAreaBox" => Object::Frame(Frame::read(class, Kind::Areas, r)?.into()),
             "CMsgSelBox" | "CMessBox" => Object::Frame(Frame::read(class, Kind::Talk, r)?.into()),
             "CDateBox" => Object::Frame(Frame::read(class, Kind::Clock, r)?.into()),
+            "CCharBox2" | "CTWFGaugeBox" | "CTWFRemainderBox" | "CImageArrayPropertyBox" if r.style.hidden => {
+                let mut own = Frame::read(class, Kind::Figure, r)?;
+                r.link()?;
+                r.bytes(8)?;
+                ensure!(r.u8()? == 2, "unknown figure box");
+                r.bytes(15)?;
+                own.gauge = Gauge::read(class, r)?;
+                Object::Frame(own.into())
+            }
             name if name.starts_with("CFade") => Object::Fade(Fade::read(class, r)?),
             _ => {
                 ensure!(!r.nested(), "how long a {} of version {schema} is, is not known", class.name);

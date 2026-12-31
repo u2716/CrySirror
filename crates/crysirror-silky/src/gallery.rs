@@ -374,17 +374,10 @@ impl Gallery {
         false
     }
     pub fn browse_image(&mut self, pressed: u64, cat: &Catalogue) -> bool {
-        let forward = buttons::ENTER | buttons::SPACE | buttons::MOUSE_LEFT
-            | buttons::RIGHT | buttons::WHEEL_DOWN;
-        let backward = buttons::LEFT | buttons::WHEEL_UP;
-        let direction = if pressed & forward != 0 {
-            NEXT
-        } else if pressed & backward != 0 {
-            PREV
-        } else {
+        let Some(forward) = crate::collection::browse(pressed) else {
             return false;
         };
-        self.select(direction, cat);
+        self.select(if forward { NEXT } else { PREV }, cat);
         true
     }
     pub fn select(&mut self, id: u32, cat: &Catalogue) {

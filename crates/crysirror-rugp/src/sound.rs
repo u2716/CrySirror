@@ -3,18 +3,24 @@
 use crate::{files::Files, model::{Media, Object}};
 use anyhow::{Result, bail};
 use crysirror_core::{
-    service::{AudioAsset, AudioParameters, AudioRequest, EncodedAudio, HostServices, PcmBus, PreparedAudioChannels},
+    service::{AudioAsset, AudioParameters, AudioRequest, AudioSourceMeterSpec, EncodedAudio, HostServices, PcmBus, PreparedAudioChannels},
     state::ClientId,
 };
+use crysirror_formats_arc::rugp::vorbis::{Setups, optimized_to_ogg};
 use std::collections::BTreeMap;
 
 /// Full volume in the scripts.
 pub(crate) const FULL: i32 = 4096;
+/// The original adds up the sound in buffers of this many samples.
+const METER: AudioSourceMeterSpec = AudioSourceMeterSpec { reference_rate: 44100, window_frames: 4096, history_windows: 1 };
 /// Name that the voice of a message has here.
 pub(crate) const VOICE: &str = "\u{0}voice";
 
 /// The sound in an object as a file of a common kind.
-pub(crate) fn file(object: Object) -> Result<Vec<u8>> {
+pub(crate) fn file(object: Object, setups: &Setups) -> Result<Vec<u8>> {
+    if let Object::Packed(bytes) = &object {
+        return optimized_to_ogg(bytes, setups);
+    }
     let Object::Bytes(bytes) = object else { bail!("not a sound") };
     // Some lie there with a head of their own before the wave.
     if let Some(at) = bytes.windows(4).take(64).position(|own| own == b"RIFF") {
@@ -58,8 +64,8 @@ pub(crate) struct Sounds {
     voices: BTreeMap<String, Voice>,
     ended: Vec<u32>,
     next: u32,
-    /// Music, sounds and voices are switched on.
-    pub enabled: [bool; 3],
+    /// How loud music, sounds and voices are.
+    pub levels: [f32; 3],
 }
 
 impl Sounds {
@@ -70,7 +76,7 @@ impl Sounds {
             voices: BTreeMap::new(),
             ended: vec![],
             next: 0,
-            enabled: [true; 3],
+            levels: [1.0; 3],
         }
     }
     /// Volumes from and to, and how long that takes.
@@ -147,6 +153,13 @@ impl Sounds {
     pub fn playing(&self, key: &str) -> bool {
         self.voices.contains_key(key)
     }
+    /// How loud the voice itself is now, whatever its volume, as mouths count
+    /// it: half of what its samples are on the average.
+    pub fn loudness(&self, h: &dyn HostServices) -> Result<i32> {
+        let Some(own) = self.voices.get(VOICE).filter(|own| own.begun && !own.fresh) else { return Ok(0) };
+        let [a, b] = h.audio_source_level(self.client, own.channel)?.unwrap_or_default();
+        Ok(((a + b) / 4) as i32)
+    }
     /// True for one that would never end.
     pub fn endless(&self, key: &str) -> bool {
         self.voices.get(key).is_some_and(|own| own.looped && !own.fading)
@@ -167,7 +180,7 @@ impl Sounds {
         let mut gone = vec![];
         for (key, own) in &mut self.voices {
             let kind = if own.music { 0 } else if key == VOICE { 2 } else { 1 };
-            let gain = if self.enabled[kind] { own.volume(now).clamp(0, FULL) as f32 / FULL as f32 } else { 0.0 };
+            let gain = own.volume(now).clamp(0, FULL) as f32 / FULL as f32 * self.levels[kind];
             if !own.begun {
                 let bus = [PcmBus::Music, PcmBus::Sfx, PcmBus::Voice][kind];
                 let parameters = AudioParameters { looping: own.looped, gain, bus, ..Default::default() };
@@ -190,7 +203,11 @@ impl Sounds {
                     let source = EncodedAudio { bytes, frame_limit: None };
                     AudioRequest::PlayResident { channel, source, intro: None, parameters }
                 };
-                self.host.begin(h, request)?;
+                if key == VOICE {
+                    self.host.begin_metered(h, request, METER)?;
+                } else {
+                    self.host.begin(h, request)?;
+                }
                 (own.begun, own.sent) = (true, gain);
                 continue;
             }

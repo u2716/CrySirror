@@ -77,6 +77,8 @@ struct Page<'a> {
     granule: Option<u64>,
     /// Its last packet goes on in the next page.
     open: bool,
+    /// Nothing comes after it, whatever still lies there.
+    last: bool,
     packets: Vec<&'a [u8]>,
 }
 
@@ -118,7 +120,7 @@ fn page<'a>(data: &mut &'a [u8]) -> Result<Page<'a>> {
         rest = after;
     }
     *data = rest;
-    Ok(Page { granule, open: flags & 0x10 != 0, packets })
+    Ok(Page { granule, open: flags & 0x10 != 0, last: flags & 0xC == 4, packets })
 }
 
 struct Ogg {
@@ -217,6 +219,9 @@ pub fn optimized_to_ogg(mut data: &[u8], setups: &Setups) -> Result<Vec<u8>> {
     let mut open: Vec<u8> = vec![];
     while !data.is_empty() {
         let page = page(&mut data)?;
+        if page.last {
+            data = &[];
+        }
         let count = page.packets.len();
         for (i, packet) in page.packets.into_iter().enumerate() {
             open.extend(packet);
@@ -256,11 +261,13 @@ mod tests {
     #[test]
     fn pages_tell_the_sizes_of_their_packets() -> Result<()> {
         // No length of time, four bits for each of two packets from three on.
-        let data = [0b0000_0001, 0b0000_0000, 0b0100_1000, 0b0001_1000, 0b0100_1000, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9];
+        let data = [0b0000_0001, 0b0000_0000, 0b0100_1000, 0b0001_1000, 0b1001_0000, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9];
         let mut rest = &data[..];
         let own = page(&mut rest)?;
         assert_eq!(own.packets, [&[7; 4][..], &[8; 5]]);
-        assert_eq!((own.granule, own.open, rest), (None, false, &[9][..]));
+        assert_eq!((own.granule, own.open, own.last, rest), (None, false, false, &[9][..]));
+        let mut rest = &[0b0000_0101, 0, 0b0100_1000, 0b0001_1000, 0b1001_0000, 7, 7, 7, 7, 8, 8, 8, 8, 8, 0x81][..];
+        assert!(page(&mut rest)?.last);
         Ok(())
     }
 

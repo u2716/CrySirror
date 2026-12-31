@@ -19,6 +19,10 @@ struct RecordedPad {
 pub struct Entry {
     #[serde(default)]
     pad:Option<RecordedPad>,
+    /// Explicit packet for this frame, independent of pointer emulation.
+    #[serde(default)]
+    touches: Vec<crysirror_core::service::TouchPoint>,
+    touch_gesture: Option<u32>,
     frame: u32,
     #[serde(default)]
     down: Option<Vec<String>>,
@@ -46,6 +50,8 @@ struct KeyboardSample {
     input: InputFrame,
     held: u64,
     pulse: u64,
+    touches: Vec<crysirror_core::service::TouchPoint>,
+    touch_gesture: Option<u32>,
 }
 #[derive(Default)]
 pub struct InputTrack(
@@ -133,7 +139,11 @@ impl InputTrack {
                 );
                 text.insert(entry.frame, value);
             }
+            let packet = InputSourcesFrame { touches: entry.touches, ..Default::default() };
+            packet.validate()?;
             result.push(KeyboardSample {
+                touches: packet.touches,
+                touch_gesture: entry.touch_gesture,
                 frame: entry.frame,
                 input: state,
                 held,
@@ -165,6 +175,9 @@ impl InputTrack {
                 Vec::new()
             },
             extended_keys,
+            touch_gesture: self.sample(frame).filter(|s|s.frame==frame).and_then(|s|s.touch_gesture),
+            touches: self.sample(frame).filter(|s|s.frame==frame)
+                .map(|s|s.touches.clone()).unwrap_or_default(),
         }
     }
     pub fn has_text(&self) -> bool {
@@ -228,6 +241,20 @@ mod tests {
         assert_eq!(extra(7), held);
         assert!(InputTrack::parse(br#"[{"frame":3,"pressed":["x","x"]}]"#).is_err());
     }
+    #[test]
+    fn touch_packets_preserve_contact_order_without_emulating_a_pointer() {
+        let tr = InputTrack::parse(br#"[{"frame":2,"touches":[{"id":10,"x":50,"y":-5,"flags":18},{"id":3,"x":1,"y":2,"flags":2}]}]"#).unwrap();
+        let sample = tr.sources_at(2, tr.at(2));
+        assert_eq!(sample.touches[0].y,-5);
+        assert_eq!(sample.touches[1].id,3);
+        assert_eq!(sample.keyboard_pointer.buttons_down,0);
+        assert!(tr.sources_at(3,tr.at(3)).touches.is_empty());
+        let tr = InputTrack::parse(br#"[{"frame":2,"touch_gesture":0}]"#).unwrap();
+        assert_eq!(tr.sources_at(2,tr.at(2)).touch_gesture, Some(0));
+        assert_eq!(tr.sources_at(3,tr.at(3)).touch_gesture, None);
+        assert!(InputTrack::parse(br#"[{"frame":1,"touches":[{"id":1,"x":1,"y":1,"flags":18},{"id":1,"x":1,"y":2,"flags":2}]}]"#).is_err());
+    }
+
     #[test]
     fn rejects_ambiguous_or_unknown_events() {
         for json in [

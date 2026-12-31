@@ -4,6 +4,7 @@
 use crate::{
     Config,
     files::Files,
+    later,
     machine::{Input, Machine, Settings, Wait},
     save::SLOTS,
     world::World,
@@ -41,6 +42,8 @@ pub(crate) enum Vm {
     Fresh(ClientId, Config),
     Starting { client: ClientId, pool: TaskPool, task: Task<Boot> },
     Running(Box<Player>),
+    /// A game of the third version, with what turns the input into its own.
+    Later(Box<later::view::Player>, Hands),
     Ended,
 }
 
@@ -65,7 +68,13 @@ impl Vm {
                     None => Self::Starting { client, pool, task },
                     Some(Boot { store, world }) => {
                         let fonts = Fonts::new(h.font_library(client).ok(), h.text_measurement(client).ok());
+                        let later = world.hidden().then(|| TaskPool::new("rugp-film", 2, 16)).transpose()?;
                         let files = Files::new(client, Arc::new(world), pool);
+                        if let Some(films) = later {
+                            let machine = later::machine::Machine::new(client, files, fonts, store, h.now_ms())?;
+                            *self = Self::Later(Box::new(later::view::Player::new(machine, films)), Hands::default());
+                            return Ok(VmYield::BudgetExhausted);
+                        }
                         let machine = Machine::new(client, files, fonts, store, h.now_ms())?;
                         Self::Running(Box::new(Player::new(client, machine)))
                     }
@@ -77,7 +86,47 @@ impl Vm {
                 *self = Self::Running(player);
                 done
             }
+            Self::Later(mut player, mut hands) => {
+                let own = hands.listen(&input);
+                let done = player.tick(h, own);
+                *self = Self::Later(player, hands);
+                done
+            }
             Self::Ended => Ok(VmYield::Halted),
+        }
+    }
+}
+
+/// Knows what is held down, so that a press counts once.
+#[derive(Default)]
+pub(crate) struct Hands {
+    down: u64,
+    pointer: Option<[i32; 2]>,
+}
+impl Hands {
+    fn listen(&mut self, input: &InputFrame) -> Input {
+        let struck = input.buttons_down & !self.down | input.buttons_pressed;
+        let gone = (self.down | input.buttons_pressed) & !input.buttons_down;
+        self.down = input.buttons_down;
+        let at = [input.pointer_x, input.pointer_y];
+        let moved = self.pointer != Some(at);
+        self.pointer = Some(at);
+        let on = |buttons: u64| struck & buttons != 0;
+        Input {
+            at,
+            moved,
+            press: on(b::MOUSE_LEFT),
+            release: gone & b::MOUSE_LEFT != 0,
+            right: gone & b::MOUSE_RIGHT != 0,
+            enter: on(b::ENTER),
+            space: on(b::SPACE),
+            up: on(b::UP),
+            down: on(b::DOWN),
+            escape: on(b::ESCAPE),
+            wheel: i32::from(on(b::WHEEL_UP)) - i32::from(on(b::WHEEL_DOWN)),
+            fast: input.buttons_down & b::CTRL != 0,
+            keep: on(b::KEY_Q | b::F7),
+            back: on(b::PAGE_UP | b::F4),
         }
     }
 }
@@ -97,8 +146,7 @@ pub(crate) struct Player {
     client: ClientId,
     machine: Machine,
     composer: Composer,
-    down: u64,
-    pointer: [i32; 2],
+    hands: Hands,
     asking: Option<(Topic, Panel)>,
     /// A slot that waits for the time of day.
     saving: Option<(i32, Box<dyn CivilTimeQuery>)>,
@@ -111,34 +159,10 @@ impl Player {
             client,
             machine,
             composer: Composer::default(),
-            down: 0,
-            pointer: [-1; 2],
+            hands: Hands::default(),
             asking: None,
             saving: None,
             halted: false,
-        }
-    }
-    fn listen(&mut self, input: &InputFrame) -> Input {
-        let struck = input.buttons_down & !self.down | input.buttons_pressed;
-        let gone = (self.down | input.buttons_pressed) & !input.buttons_down;
-        self.down = input.buttons_down;
-        let at = [input.pointer_x, input.pointer_y];
-        let moved = at != self.pointer;
-        self.pointer = at;
-        let on = |buttons: u64| struck & buttons != 0;
-        Input {
-            at,
-            moved,
-            press: on(b::MOUSE_LEFT),
-            release: gone & b::MOUSE_LEFT != 0,
-            right: gone & b::MOUSE_RIGHT != 0,
-            enter: on(b::ENTER),
-            space: on(b::SPACE),
-            up: on(b::UP),
-            down: on(b::DOWN),
-            escape: on(b::ESCAPE),
-            wheel: i32::from(on(b::WHEEL_UP)) - i32::from(on(b::WHEEL_DOWN)),
-            fast: input.buttons_down & b::CTRL != 0,
         }
     }
     /// Keys that the scripts can ask for.
@@ -239,7 +263,7 @@ impl Player {
         self.machine.now = h.now_ms().wrapping_add(self.machine.skew);
         self.machine.files.poll(h)?;
         self.machine.store.poll()?;
-        let mut input = self.listen(&frame);
+        let mut input = self.hands.listen(&frame);
         self.menu(h)?;
         if let Some((topic, panel)) = &mut self.asking {
             let canvas = self.machine.stage.size;
@@ -294,6 +318,9 @@ impl Player {
         let mut scene = self.machine.stage.scene();
         self.machine.over.iter().cloned().for_each(|art| scene.draw(art));
         for art in self.machine.rains(h)? {
+            scene.draw(art);
+        }
+        for art in self.machine.disturb(&scene) {
             scene.draw(art);
         }
         // A picture that is not there yet comes with the next frame.

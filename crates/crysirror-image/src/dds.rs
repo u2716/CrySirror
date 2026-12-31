@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Checked 2D DDS inputs: BC1/BC2/BC3 plus explicit RGB(A)32/R8/A8.
+//! Checked 2D DDS inputs: BC1/BC2/BC3, explicit RGB(A)32/R8/A8 and DX10
+//! RGBA8/BGRA8/BGRX8. Only the top mip is decoded.
 use crate::ImageSurface;
 use anyhow::{Result, bail, ensure};
 fn dds(width: u32, height: u32, fourcc: &[u8; 4], blocks: &[u8]) -> Vec<u8> {
@@ -43,34 +44,52 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Option<ImageSurface>> {
     let u = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
     ensure!(u(4) == 124 && u(76) == 32, "DDS header sizes");
     let (w, h) = (u(16), u(12));
-    ensure!(
-        u64::from(w) * u64::from(h) * 4 <= crate::MAX_DECODED_BYTES as u64,
-        "DDS decoded byte limit"
-    );
     ensure!(w > 0 && h > 0 && w <= 8192 && h <= 8192, "DDS dimensions");
+    let rgba_len = crate::rgba_len(w, h)?;
     ensure!(
-        u(112) & (0x200 | 0x200000) == 0 && u(24) <= 1,
+        u(112) & (0xfe00 | 0x200000) == 0 && u(24) <= 1,
         "DDS cubemap/volume requires explicit import"
     );
-    if &bytes[84..88] != [0; 4] {
-        ensure!(
-            [b"DXT1".as_slice(), b"DXT3", b"DXT5"].contains(&&bytes[84..88]),
-            "unsupported DDS FourCC"
-        );
-        return Ok(None);
-    }
     let flags = u(80);
-    let depth = u(88);
-    let masks = [u(92), u(96), u(100), u(104)];
+    let (pixels, depth, masks) = match &bytes[84..88] {
+        b"DXT1" | b"DXT3" | b"DXT5" => return Ok(None),
+        b"DX10" => {
+            ensure!(flags & 0x4 != 0, "DDS DX10 requires DDPF_FOURCC");
+            ensure!(bytes.len() >= 148, "truncated DDS DX10 header");
+            ensure!(
+                u(132) == 3 && u(136) == 0 && u(140) == 1 && u(8) & 0x800000 == 0,
+                "DDS DX10 requires one non-cube 2D texture"
+            );
+            ensure!(u(144) <= 4, "invalid DDS DX10 alpha mode");
+            if u(8) & 0x20000 != 0 {
+                ensure!(
+                    (1..=1 + w.max(h).ilog2()).contains(&u(28)),
+                    "invalid DDS DX10 mip count"
+                );
+            }
+            // UNORM and UNORM_SRGB have identical byte layouts. As with legacy
+            // masks, return the stored channel values without gamma conversion.
+            let masks = match u(128) {
+                28 | 29 => [0xff, 0xff00, 0xff0000, 0xff000000], // R8G8B8A8
+                87 | 91 => [0xff0000, 0xff00, 0xff, 0xff000000], // B8G8R8A8
+                88 | 93 => [0xff0000, 0xff00, 0xff, 0],          // B8G8R8X8
+                format => bail!("unsupported DDS DXGI format {format}"),
+            };
+            (&bytes[148..], 32, masks)
+        }
+        b"\0\0\0\0" => {
+            ensure!(u(88) != 32 || flags & 0x40 != 0, "DDS RGB flags");
+            (&bytes[128..], u(88), [u(92), u(96), u(100), u(104)])
+        }
+        _ => bail!("unsupported DDS FourCC"),
+    };
     let pixel_bytes = depth as usize / 8;
     ensure!(matches!(depth, 8 | 32), "DDS raw bit depth");
     let tight = w as usize * pixel_bytes;
     let pitch = if u(8) & 8 != 0 { u(20) as usize } else { tight };
     ensure!(pitch >= tight && pitch <= tight + 256, "DDS row pitch");
-    ensure!(128 + pitch * h as usize <= bytes.len(), "DDS pixel range");
-    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    ensure!(pitch * h as usize <= pixels.len(), "DDS pixel range");
     let shifts = if depth == 32 {
-        ensure!(flags & 0x40 != 0, "DDS RGB flags");
         for mask in masks[..3].iter() {
             ensure!(
                 mask.count_ones() == 8 && mask.trailing_zeros() % 8 == 0,
@@ -92,22 +111,22 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Option<ImageSurface>> {
     } else {
         [0; 4]
     };
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let at = 128 + y * pitch + x * pixel_bytes;
+    let mut rgba = Vec::with_capacity(rgba_len);
+    for row in pixels.chunks_exact(pitch).take(h as usize) {
+        for pixel in row[..tight].chunks_exact(pixel_bytes) {
             if depth == 32 {
                 for shift in &shifts[..3] {
-                    rgba.push(bytes[at + *shift as usize]);
+                    rgba.push(pixel[*shift as usize]);
                 }
                 rgba.push(if masks[3] == 0 {
                     255
                 } else {
-                    bytes[at + shifts[3] as usize]
+                    pixel[shifts[3] as usize]
                 });
             } else if flags & 0x20000 != 0 && masks[0] == 255 {
-                rgba.extend([bytes[at], bytes[at], bytes[at], 255]);
+                rgba.extend([pixel[0], pixel[0], pixel[0], 255]);
             } else if flags & 2 != 0 {
-                rgba.extend([255, 255, 255, bytes[at]]);
+                rgba.extend([255, 255, 255, pixel[0]]);
             } else {
                 bail!("unsupported DDS 8-bit flags/mask");
             }
@@ -121,6 +140,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Option<ImageSurface>> {
     surface.validate()?;
     Ok(Some(surface))
 }
+#[cfg(test)]
+mod dx10_tests;
+
 #[cfg(test)]
 mod tests {
     use crate::decode_standard;

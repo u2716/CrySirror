@@ -83,6 +83,10 @@ pub(crate) struct Script {
     pub id: u32,
     pub flags: u16,
     pub lines: Vec<Line>,
+    /// What is said, one text after the other.
+    pub words: Vec<u16>,
+    /// Voices and the like that go with it.
+    pub links: Vec<Pointer>,
 }
 #[derive(Debug)]
 pub(crate) struct Line {
@@ -304,39 +308,37 @@ impl Script {
         r.u8()?;
         let id = r.u32()?;
         let data = r.sealed(DATA_KEY)?;
-        let mut out = Self { id, flags, lines: vec![] };
+        let mut out = Self { id, flags, ..Self::default() };
         if data.is_empty() {
             return Ok(out);
         }
         let mut own = Orders { r: r.within(&data), messages: HashMap::new() };
         ensure!(own.r.u32()? == 0x10030 && own.r.u32()? == 0xFFFF_0000, "unknown script");
-        Ok({
-            out.lines = own.lines()?;
-            out
-        })
+        own.lines(&mut out)?;
+        Ok(out)
     }
 }
 impl Orders<'_> {
-    fn lines(&mut self) -> Result<Vec<Line>> {
+    fn lines(&mut self, out: &mut Script) -> Result<()> {
         // Its version, the room it takes in the original.
         let version = self.r.u32()?;
         self.r.u32()?;
         let count = self.r.u32()?;
         self.r.u32()?;
-        let mut lines = vec![];
+        let lines = &mut out.lines;
         for _ in 0..count {
             let class = self.r.class()?;
             let (next, mut flags) = (self.r.u32()?, self.r.u32()?);
-            let order = self.order(&class, &mut flags).with_context(|| format!("line {} at {:#x} {} {flags:#x} {:.300?}", lines.len(), self.r.at(), class.name, lines.last()))?;
+            let order = self.order(&class, &mut flags).with_context(|| format!("line {} at {:#x} {} {flags:#x}", lines.len(), self.r.at(), class.name))?;
             lines.push(Line { order, next, flags });
         }
         if version >= 0x12 {
-            // Numbers for the texts, and objects that belong to all of it.
             let count = self.r.u32()? as usize;
-            self.r.bytes(count.checked_mul(2).context("numbers")?)?;
-            many(self.r.u16()?.into(), || self.r.link())?;
+            let words = self.r.bytes(count.checked_mul(2).context("texts")?)?;
+            out.words = words.chunks_exact(2).map(|own| u16::from_le_bytes([own[0], own[1]])).collect();
+            out.links = many(self.r.u16()?.into(), || self.r.link())?;
         }
         ensure!(self.r.left() == 0, "a script goes on after its end");
-        Ok(lines)
+        Ok(())
     }
 }

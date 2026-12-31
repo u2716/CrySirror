@@ -846,6 +846,32 @@ fn original_guest_overlaid_vertex_colors() -> Res<()> {
 }
 
 #[test]
+#[ignore = "requires Win64 Unity 2020.3 IL2CPP CoreModule and AssetBundleModule"]
+fn original_guest_async_operation_receiver() -> Res<()> {
+    let (mut vm, b, _) = super::super::installed::boot()?;
+    let _guard = ActiveGuard::enter(&b);
+    GuestBridge::install_clr_fallback(&mut vm);
+    let os = invoke(&b, &mut vm, "UnityEngine.SystemInfo::GetOperatingSystem", &[])?;
+    assert_eq!(b.guest.string(&mut b.machine.borrow_mut(), os)?, "Windows 11 (10.0.26100) 64bit");
+
+    // A derived request returns to the base class getter, then to the
+    // request's own result getter. All three calls must see one owner.
+    let (wrapper, id) = clr(b.engine.new_operation(
+        &mut vm, "UnityEngine.AssetBundleCreateRequest", Default::default(),
+    ))?;
+    let raw = b.receiver_to_guest(&mut vm, &Value::Object(wrapper))?;
+    let done = "UnityEngine.AsyncOperation::get_isDone";
+    assert_eq!(invoke(&b, &mut vm, done, &[raw])?, 0);
+    clr(b.engine.defer_op(id))?;
+    clr(b.engine.complete_deferred(&mut vm))?;
+    assert_eq!(invoke(&b, &mut vm, done, &[raw])?, 1);
+    assert_eq!(invoke(&b, &mut vm, "UnityEngine.AssetBundleCreateRequest::get_assetBundle", &[raw])?, 0);
+    clr(crate::native::bind::scenes::release_operation_handle(&b.engine, id))?;
+    assert!(invoke(&b, &mut vm, done, &[raw]).is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Win64 Unity 2020.3 IL2CPP CoreModule"]
 fn original_guest_coroutine_finalizer_inside_exports() -> Res<()> {
     use crate::native::{bind::scenes::Operation, lifecycle::{Coroutine, Wait}};

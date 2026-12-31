@@ -47,7 +47,7 @@ At dialogue and selection waits the first four MESSAGE_P controls are save,
 load, quick save (F5) and quick load (F9). Desktop forwards these keys without
 attempting a generic live snapshot for this game. SAVELOAD.AREA provides the
 row and tab hit regions. Create uses the first free manual slot. Selecting
-an occupied manual row in Save requires confirmation. Quick save replaces
+a manual row uses the configured create, load or overwrite prompt. Quick save replaces
 only the quick slot. The title Load menu also exposes the rolling bank.
 
 The v3 bank atomically stores the same checked receipts and optional local
@@ -69,20 +69,86 @@ Incompatible branch rows are pruned. A cold dialogue restore publishes one
 row, a cold choice restore none. The detached verifier never populates the
 Log. Kimaten shares the line payload while retaining its own rewind budget.
 
-The reviewed 44-module set includes START, MAIN, LIBLARY and 41 FK members.
+The 44 main-flow members are START, MAIN, LIBLARY and 41 FK scripts.
 FK005 uses two independent difference slots. Nonempty slots in display
 order identify the published PE catalogue variant. Mode 1 uses source alpha.
 The permanent bank records 520 CG keys and the menu, music and scene banks
 at 3001, 3051 and 3101. Merge monotonically before MAIN clears volatile bytes.
 Store progress and deeper read frontiers in a separate per-profile file on
 save, chapter, choice, title and in-game exit. Loading an older receipt cannot
-downgrade unlocks. Gallery counters are exposed, playback is still pending.
+downgrade unlocks.
 
 With movies enabled FK035 joins three VSD plays. The alternate path has
 still cards and the timed 29/990 horizontal staff presentation. A title
 return alone is insufficient evidence of completion. The final music
 bit 3073 and the last CG variants distinguish the full path in the reviewed
 runs. No original executable code, saves or assets ship with the adapter.
+
+## Collections
+
+The other 11 verified members are OMAKE, SCMODE and FK_SCENE_01 through
+FK_SCENE_09. MAIN accepts 257 through 259. OMAKE suspends on 29/30,
+29/31 or 29/32. The three selectors share navigation and support direct
+category changes. Cancelling with -1 lets MAIN reopen its category row.
+The reviewed routes do not call FLAGINI. It is not a progress initializer
+for this profile.
+
+- CG uses the verified PE key order, 80 group boundaries, and 9 cells
+  per sheet. Indices are grants, even when composites are visually equal.
+  Use the same difference layers and source key as the message renderer.
+  Full-view navigation skips locked items and crosses group boundaries.
+- Scene replies with a zero-based selection. A separate run from START
+  reaches the scene selector, then OMAKE calls SCMODE and the scene.
+  Suspend the outer selector and Log. On return or confirmed Escape,
+  retire scene audio and discard private history. Scene JUMP replays
+  the same selector and verifies the wait digest. No story save,
+  rolling checkpoint, read frontier or collection grant comes from recall.
+- Music uses eight visible rows of the installed 23-track list. A second
+  activation stops the preview. The shared voice-independent music lane
+  respects WAVE loop points and the configured BGM gain. Leaving Music
+  retires the preview. Audition never grants a track.
+
+This contract covers the reviewed retail paths. Trial scripts, samples,
+and binary exchange with the original save files are outside its scope.
+
+## Preferences and speech
+
+The Fuyukuru worker verifies CONFIG00/01 and DIALOG area identities, atlas
+dimensions and the language directories in the three help tables. SYSTEM
+has a 612 px viewport at y=30. SOUND has a 650 px viewport at y=10.
+Scroll only the cover and its controls. The pointer uses the inverse transform
+inside the same viewport. The tabs, rail and help strip stay in screen space.
+
+SYSTEM controls text pacing, punctuation, automatic reading, read-only Ctrl,
+continuation after choices, choice autosaves, hints, the message window,
+effect speed, confirmation flags and right-click mapping. The two toolbar
+skip buttons retain their explicit scopes. F2 inside settings opens CrySirror
+options for movie selection and voice wait. Movie answers already present in
+a replay receipt stay tied to that run. SOUND controls the master,
+click stop and ten voice strips. The 1.01 reset levels come from the
+isolated original's SYSTEM and SOUND reset commands. Associate VA through
+VI by recording prefix, including aliases. The displayed I strip precedes
+H. Other and mixed recordings use the last strip.
+
+The main voice can finish over narration with click stop disabled.
+An explicit MES stop, a replacement voice and a restore still take
+precedence. Log playback owns a separate channel. The shared Silky gain
+conversion applies the speaker and bus levels before dB conversion.
+Kimaten keeps its original key lookup and mixed-recording policy.
+
+Title, message and host close commands use the exit row of DIALOG_P.
+A host close interrupts the current menu without discarding its scroll or
+capture state. Cancel resumes it. Exit waits for the isolated write to finish.
+A confirmation checkbox takes effect only on acceptance. Returning to title,
+returning to the scene selector, Log Jump and manual save/load/overwrite have
+separate rows and flags. Delete and initialize-save preferences are retained
+for compatibility, with no destructive actions exposed by this adapter.
+Quick save, quick load and title Continue keep their direct shortcuts.
+
+Back or Escape stores settings. Per-page defaults require confirmation and leave
+story state alone. The v3 speaker field is optional and bounds-checked.
+Older files keep their own bus levels. A customized bank uses an extension
+older players may reject, so keep per-version data directories separate.
 
 ## Installation checks
 
@@ -99,5 +165,7 @@ cargo test --locked --release -p crysirror-silky --lib scenario::routes::install
 The tests cover both first answers with movies disabled, completed and
 skipped. They also check all four choice histories, the nested return on
 `122`, progression through `FK035` and the staff sequence with movies
-disabled on `121`. They supply movie results to the VM. Device playback
-needs a separate check.
+disabled on `121`. The scene test walks all nine replays back to OMAKE.
+It restores Log checkpoints in the matching scene and checks that another
+scene and the main story both reject them. These tests supply movie
+results to the VM. Device playback needs a separate check.

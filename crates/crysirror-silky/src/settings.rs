@@ -178,15 +178,18 @@ impl Settings {
         };
         // A mixed recording uses the voice bus, with no seventh actor slider.
         let speaker = (channel == 1 && actor < 6).then(|| 4 + actor);
-        if !self.audible[0] || !self.audible[bus] || speaker.is_some_and(|i| !self.audible[i]) {
+        self.bus_gain(bus, speaker.map(|i| (self.volume[i], self.audible[i])))
+    }
+    pub(super) fn bus_gain(&self, bus: usize, speaker: Option<(u8, bool)>) -> f32 {
+        if !self.audible[0] || !self.audible[bus] || matches!(speaker, Some((_, false))) {
             return 0.;
         }
         // Silky multiplies the enabled controls before converting to DirectSound
         // hundredths of a decibel. An enabled slider at zero still has a -50 dB floor.
         let fraction = |index: usize| f32::from(self.volume[index]) / 100.;
         let mut level = 5000. * fraction(0) * fraction(bus);
-        if let Some(speaker) = speaker {
-            level *= fraction(speaker);
+        if let Some((percent, _)) = speaker {
+            level *= f32::from(percent) / 100.;
         }
         let hundredths_db = level.trunc() - 5000.;
         10_f32.powf(hundredths_db / 2000.)

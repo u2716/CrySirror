@@ -26,6 +26,8 @@ pub(super) fn speaker_id(raw: &str) -> Option<String> {
 enum Gate {
     Voice,
     Delay,
+    /// `\p`: the text waits for a click, then goes on in the same window.
+    Click,
     Action(MessageAction),
 }
 pub(super) fn display_name(speaker: &str) -> &str {
@@ -77,6 +79,10 @@ impl Message {
                         ));
                         continue;
                     }
+                    Some('p') => {
+                        gates.push_back((ticks, Gate::Click));
+                        continue;
+                    }
                     Some('x') => {
                         if chars.next() != Some('{') {
                             bail!("minori inline command requires an opening brace");
@@ -108,6 +114,12 @@ impl Message {
             text.push(ch);
             ends.push((ticks, text.len()));
         }
+        // The message itself waits for a click at its end.
+        while !auto_advance
+            && matches!(gates.back(), Some((at, Gate::Click)) if *at == ticks)
+        {
+            gates.pop_back();
+        }
         Ok(Self {
             text,
             ends,
@@ -127,6 +139,17 @@ impl Message {
         voice_playing: bool,
         actions: &mut Vec<MessageAction>,
     ) -> (Option<&str>, bool) {
+        // A click completes the visible part first. The next one answers the pause.
+        let mut finish = finish;
+        if finish
+            && self.blocked_since.is_some()
+            && let Some((at, Gate::Click)) = self.gates.front()
+        {
+            self.start = now.saturating_sub(at.saturating_mul(self.interval_ms));
+            self.blocked_since = None;
+            self.gates.pop_front();
+            finish = false;
+        }
         let mut progress = if finish || self.interval_ms == 0 {
             self.ticks
         } else {
@@ -144,10 +167,14 @@ impl Message {
                 continue;
             }
             let since = *self.blocked_since.get_or_insert(now);
+            if matches!(gate, Gate::Click) {
+                progress = *at;
+                break;
+            }
             let waiting = match gate {
                 Gate::Voice => voice_playing,
                 Gate::Delay => now.saturating_sub(since) < 100,
-                Gate::Action(_) => unreachable!(),
+                Gate::Click | Gate::Action(_) => unreachable!(),
             };
             if waiting && !finish {
                 progress = *at;
@@ -183,6 +210,21 @@ mod tests {
         assert_eq!(message.frame(100, false, false, &mut actions).0, Some("AB"));
         assert_eq!(actions[0].due, 13);
         assert_eq!(actions[0].id, 7);
+    }
+
+    #[test]
+    fn a_pause_waits_for_its_own_click() {
+        let mut m = Message::new("", r"AB\pCD\p", 1000, 50).unwrap();
+        let mut actions = Vec::new();
+        let mut step = |now, click| {
+            let (text, done) = m.frame(now, click, false, &mut actions);
+            (text.map(str::to_owned), done)
+        };
+        assert_eq!(step(1000, false), (Some("A".into()), false));
+        assert_eq!(step(1010, true), (Some("AB".into()), false));
+        assert_eq!(step(9000, false), (None, false));
+        assert_eq!(step(9010, true), (Some("ABC".into()), false));
+        assert_eq!(step(9110, false), (Some("ABCD".into()), true));
     }
 
     #[test]

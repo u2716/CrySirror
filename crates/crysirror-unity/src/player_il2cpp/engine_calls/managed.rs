@@ -106,6 +106,33 @@ impl GuestBridge {
         Ok(())
     }
 
+    // The operation table owns a particular CLR wrapper. A typed icall must
+    // use the same mirror as IEnumerator.Current, even for a derived request.
+    // Never adopt a copied guest pointer or overwrite the original handle.
+    pub(super) fn operation_receiver(
+        &self,
+        m: &mut Machine,
+        vm: &mut Runtime,
+        raw: u64,
+        expected: &TypeHandle,
+        field: &str,
+        offset: u64,
+    ) -> Res<Value> {
+        let owner = self.managed.borrow().pointers.get(&raw).copied()
+            .filter(|&object| vm.heap.is_live(object))
+            .ok_or_else(|| Stop::Error("unknown or expired AsyncOperation wrapper".into()))?;
+        let value = Value::Object(owner);
+        let actual = clr(vm.runtime_type(&value))?;
+        if !clr(vm.type_assignable(&actual, expected))? {
+            return Err(Stop::Error("incorrect AsyncOperation receiver type".into()));
+        }
+        let ptr = m.r64(raw + offset)?;
+        if ptr == 0 || clr(vm.get_field(owner, field))? != Value::NativeInt(ptr as isize) {
+            return Err(Stop::Error("invalid AsyncOperation receiver handle".into()));
+        }
+        Ok(value)
+    }
+
     pub(super) fn managed_reference(
         &self,
         m: &mut Machine,
@@ -261,6 +288,32 @@ impl GuestBridge {
         assert_eq!(current, object);
         assert_eq!(vm.get_field(current.as_object().unwrap(), "m_Ptr").unwrap(), Value::NativeInt(73));
         assert_eq!(self.clr_object_to_guest(&mut m, vm, &current).unwrap(), raw);
+
+        // Typed getters used to create a second CLR mirror on each call.
+        let getter = Shape::NativePtr {
+            ty: ty.clone(),
+            ptr_field: "m_Ptr".into(),
+            guest_offset: 32,
+            operation: true,
+        };
+        let saved = m.reg(10);
+        m.set(10, raw);
+        for _ in 0..2 {
+            assert_eq!(self.argument(&mut m, vm, 0, &getter, &mut vec![]).unwrap(), object);
+        }
+        let class = self.class_for(&mut m, vm, &ty).unwrap();
+        let copy = self.guest.new_object(&mut m, class).unwrap();
+        m.w64(copy + 32, 73).unwrap();
+        m.set(10, copy);
+        assert!(self.argument(&mut m, vm, 0, &getter, &mut vec![]).is_err());
+        m.set(10, raw);
+        for invalid in [0, 74] {
+            m.w64(raw + 32, invalid).unwrap();
+            assert!(self.argument(&mut m, vm, 0, &getter, &mut vec![]).is_err());
+            assert_eq!(vm.get_field(owner, "m_Ptr").unwrap(), Value::NativeInt(73));
+        }
+        m.w64(raw + 32, 73).unwrap();
+        m.set(10, saved);
         drop(m);
         vm.heap.collect(&[]).unwrap();
         self.retire_managed(vm).unwrap();

@@ -96,6 +96,58 @@ pub(crate) fn cg_index(pe: &PeData<'_>) -> Result<CgIndex> {
     Ok(index)
 }
 
+// The executable constructs the index at startup (JP 411ce0): each 80-byte
+// record contains the thumbnail key and the next group's first image.
+// Keep these checked boundaries separate from the 520 unlock identities.
+pub(crate) const GROUP_ENDS: [u16; 80] = [
+    2, 3, 6, 11, 15, 24, 41, 47, 49, 51, 52, 61, 65, 77, 78, 79, 87, 93, 123, 147, 162, 169, 180,
+    188, 208, 220, 229, 231, 234, 255, 273, 278, 282, 286, 288, 290, 291, 301, 306, 308, 311, 313,
+    315, 316, 322, 329, 335, 343, 349, 351, 353, 356, 357, 359, 363, 370, 396, 402, 409, 410, 414,
+    426, 434, 437, 465, 466, 468, 473, 474, 493, 495, 500, 501, 505, 506, 515, 516, 517, 519, 520,
+];
+
+// CMusicMode (JP 4872ac). The song titles are the art on MUSICLIST.
+pub(crate) fn music_member(track: u8) -> Result<String> {
+    let stem = match track {
+        1..=20 => format!("{track:02}"),
+        21 => "SACRIFICE_INST".into(),
+        22 => "SACRIFICE_SHORTVERWAV".into(),
+        23 => "ED".into(),
+        _ => anyhow::bail!("invalid collection track"),
+    };
+    Ok(format!("silky/music/{stem}.WAV"))
+}
+pub(crate) fn collection_controls(s: &dyn ClientStorage) -> Result<[Vec<Area>; 3]> {
+    for stem in ["CGMODE", "SCENEMODE", "MUSICMODE"] {
+        ensure!(
+            dimensions(s, &format!("silky/layer/{stem}_BG.AKB"))? == CANVAS
+                && dimensions(s, &format!("silky/layer/{stem}_P.AKB"))? == [1480, 920],
+            "invalid {stem} gallery atlas"
+        );
+    }
+    ensure!(
+        dimensions(s, "silky/layer/MUSICLIST.AKB")? == [1816, 3100],
+        "music rows"
+    );
+    Ok([
+        areas(
+            s,
+            "CGMODE",
+            "7dde0702edc59cfd59016f7c1471e182bcba285f2d2b057a485a89c0d2c71fb4",
+        )?,
+        areas(
+            s,
+            "SCMODE",
+            "6215a58c53ccf70b39127c4d84ae221eb22dfce3246c9951df2814df1ac4885f",
+        )?,
+        areas(
+            s,
+            "SOUNDMODE",
+            "ccc78cb6dac871ac0d689ff3b14d782355d3643219fb501ac0a6f27546750cfe",
+        )?,
+    ])
+}
+
 pub(crate) fn title(storage: &dyn ClientStorage, name: &str) -> Result<(Vec<Button>, CgIndex)> {
     let bytes = read(storage, name, 8 << 20)?;
     verify(name, &bytes)?;
@@ -121,7 +173,51 @@ pub(crate) fn title(storage: &dyn ClientStorage, name: &str) -> Result<(Vec<Butt
     Ok((result, cg_index(&pe)?))
 }
 
-pub(crate) const MODULES: [(&str, &str); 44] = [
+pub(crate) const MODULES: [(&str, &str); 55] = [
+    (
+        "FK_SCENE_01.MES",
+        "07d9e65dee845ad91cbc8cd675a4be360d68fe2bd153ad8d01acab1cac7a94d6",
+    ),
+    (
+        "FK_SCENE_02.MES",
+        "ce94984f4b7509f3d35357b8b4921548da12e4bae35b8dfc0039031b8d58a28a",
+    ),
+    (
+        "FK_SCENE_03.MES",
+        "fbe2d112eb8fc71f5de7b91bef43bcd2c05a5ce29cacf2beb1dfb3c593f455fc",
+    ),
+    (
+        "FK_SCENE_04.MES",
+        "6ceb643a217fc8a795de54e28464278bb3dbe9a2f510a679eebe80093c4bffb1",
+    ),
+    (
+        "FK_SCENE_05.MES",
+        "6cb140a40e779fcdb08f6c7ecb82d44cc08508536e8139447e59d5bb1603cf98",
+    ),
+    (
+        "FK_SCENE_06.MES",
+        "8ac66f1c057fcf873a5e742a8b5f0339dd8cee9735c5db7985b4dfa0b65b5299",
+    ),
+    (
+        "FK_SCENE_07.MES",
+        "ff746d9057a4f712cd5a211f66820e3d53ab1276df4918463350de43cd28baba",
+    ),
+    (
+        "FK_SCENE_08.MES",
+        "57a079ffdfde425969250adee141bf6a26d7dca5b661bf45d28c10cabcc56740",
+    ),
+    (
+        "FK_SCENE_09.MES",
+        "69f1ea5c6ea7facb98a44b8f7d54f28cfdae1c218769c79714d0fc8a78b77b76",
+    ),
+    (
+        "OMAKE.MES",
+        "749faeb0c2aea0b88c07840982569fc297dbbef75d7e745c1c6a93a1c58ad988",
+    ),
+    (
+        "SCMODE.MES",
+        "73380f4b0ee4c8b3813048f9423fdcc76276acb488cd61e9155a6acdd6511d56",
+    ),
     (
         "START.MES",
         "f9fa0048b15803353144c96adc3f7ae3f53b4102802a478af6605a01618fe076",

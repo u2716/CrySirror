@@ -146,7 +146,75 @@ pub(crate) enum Site {
     /// Invocation of a delegate with one closed or static IL target.
     Delegate { argc: usize, seen: Option<(MethodHandle, Arc<PreparedMethod>)> },
     New { owner: TypeHandle, method: Arc<PreparedMethod>, params: usize, empty: bool },
+    NewScalars(Box<ScalarConstructor>),
 }
+
+/// A frameless SetMany constructor assigning every scalar field once.
+/// Map sources to the exact closed template's field order at link time.
+/// The template contains no guest references and never escapes mutably.
+pub(crate) struct ScalarConstructor {
+    template: Box<StructValue>,
+    fields: Box<[(Source, Store)]>,
+    params: usize,
+    steps: u64,
+}
+
+impl ScalarConstructor {
+    fn link(vm: &Runtime, method: &PreparedMethod) -> Option<Self> {
+        let Trivial::SetMany(stores, steps) = method.trivial.as_ref()? else { return None };
+        let def = &method.definition;
+        if def.name != ".ctor" || def.signature.explicit_this || def.impl_flags & 0x20 != 0
+            || method.body.max_stack < 2 || stores.len() > 16
+            || vm.assembly(method.owner.assembly).ok()?.type_def(method.owner.token).ok()?.flags & 0x18 == 0x10
+        {
+            return None;
+        }
+        let Value::Struct(template) = vm.default_values.get(&method.owner)? else { return None };
+        if template.fields.len() != stores.len() || template.ty != method.owner {
+            return None;
+        }
+        let mut fields = vec![None; stores.len()];
+        for (source, token) in stores {
+            let SiteEntry::Field(field) = vm.site_cache.get(&(method.serial, *token))? else { return None };
+            let d = vm.assembly(field.assembly).ok()?.field(field.token).ok()?;
+            if field.owner != method.owner || d.flags & 0x10 != 0 {
+                return None;
+            }
+            let (at, default) = template.fields.get_hinted(0, field)?;
+            let store = match (&d.ty, default) {
+                (TypeSig::R4, Value::F32(_)) => Store::R4,
+                (TypeSig::R8, Value::F64(_)) => Store::R8,
+                (TypeSig::I4, Value::I32(_)) => Store::Plain,
+                _ => return None,
+            };
+            fields[at] = Some((source.clone(), store));
+        }
+        Some(Self {
+            template: template.clone(),
+            fields: fields.into_iter().collect::<Option<_>>()?,
+            params: def.signature.params.len(),
+            steps: *steps,
+        })
+    }
+
+    fn construct(&self, args: &[Value]) -> Option<Value> {
+        let mut result = self.template.clone();
+        for (slot, (source, store)) in result.fields.values_mut().zip(self.fields.iter()) {
+            let v = match source {
+                Source::Arg(n) => args.get(usize::from(*n).checked_sub(1)?)?,
+                Source::Const(v) => v,
+            };
+            match (store, v) {
+                (Store::Plain, Value::I32(_)) | (Store::R4 | Store::R8, Value::F32(_) | Value::F64(_)) => {
+                    *slot = store.commit(copy(v));
+                }
+                _ => return None,
+            }
+        }
+        Some(Value::Struct(result))
+    }
+}
+
 /// Intrinsic members evaluated in place on operands of their exact kinds.
 #[derive(Clone, Copy)]
 pub(crate) enum Builtin {
@@ -1304,10 +1372,31 @@ impl Runtime {
     fn fast_new(&mut self, site: u32, next: u32) -> VmResult<bool> {
         let Some(slot) = self.frames.last().map(|f| f.code.site_base + site as usize) else { return Ok(false) };
         let linked = match self.sites.get(slot) {
-            Some(Site::New { .. }) => true,
+            Some(Site::New { .. } | Site::NewScalars(_)) => true,
             Some(Site::Never) | None => false,
             Some(_) => self.link_new(slot, site),
         };
+        if let Some(Site::NewScalars(plan)) = self.sites.get(slot) {
+            let f = self.frames.last().expect("calling frame");
+            let Some(first) = f.stack.len().checked_sub(plan.params) else { return Ok(false) };
+            // Like run_trivial(SetMany), charge the entire body without
+            // creating a frame or advancing the thread quantum. Leave budget
+            // errors and unusual arguments to the regular invocation path.
+            let Some(end) = self.steps.checked_add(plan.steps) else { return Ok(false) };
+            if self.frames.len() >= self.config.max_frames || first >= usize::from(f.code.body.max_stack)
+                || self.config.max_steps.is_some_and(|limit| end > limit)
+                || self.config.gc_stress || self.method_profile.is_some()
+            {
+                return Ok(false);
+            }
+            let Some(result) = plan.construct(&f.stack[first..]) else { return Ok(false) };
+            self.steps = end;
+            let f = self.frames.last_mut().expect("calling frame");
+            f.stack.truncate(first);
+            f.stack.push(result);
+            f.pc = next as usize;
+            return Ok(true);
+        }
         let Some(Site::New { owner, method, params, empty }) = self.sites.get(slot).filter(|_| linked) else {
             return Ok(false);
         };
@@ -1343,9 +1432,15 @@ impl Runtime {
             let sig = &method.definition.signature;
             let params = sig.params.len();
             if !self.enterable(&method, params + 1)? || !sig.has_this || method.owner.is_builtin()
-                || method.code.method.assembly == scalar_il::ASSEMBLY || self.is_value_type(&method.owner).ok()?
+                || method.code.method.assembly == scalar_il::ASSEMBLY
             {
                 return Some(Site::Never);
+            }
+            if self.is_value_type(&method.owner).ok()? {
+                return Some(match ScalarConstructor::link(self, &method) {
+                    Some(plan) => Site::NewScalars(Box::new(plan)),
+                    None => Site::Never,
+                });
             }
             let empty = match &method.trivial {
                 None => false,
@@ -1355,7 +1450,7 @@ impl Runtime {
             Some(Site::New { owner: method.owner.clone(), method: method.clone(), params, empty })
         };
         let Some(linked) = link() else { return false };
-        let ready = matches!(linked, Site::New { .. });
+        let ready = matches!(linked, Site::New { .. } | Site::NewScalars(_));
         self.sites[slot] = linked;
         ready
     }
@@ -2085,24 +2180,34 @@ impl Runtime {
                         next
                     }
                 }
-                FastOp::LdArg { index, next } | FastOp::LdLoc { index, next } => {
-                    let source = if matches!(op, FastOp::LdLoc { .. }) {
-                        f.locals.get(usize::from(index)).ok_or_else(|| invalid("invalid local index"))?
+                FastOp::LdArg { index, next } | FastOp::LdLoc { index, next }
+                | FastOp::LdArgA { index, next } | FastOp::LdLocA { index, next } => {
+                    let index = usize::from(index);
+                    let local = matches!(op, FastOp::LdLoc { .. } | FastOp::LdLocA { .. });
+                    let address = matches!(op, FastOp::LdArgA { .. } | FastOp::LdLocA { .. });
+                    let source = if local {
+                        f.locals.get(index).ok_or_else(|| invalid(if address { "invalid local address" } else { "invalid local index" }))?
                     } else {
-                        f.args.get(usize::from(index)).ok_or_else(|| invalid("invalid argument index"))?
+                        f.args.get(index).ok_or_else(|| invalid(if address { "invalid argument address" } else { "invalid argument index" }))?
                     };
-                    // An adjacent linked ldfld consumes the entire temporary
-                    // struct. Copy only its selected value, never a reference
-                    // into the source. Keep both original instruction entries:
-                    // a branch, step limit or thread handoff may split them.
-                    if let Value::Struct(s) = source
-                        && *done < limit
-                        && f.stack.len() < max
+                    // ldfld consumes the temporary value or its address. Only
+                    // copy the field, and keep both PCs for branches, step
+                    // limits and handoffs. The address of an object slot is
+                    // not the object itself.
+                    if *done < limit && f.stack.len() < max
                         && let Some(&FastOp::LdFld { site, next: end }) = f.code.fast.get(next as usize)
                         && let Some(domain) = self.domain.as_mut()
                         && let Some(Site::Field { field, index, .. }) =
                             domain.sites.get_mut(f.code.site_base + site as usize)
-                        && let Some((at, value)) = s.fields.get_hinted(*index as usize, field)
+                        && let Some(fields) = (match source {
+                            Value::Struct(s) => Some(&s.fields),
+                            Value::Object(o) if !address => match domain.heap.get(*o) {
+                                Ok(ObjectData::Instance { fields, .. }) => Some(fields),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        && let Some((at, value)) = fields.get_hinted(*index as usize, field)
                     {
                         push!(copy(value));
                         *index = at as u32;
@@ -2110,7 +2215,13 @@ impl Runtime {
                         f.last_pc = next as usize;
                         end
                     } else {
-                        push!(copy(source));
+                        push!(if !address {
+                            copy(source)
+                        } else if local {
+                            Value::ByRef(ManagedByRef::Local { frame: f.id, index })
+                        } else {
+                            Value::ByRef(ManagedByRef::Argument { frame: f.id, index })
+                        });
                         next
                     }
                 }
@@ -2138,22 +2249,6 @@ impl Runtime {
                     } else {
                         next
                     }
-                }
-                FastOp::LdArgA { index, next } => {
-                    let index = usize::from(index);
-                    if index >= f.args.len() {
-                        return Err(invalid("invalid argument address").into());
-                    }
-                    push!(Value::ByRef(ManagedByRef::Argument { frame: f.id, index }));
-                    next
-                }
-                FastOp::LdLocA { index, next } => {
-                    let index = usize::from(index);
-                    if index >= f.locals.len() {
-                        return Err(invalid("invalid local address").into());
-                    }
-                    push!(Value::ByRef(ManagedByRef::Local { frame: f.id, index }));
-                    next
                 }
                 FastOp::LdNull { next } => {
                     // The temporary null must fit, even when the comparison

@@ -34,73 +34,7 @@ pub(super) fn shortcut(screen: Screen, id: u32) -> Option<u32> {
     (matches!(id, 0xa00..=0xa02) && id != current).then(|| 256 + (id - 0xa00))
 }
 
-// Scene and Music share two shortcuts to the left of the selectable rows.
-// Keep keyboard focus while the host repeats the same pointer coordinates.
-pub(super) fn focus(
-    controls: &[Area],
-    pointer: &mut Option<[i32; 2]>,
-    previous: Option<u32>,
-    input: InputFrame,
-    columns: u32,
-) -> Option<u32> {
-    let pos = [input.pointer_x, input.pointer_y];
-    let pressed = input.buttons_pressed;
-    let click = pressed & buttons::MOUSE_LEFT != 0;
-    let hit = if click || *pointer != Some(pos) {
-        *pointer = Some(pos);
-        controls
-            .iter()
-            .find(|a| a.hit(pos[0], pos[1]))
-            .map(|a| a.id)
-    } else {
-        previous
-    };
-    if click || pressed & (buttons::UP | buttons::DOWN | buttons::LEFT | buttons::RIGHT) == 0 {
-        return hit;
-    }
-    let tab = |id| (0xa00..=0xa02).contains(&id);
-    let first = controls.iter().map(|a| a.id).filter(|&id| tab(id)).min();
-    let last = controls.iter().map(|a| a.id).filter(|&id| tab(id)).max();
-    let next = match hit {
-        Some(id) if tab(id) => {
-            if pressed & buttons::RIGHT != 0 {
-                Some(0)
-            } else if pressed & buttons::UP != 0 {
-                first
-            } else if pressed & buttons::DOWN != 0 {
-                last
-            } else {
-                hit
-            }
-        }
-        Some(row @ 0..=7) => {
-            if pressed & buttons::LEFT != 0 {
-                if row % columns == 0 {
-                    first
-                } else {
-                    Some(row - 1)
-                }
-            } else if pressed & buttons::RIGHT != 0 && row % columns + 1 < columns && row < 7 {
-                Some(row + 1)
-            } else if pressed & buttons::UP != 0 {
-                Some(row.saturating_sub(columns))
-            } else if pressed & buttons::DOWN != 0 {
-                Some(if row + columns <= 7 {
-                    row + columns
-                } else {
-                    0x300
-                })
-            } else {
-                hit
-            }
-        }
-        Some(0x300) if pressed & buttons::UP != 0 => Some(7),
-        _ if pressed & buttons::LEFT != 0 => first,
-        _ => Some(0),
-    };
-    next.filter(|&id| controls.iter().any(|a| a.id == id))
-        .or(hit)
-}
+pub(super) use crate::collection::focus;
 
 impl Music {
     fn input(
@@ -162,12 +96,10 @@ impl Music {
         } else if click || pressed & (buttons::ENTER | buttons::SPACE) != 0 {
             match hit? {
                 row @ 0..=7 => {
-                    let track = self.first + row as u8 + 1;
-                    if grants.music_unlocked(track) {
-                        return Some(Command::Track(
-                            (self.playing != Some(track)).then_some(track),
-                        ));
-                    }
+                    return crate::collection::track(self.first, row, self.playing, |id| {
+                        grants.music_unlocked(id)
+                    })
+                    .map(Command::Track);
                 }
                 id @ (0x300 | 0xa00 | 0xa01) => return Some(Command::Leave(id)),
                 0x400 if click => self.confirmation = Some(None),

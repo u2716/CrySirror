@@ -181,6 +181,16 @@
       ]
     },
     {
+      "adapter": "rugp",
+      "config": [
+        {
+          "doc": "The archive that holds the game, below the asset root.",
+          "name": "file",
+          "rust_type": "String"
+        }
+      ]
+    },
+    {
       "adapter": "shiinario",
       "config": [
         {
@@ -457,6 +467,96 @@
           "doc": "What the program calls itself; the scripts are locked with it.",
           "name": "identity",
           "rust_type": "Identity"
+        }
+      ]
+    },
+    {
+      "adapter": "pajamas",
+      "config": [
+        {
+          "doc": "Script or, for a catalog launch, SYS4INI.BIN.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "PJADV text table.",
+          "name": "text",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "PJADV filename table.",
+          "name": "names",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Mounted game data roots, in lookup order.",
+          "name": "roots",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Logical canvas size in pixels.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
+      "adapter": "nekosdk",
+      "config": [
+        {
+          "doc": "Script or, for a catalog launch, SYS4INI.BIN.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "PJADV text table.",
+          "name": "text",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "PJADV filename table.",
+          "name": "names",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Mounted game data roots, in lookup order.",
+          "name": "roots",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Logical canvas size in pixels.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
+        }
+      ]
+    },
+    {
+      "adapter": "arcgameengine",
+      "config": [
+        {
+          "doc": "Script or, for a catalog launch, SYS4INI.BIN.",
+          "name": "entry",
+          "rust_type": "String"
+        },
+        {
+          "doc": "PJADV text table.",
+          "name": "text",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "PJADV filename table.",
+          "name": "names",
+          "rust_type": "Option<String>"
+        },
+        {
+          "doc": "Mounted game data roots, in lookup order.",
+          "name": "roots",
+          "rust_type": "Vec<String>"
+        },
+        {
+          "doc": "Logical canvas size in pixels.",
+          "name": "canvas",
+          "rust_type": "[u32; 2]"
         }
       ]
     },
@@ -13648,6 +13748,18 @@
           "doc": "Keys held outside the `buttons` mask ([`extended_keys`]).",
           "name": "extended_keys",
           "rust_type": "u64"
+        },
+        {
+          "default": null,
+          "doc": "The current contact packet. Mouse buttons are never synthesized here.",
+          "name": "touches",
+          "rust_type": "alloc::vec::Vec<TouchPoint>"
+        },
+        {
+          "default": null,
+          "doc": "Optional classified gesture for this sample, separate from raw contacts.",
+          "name": "touch_gesture",
+          "rust_type": "Option<u32>"
         }
       ],
       "name": "InputSourcesFrame",
@@ -19385,6 +19497,12 @@
           "doc": "",
           "name": "chorus",
           "rust_type": "wet: f32, depth: f32, feedback: f32, delay_ms: f32, frequency_hz: f32, phase_degrees: f32"
+        },
+        {
+          "default": null,
+          "doc": "Fractional wet/dry reverb with independent diffusion and room scale. Both the early and late paths use the same diffusion index (0..15).",
+          "name": "room_reverb",
+          "rust_type": "wet: f32, diffusion: u8, room_feet: u8"
         },
         {
           "default": null,
@@ -31799,6 +31917,12 @@
         },
         {
           "default": null,
+          "doc": "Ask the presenter for foreground activation or release. The host continues reporting observed focus, even if the OS denies the request.",
+          "name": "set_window_foreground",
+          "rust_type": "foreground: bool"
+        },
+        {
+          "default": null,
           "doc": "",
           "name": "set_window_policy",
           "rust_type": "decorated: bool, resizable: bool"
@@ -32821,7 +32945,7 @@
       "used_by": "UiEvent.widget client/local identity"
     }
   ],
-  "fingerprint": "7cb2c3503c90d077",
+  "fingerprint": "d8268aa4a914bc47",
   "generated_by": "crysirror-engine api_doc (tests/api_docs.rs)",
   "globals": [
     {

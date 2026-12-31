@@ -3,8 +3,6 @@
 use super::*;
 const WHITE: [u8; 4] = [255; 4];
 const INK: [u8; 4] = [15, 61, 95, 255];
-const YES: [u32; 4] = [400, 370, 220, 66];
-const NO: [u32; 4] = [660, 370, 220, 66];
 const QUICK: usize = 7;
 const ROWS: usize = 7;
 const FIRST_AUTO: usize = 101;
@@ -52,6 +50,22 @@ fn rows(data: &Data, menu: Menu, bank: Bank) -> Vec<Row> {
 }
 
 impl Session {
+    fn slot_prompt(&self, slot: usize) -> (usize, u32) {
+        if self.menu == Some(Menu::Load) {
+            (5, 1)
+        } else if self.data.slots[slot].is_some() {
+            (6, 5)
+        } else {
+            (4, 0)
+        }
+    }
+    fn commit_row(&mut self, h: &mut dyn HostServices, pool: &TaskPool, i: usize) -> Result<()> {
+        if self.menu == Some(Menu::Load) {
+            self.load(h, pool, i)
+        } else {
+            self.store(h, pool, Some(i))
+        }
+    }
     fn can_save(&self) -> bool {
         matches!(self.screen, Screen::Message | Screen::Choice)
     }
@@ -60,7 +74,7 @@ impl Session {
             self.record_voice(h)?;
         }
         self.menu = Some(menu);
-        self.overwrite = None;
+        self.pending_slot = None;
         self.bank = Bank::Manual;
         self.hover = None;
         self.notice.clear();
@@ -90,12 +104,13 @@ impl Session {
     ) -> Result<bool> {
         let keys = input.buttons_pressed;
         let click = keys & buttons::MOUSE_LEFT != 0;
-        if let Some(i) = self.overwrite {
-            if cancel || (click && display::inside(input, NO)) {
-                self.overwrite = None;
-            } else if keys & buttons::ENTER != 0 || (click && display::inside(input, YES)) {
-                self.overwrite = None;
-                self.store(h, pool, Some(i))?;
+        if let Some(i) = self.pending_slot {
+            let (index, _) = self.slot_prompt(i);
+            if let Some(yes) = self.answer_prompt(index, input, cancel) {
+                self.pending_slot = None;
+                if yes {
+                    self.commit_row(h, pool, i)?;
+                }
             }
             return Ok(false);
         }
@@ -137,9 +152,14 @@ impl Session {
                     .get((n - 0x600) as usize)
                     .copied()
                 {
-                    Some(Row::Create(i)) => self.store(h, pool, Some(i))?,
-                    Some(Row::Occupied(i)) if menu == Menu::Load => self.load(h, pool, i)?,
-                    Some(Row::Occupied(i)) => self.overwrite = Some(i),
+                    Some(Row::Create(i) | Row::Occupied(i)) => {
+                        let (index, _) = self.slot_prompt(i);
+                        if self.data.settings.confirm[index] {
+                            self.pending_slot = Some(i)
+                        } else {
+                            self.commit_row(h, pool, i)?;
+                        }
+                    }
                     None => {}
                 }
             }
@@ -312,25 +332,9 @@ impl Session {
             _ => "Select a save to load   /   Right-click to return",
         };
         v.text(160, [90, 678, 865, 38], 21, INK, hint);
-        if let Some(i) = self.overwrite {
-            v.panel(180, [305, 246, 670, 230], [8, 22, 50, 248]);
-            v.text(
-                181,
-                [368, 286, 575, 55],
-                28,
-                WHITE,
-                &format!("Overwrite save {:03}?", i + 1),
-            );
-            for (id, rect, label) in [(182, YES, "Save"), (184, NO, "Cancel")] {
-                v.panel(id, rect, [43, 110, 180, 255]);
-                v.text(
-                    id + 1,
-                    [rect[0] + 66, rect[1] + 17, 154, 46],
-                    25,
-                    WHITE,
-                    label,
-                );
-            }
+        if let Some(i) = self.pending_slot {
+            let (_, row) = self.slot_prompt(i);
+            self.confirm.draw(v, &self.controls, Some(row), 900);
         }
     }
 }

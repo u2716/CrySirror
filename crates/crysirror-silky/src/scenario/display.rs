@@ -15,9 +15,6 @@ fn toolbar(id: usize) -> [u32; 4] {
         _ => [578 + 44 * id as u32, 679, 37, 41],
     }
 }
-fn row(i: usize) -> [u32; 4] {
-    [18, 82 + 82 * i as u32, 948, 78]
-}
 // Retain native hard breaks. A few later pages contain up to 86
 // full-width characters without a break. Split only at a glyph boundary.
 pub(super) fn message_rows(text: &str) -> impl Iterator<Item = &str> {
@@ -183,61 +180,32 @@ impl Session {
             return Ok(false);
         }
         if menu == Menu::Bonus {
-            self.hover = self.buttons[profile::BUTTONS..]
-                .iter()
-                .position(|b| b.contains(input.pointer_x, input.pointer_y));
-            if cancel || (click && self.hover == Some(3)) {
+            let pos = [input.pointer_x, input.pointer_y];
+            let keys = input.buttons_pressed;
+            if click || self.gallery.title_pointer != Some(pos) {
+                self.gallery.title_pointer = Some(pos);
+                self.hover = self.buttons[profile::BUTTONS..]
+                    .iter()
+                    .position(|b| b.contains(pos[0], pos[1]));
+            }
+            if !click && keys & buttons::LEFT != 0 {
+                self.hover = Some(self.hover.unwrap_or(4).saturating_sub(1));
+            } else if !click && keys & buttons::RIGHT != 0 {
+                self.hover = Some(self.hover.map_or(0, |n| (n + 1).min(3)));
+            }
+            let select = click || keys & (buttons::ENTER | buttons::SPACE) != 0;
+            if cancel || (select && self.hover == Some(3)) {
                 self.menu = None;
                 self.notice.clear();
-            } else if click && self.hover.is_some() {
-                self.notice = self.data.progress.summary();
+            } else if select && let Some(tab @ 0..=2) = self.hover {
+                self.enter_bonus(tab)?;
             }
             return Ok(false);
         }
         if matches!(menu, Menu::Save | Menu::Load) {
             return self.slots_input(h, pool, input, cancel);
         }
-        self.hover = (0..7).find(|&i| inside(input, row(i)));
-        if cancel || (click && inside(input, [1070, 585, 194, 130])) {
-            if menu == Menu::Settings {
-                self.store(h, pool, None)?;
-            }
-            self.menu = None;
-            return Ok(false);
-        }
-        if !click {
-            return Ok(false);
-        }
-        match menu {
-            Menu::Log | Menu::Save | Menu::Load => unreachable!(),
-            Menu::Settings => {
-                let s = &mut self.data.settings;
-                let pct = ((input.pointer_x - 420) * 100 / 490).clamp(0, 100) as u8;
-                match self.hover {
-                    Some(0) => s.speed = pct,
-                    Some(1) => s.auto_speed = pct,
-                    Some(2) => s.volume[1] = pct,
-                    Some(3) => s.volume[3] = pct,
-                    Some(4) => s.volume[2] = pct,
-                    Some(5) => s.movies = !s.movies,
-                    Some(6) => s.progressive = !s.progressive,
-                    _ => {}
-                }
-            }
-            Menu::Exit | Menu::Return => {
-                if inside(input, [400, 370, 220, 66]) {
-                    if menu == Menu::Exit {
-                        self.write(h, pool, self.data.clone(), Write::Exit)?;
-                    } else {
-                        self.store(h, pool, None)?;
-                        self.restart(h)?;
-                    }
-                } else if inside(input, [660, 370, 220, 66]) {
-                    self.menu = None;
-                }
-            }
-            Menu::Bonus => unreachable!(),
-        }
+        self.preferences_input(h, pool, input, cancel, menu)?;
         Ok(false)
     }
 
@@ -253,9 +221,45 @@ impl Session {
         let pressed = input.buttons_pressed;
         let click = pressed & buttons::MOUSE_LEFT != 0;
         let now = h.now_ms();
-        self.hover = (0..=14).find(|&i| inside(input, toolbar(i)));
+        if let Some((y, offset)) = self.window_drag {
+            if input.buttons_down & buttons::MOUSE_LEFT == 0 {
+                self.window_drag = None;
+            } else {
+                self.window_offset = offset
+                    .saturating_add(input.pointer_y.saturating_sub(y))
+                    .clamp(-500, 0);
+            }
+            return Ok(true);
+        }
+        let local = InputFrame {
+            pointer_y: input.pointer_y.saturating_sub(self.window_offset),
+            ..input
+        };
+        if click
+            && !self.data.settings.window_locked
+            && !self.hidden
+            && (500..530).contains(&local.pointer_y)
+        {
+            self.window_drag = Some((input.pointer_y, self.window_offset));
+            return Ok(true);
+        }
+        let hover = (0..=14).find(|&i| inside(local, toolbar(i)));
+        if self.hover != hover {
+            self.hint_since = now;
+        }
+        self.hover = hover;
         if pressed != 0 {
             self.notice.clear();
+        }
+        let recall = self.gallery.recall.is_some();
+        if recall && pressed & buttons::ESCAPE != 0 {
+            self.menu = Some(Menu::Return);
+            self.skip = false;
+            self.auto = false;
+            return Ok(true);
+        }
+        if recall && pressed & (buttons::F5 | buttons::F9) != 0 {
+            return Ok(true);
         }
         if pressed & buttons::F5 != 0 {
             self.store(h, pool, Some(7))?;
@@ -265,7 +269,13 @@ impl Session {
             self.load(h, pool, 7)?;
             return Ok(true);
         }
-        if self.hidden || cancel || pressed & buttons::SPACE != 0 {
+        let shortcut = if !self.hidden && pressed & buttons::MOUSE_RIGHT != 0 {
+            [None, Some(10), Some(8), Some(7), Some(1), Some(0)]
+                [self.data.settings.right_click as usize]
+        } else {
+            None
+        };
+        if self.hidden || (cancel && shortcut.is_none()) || pressed & buttons::SPACE != 0 {
             if advance || cancel || pressed & buttons::SPACE != 0 {
                 self.hidden = !self.hidden;
             }
@@ -277,24 +287,22 @@ impl Session {
             self.open_log();
             return Ok(true);
         }
-        if click && let Some(id) = self.hover {
+        if let Some(id) = shortcut.or_else(|| self.hover.filter(|_| click)) {
             let was_auto = self.auto;
             let was_skip = self.skip;
             self.skip = false;
             self.auto = false;
             self.read_only = id == 8;
             match id {
+                0..=3 | 11 if recall => {}
                 0..=3 => self.slot_button(h, pool, id)?,
-                4 => self.sound.voice(
-                    h,
-                    self.client,
-                    self.flow.voice.as_deref(),
-                    &self.data.settings,
-                )?,
+                4 => self
+                    .sound
+                    .voice(h, self.client, self.flow.voice.as_deref(), &self.data)?,
                 6 => self.open_log(),
                 7 => self.auto = !was_auto,
                 // Stopping at the first unread line is a normal skip outcome.
-                8 => self.skip = !was_skip && self.data.has_read(&self.flow),
+                8 => self.skip = !was_skip && (recall || self.data.has_read(&self.flow)),
                 9 => self.skip = !was_skip,
                 10 => self.menu = Some(Menu::Settings),
                 11 => self.menu = Some(Menu::Return),
@@ -329,10 +337,19 @@ impl Session {
                     None
                 },
             );
-        if !advance && !auto && !fast {
+        let throttle = self.skip
+            && self.read_only
+            && input.buttons_down & buttons::CTRL == 0
+            && now.saturating_sub(self.start) < u64::from(100 - self.data.settings.skip_speed) * 2;
+        if !advance && !auto && (!fast || throttle) {
             return Ok(true);
         }
-        self.data.mark_read(&self.flow);
+        if self.data.settings.stop_voice && (advance || fast) {
+            self.sound.voice(h, self.client, None, &self.data)?;
+        }
+        if !recall {
+            self.data.mark_read(&self.flow);
+        }
         self.flow.turn(&self.scripts)?;
         self.screen = Screen::Running;
         self.notice.clear();
@@ -342,7 +359,12 @@ impl Session {
     fn dialog(&self, v: &mut View) {
         let size = [1480, 920];
         let panel = v.atlas(30, "MESSAGE_P", size, [0, 500, 1280, 220], [0, 0]);
-        panel["layer"]["opacity"] = json!(153);
+        let [r, g, b, t] = self.data.settings.window_color;
+        panel["layer"]["opacity"] = json!(255 - u32::from(t) * 255 / 100);
+        if [r, g, b] != [0; 3] {
+            panel["layer"]["filter"] =
+                json!({"add":[f32::from(r)/100.,f32::from(g)/100.,f32::from(b)/100.]});
+        }
         panel["layer"]["blend"] = json!({"stored_byte":{"mode":"alpha_over255"}});
         let pattern = v.atlas(31, "MESSAGE_P", size, [0, 500, 1280, 220], [0, 220]);
         pattern["layer"]["blend"] = json!({"stored_byte":{"mode":"alpha_over255"}});
@@ -365,6 +387,11 @@ impl Session {
                     || (id == 7 && self.auto)
                     || (id == if self.read_only { 8 } else { 9 } && self.skip),
             ) as u32;
+            let focus = if self.gallery.recall.is_some() && matches!(id, 0..=3 | 11) {
+                3
+            } else {
+                focus
+            };
             let src = match id {
                 13 => [696, 569 + 43 * focus],
                 14 => [737, 440 + 42 * focus],
@@ -406,70 +433,8 @@ impl Session {
         match m {
             Menu::Log => self.log_view(v),
             Menu::Save | Menu::Load => self.slots_view(v, m),
-            Menu::Settings => {
-                v.panel(100, FULL, [225, 244, 255, 255]);
-                v.text(101, [28, 22, 900, 52], 32, NAVY, "Settings");
-                for i in 0..7 {
-                    let id = 110 + i as u32 * 4;
-                    let rect = row(i);
-                    v.panel(
-                        id,
-                        rect,
-                        if self.hover == Some(i) {
-                            [166, 222, 250, 255]
-                        } else {
-                            [255, 255, 255, 192]
-                        },
-                    );
-                    let s = &self.data.settings;
-                    let title = {
-                        let key = [
-                            "Text speed",
-                            "Auto speed",
-                            "Music",
-                            "Voice",
-                            "Effects",
-                            "Movies",
-                            "Progressive text",
-                        ][i];
-                        if i < 5 {
-                            let value =
-                                [s.speed, s.auto_speed, s.volume[1], s.volume[3], s.volume[2]][i];
-                            v.panel(id + 2, [420, rect[1] + 32, 490, 12], [130, 160, 195, 255]);
-                            if value > 0 {
-                                v.panel(
-                                    id + 3,
-                                    [420, rect[1] + 32, 490 * value as u32 / 100, 12],
-                                    [7, 105, 183, 255],
-                                );
-                            }
-                            format!("{key}   {value}%")
-                        } else {
-                            let enabled = if i == 5 { s.movies } else { s.progressive };
-                            format!("{key}   {}", if enabled { "ON" } else { "OFF" })
-                        }
-                    };
-                    v.text(id + 1, [42, rect[1] + 23, 750, 44], 25, NAVY, &title);
-                }
-                v.panel(140, [1080, 606, 172, 78], [33, 96, 165, 255]);
-                v.text(141, [1130, 628, 120, 44], 26, WHITE, "Back");
-            }
             Menu::Bonus => {}
-            Menu::Return | Menu::Exit => {
-                v.panel(100, [305, 246, 670, 230], [8, 22, 50, 241]);
-                let prompt = if m == Menu::Return {
-                    "Return to title?"
-                } else {
-                    "Exit game?"
-                };
-                v.text(101, [360, 287, 596, 62], 28, WHITE, prompt);
-                {
-                    for (id, x, label) in [(102, 400, "Yes"), (104, 660, "No")] {
-                        v.panel(id, [x, 370, 220, 66], [43, 110, 180, 255]);
-                        v.text(id + 1, [x + 80, 389, 125, 40], 26, WHITE, label);
-                    }
-                }
-            }
+            Menu::Settings | Menu::Return | Menu::Exit => self.preferences_view(v, m),
         }
     }
     pub(super) fn draw(&mut self, h: &mut dyn HostServices) -> Result<()> {
@@ -547,6 +512,15 @@ impl Session {
             op["layer"]["order"] = json!([29, 0])
         }
         match self.screen {
+            Screen::Collection => {
+                v.0.clear();
+                self.gallery.draw(
+                    &mut v,
+                    &self.data,
+                    h.now_ms(),
+                    self.photos.asset(&self.flow.bg)?,
+                );
+            }
             Screen::Title => {
                 if let Some(path) = &self.flow.title_alt {
                     v.pic(11, FULL, path)
@@ -580,16 +554,52 @@ impl Session {
                     );
                 }
             }
-            Screen::Message if !self.hidden => self.dialog(&mut v),
+            Screen::Message if !self.hidden => {
+                self.dialog(&mut v);
+                if self.window_offset != 0 {
+                    for (_, entry) in v.0.range_mut(30..80) {
+                        let y = &mut entry["layer"]["rect"][1];
+                        *y = json!(
+                            y.as_i64().context("invalid message position")?
+                                + i64::from(self.window_offset)
+                        );
+                    }
+                }
+                if self.data.settings.help
+                    && self.menu.is_none()
+                    && self.close.is_none()
+                    && h.now_ms().saturating_sub(self.hint_since) >= 550
+                    && let Some(i) = self.hover
+                    && let Some(hint) = self.controls.toolbar.get(i)
+                {
+                    let [x, y, ..] = toolbar(i);
+                    let w = (hint.chars().count() as u32 * 18 + 22).min(840);
+                    let left = (x + 20).saturating_sub(w / 2).min(1275 - w);
+                    let top = (y as i32 + self.window_offset - 42).max(0) as u32;
+                    v.panel(250, [left, top, w, 34], [247, 254, 255, 246]);
+                    v.text(
+                        251,
+                        [left + 10, top + 5, w - 12, 28],
+                        18,
+                        [33, 84, 125, 255],
+                        hint,
+                    );
+                }
+            }
             Screen::Choice => {
                 self.dialog(&mut v);
                 self.options(&mut v);
             }
             _ => {}
         }
+        if self.menu == Some(Menu::Settings) && self.close.is_none() {
+            self.preferences
+                .step_sample(&self.data.settings, h.now_ms());
+        }
         if let Some(m) = self.menu {
             self.menu_view(&mut v, m)
         }
+        self.close_view(&mut v);
         if !self.notice.is_empty()
             && (!(self.notice.starts_with("Saved")
                 || self.notice.starts_with("No quick save")

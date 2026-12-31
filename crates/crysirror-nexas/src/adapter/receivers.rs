@@ -5,9 +5,9 @@ use super::*;
 
 pub(super) struct Receiver {
     pub name: String,
-    code: Arc<[u8]>,
+    script: Arc<Script>,
     machine: Machine,
-    vars: Vec<i32>,
+    vars: Memory,
     returns: Vec<Return>,
     wait: Option<Wait>,
     selector: Option<u16>,
@@ -19,20 +19,19 @@ pub(super) struct Receiver {
 impl Receiver {
     pub fn new(
         name: String,
-        code: Arc<[u8]>,
+        script: Arc<Script>,
         [update, init, exit]: [i32; 3],
         args: [i32; 8],
     ) -> Result<Self> {
-        let script = Script::parse(&code)?;
-        let mut vars = vec![0; 65536];
+        let mut vars = blank(&script);
         let machine = if init >= 0 {
             Machine::at_entry(&script, &mut vars, init as u32, args)?
         } else {
-            Machine::default()
+            Machine::load(&script, &mut vars)?
         };
         Ok(Self {
             name,
-            code,
+            script,
             machine,
             vars,
             returns: Vec::new(),
@@ -57,7 +56,7 @@ impl Receiver {
             if self.update < 0 {
                 return Ok(false);
             }
-            self.machine = Machine::callback(&Script::parse(&self.code)?, self.update)?;
+            self.machine = Machine::callback(&self.script, self.update)?;
             self.halted = false;
         }
         Ok(true)
@@ -68,7 +67,7 @@ impl Receiver {
     pub fn swap(&mut self, s: &mut Session) {
         use std::mem::swap;
         swap(&mut self.name, &mut s.name);
-        swap(&mut self.code, &mut s.code);
+        swap(&mut self.script, &mut s.script);
         swap(&mut self.machine, &mut s.machine);
         swap(&mut self.vars, &mut s.vars);
         swap(&mut self.returns, &mut s.returns);
@@ -90,7 +89,7 @@ pub(super) fn release(
 pub(super) fn preload(
     op: u16,
     args: &[Argument],
-    script: &Script<'_>,
+    names: Names<'_>,
     assets: &Assets,
 ) -> Result<(i32, String)> {
     let (arg, rest) = args.split_first().context("missing preload id")?;
@@ -114,7 +113,7 @@ pub(super) fn preload(
                 rest.len() == if op == 162 { 2 } else { 1 },
                 "bad preload request"
             );
-            let name = filename(script, rest[0])?;
+            let name = filename(names, rest[0])?;
             if op == 165 {
                 assets
                     .path("se", &format!("{name}.ogg"))
@@ -141,23 +140,24 @@ fn callback_preserves_local_words_and_owner_wait() -> Result<()> {
     ] {
         data.extend(x.to_le_bytes())
     }
-    let mut child = Receiver::new("child.bin".into(), data.into(), [2, -1, 3], [0; 8])?;
+    let script = Arc::new(Script::parse(&data)?);
+    let mut child = Receiver::new("child.bin".into(), script, [2, -1, 3], [0; 8])?;
     let mut s = Session {
         wait: Some(Wait::Key),
         ..Default::default()
     };
     for n in [1, 2, 1] {
-        if n == 1 && child.vars[0] == 2 {
+        if n == 1 && child.vars.local.integers[0] == 2 {
             child.close();
         }
         assert!(child.ready()?);
         child.swap(&mut s);
         assert!(s.wait.is_none());
-        let code = Script::parse(&s.code)?;
-        assert_eq!(s.machine.run(&code, &mut s.vars, true, 64)?, Stop::End);
+        let script = s.script.clone();
+        assert_eq!(s.machine.run(&script, &mut s.vars, true, 64)?, Stop::End);
         s.halted = true;
         child.swap(&mut s);
-        assert_eq!(child.vars[0], n);
+        assert_eq!(child.vars.local.integers[0], n);
         assert!(matches!(s.wait, Some(Wait::Key)));
     }
     assert!(child.done());

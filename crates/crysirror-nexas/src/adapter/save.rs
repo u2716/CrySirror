@@ -2,6 +2,7 @@
 //! Session slots are private to CrySirror. Never deserialize executable
 //! records, pending service handles or uploaded assets from the save mount.
 use super::*;
+use crate::vm::Bank;
 use crysirror_core::service::ClientStorage;
 const LIMIT: usize = 16 * 1024 * 1024;
 pub(super) fn path(slot: i32) -> Result<VfsPath> {
@@ -18,7 +19,6 @@ fn decode(bytes: &[u8]) -> Result<Box<Session>> {
     let (version, mut state): (String, Box<Session>) = serde_json::from_slice(bytes)?;
     ensure!(
         version == "NX1"
-            && state.vars.len() == 65536
             && state.returns.len() <= 16
             && state.sprite_sources.len() <= 1024
             && state.machine.steps() < u64::MAX - 65536,
@@ -55,14 +55,27 @@ fn image(
     storage: &dyn ClientStorage,
     assets: &Assets,
     name: &str,
-    pc: usize,
+    machine: &Machine,
+    vars: &Memory,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Arc<[u8]>> {
+) -> Result<Arc<Script>> {
     let path = assets.path("script", name)?;
-    let bytes = assets::read(storage, &path, check)?;
-    let script = Script::parse(&bytes)?;
-    ensure!(pc <= script.instructions().len(), "bad NeXAS save PC");
-    Ok(bytes.into())
+    let script = assets::script(storage, &path, check)?;
+    ensure!(
+        machine.site() <= script.instructions().len(),
+        "bad NeXAS save PC"
+    );
+    let size = |bank: &Bank| [bank.integers.len(), bank.texts.len()];
+    let expected = match script.layout {
+        Layout::Single => [65536, 0],
+        Layout::Split => [script.main.integers.len(), script.main.texts.len()],
+    };
+    ensure!(
+        size(&vars.local) == expected
+            && (script.layout == Layout::Single || size(&vars.global) == size(&assets.globals)),
+        "bad saved variable bank"
+    );
+    Ok(script)
 }
 pub(super) fn read(
     pool: &TaskPool,
@@ -78,40 +91,38 @@ pub(super) fn read(
         let check = || cancel.check();
         check()?;
         let mut state = decode(&storage.read(&path)?)?;
-        state.code = image(
+        state.script = image(
             storage.as_ref(),
             &assets,
             &state.name,
-            state.machine.pc(),
+            &state.machine,
+            &state.vars,
             &check,
         )?;
         for frame in &mut state.returns {
             if let Return::External {
-                code,
+                script,
                 name,
                 machine,
                 vars,
             } = frame
             {
-                ensure!(vars.len() == 65536, "bad saved variable bank");
-                *code = image(storage.as_ref(), &assets, name, machine.pc(), &check)?;
+                *script = image(storage.as_ref(), &assets, name, machine, vars, &check)?;
             }
         }
         for src in state.sprite_sources.values() {
             if state.sheets.contains_key(&src.name) {
                 continue;
             }
-            let sheet = assets.sheet(storage.as_ref(), "system", &src.name, &check)?;
-            let mut textures = Vec::new();
-            for file in &sheet.files {
-                check()?;
-                let path = assets.path("system", &assets::decode(file)?)?;
-                let size = meta.size(&path)?;
-                textures.push((path, size));
-            }
-            state
-                .sheets
-                .insert(src.name.clone(), Atlas { sheet, textures });
+            let atlas = Atlas::load(
+                storage.as_ref(),
+                meta.as_ref(),
+                &assets,
+                "system",
+                &src.name,
+                &check,
+            )?;
+            state.sheets.insert(src.name.clone(), atlas);
         }
         check()?;
         Ok(state)
@@ -126,22 +137,22 @@ fn save_resumes_once_and_excludes_code() -> Result<()> {
     }
     let script = Script::parse(&bytes)?;
     let mut state = Session {
-        code: b"secret".to_vec().into(),
         name: "System.bin".into(),
-        vars: vec![0; 65536],
+        vars: blank(&script),
         ..Default::default()
     };
-    state.vars[223] = 46;
+    state.vars.local.integers[223] = 46;
     state.screen.pan.go(100, 200, [200, 40], false)?;
     assert!(matches!(
         state.machine.run(&script, &mut state.vars, true, 8)?,
         Stop::Call { selector: 44, .. }
     ));
+    state.script = Arc::new(script);
     let data = encode(&state)?;
     let mut loaded = decode(&data)?;
     assert_eq!(loaded.machine.pc(), 1);
-    assert!(loaded.code.is_empty() && loaded.machine.complete(0).is_err());
-    assert_eq!(loaded.vars[223], 46);
+    assert!(loaded.script.instructions().len() == 0 && loaded.machine.complete(0).is_err());
+    assert_eq!(loaded.vars.local.integers[223], 46);
     loaded.screen.animate(200, &mut loaded.seed)?;
     assert_eq!(loaded.screen.pan.offset, [100, 20]);
     assert!(path(-1).is_err() && path(1000).is_err() && decode(&data[..20]).is_err());

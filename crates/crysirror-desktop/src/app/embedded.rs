@@ -809,6 +809,7 @@ fn run(options: Options, shared: &Shared) -> Result<()> {
                 .map(|(_, m)| m)
                 .unwrap_or_default();
             renderer.set_presentation_scale(mode);
+            renderer.set_presentation_background(core.rt().host.presentation_background())?;
             let vp = Viewport::with_mode(core.rt().project.canvas, size, mode);
             let [x, y] = vp.pointer(pointer[0], pointer[1], core.rt().project.canvas);
             if pointer_activity != Some(activity) {

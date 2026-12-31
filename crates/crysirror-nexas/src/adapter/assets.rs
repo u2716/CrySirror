@@ -3,6 +3,7 @@ use crate::{
     Script,
     config::{self, Cell},
     spm,
+    vm::Bank,
 };
 use anyhow::{Context, Result, ensure};
 use crysirror_core::{
@@ -17,9 +18,23 @@ pub(super) fn decode(bytes: &[u8]) -> Result<String> {
     Ok(text.into_owned())
 }
 
+/// Archives whose names are indexed, in the order of a lookup.
+const FOLDERS: [&str; 9] = [
+    "script", "config", "system", "visual", "bgm", "se", "face", "stand", "effect",
+];
+
+fn find_file(names: &BTreeMap<String, String>, pack: &str, file: &str) -> Option<String> {
+    let file = file.to_ascii_lowercase();
+    let get = |pack: &str| names.get(&format!("{pack}/{file}"));
+    get(pack)
+        .or_else(|| FOLDERS.iter().find_map(|pack| get(pack)))
+        .cloned()
+}
+
 pub(super) struct Assets {
     pub saved_flags: [BTreeMap<i32, i32>; 6],
-    pub code: Arc<[u8]>,
+    pub script: Arc<Script>,
+    pub globals: Bank,
     pub canvas: [u32; 2],
     pub visuals: Vec<String>,
     pub event_words: Vec<Vec<i32>>,
@@ -30,9 +45,39 @@ pub(super) struct Assets {
     pub music_titles: Vec<String>,
     pub events: Vec<(String, u32)>,
     pub stands: Vec<String>,
+    /// Motion of the sheet that shows each stand: the poses of a figure share one.
+    pub poses: Vec<i32>,
+    /// Face pictures of the stands, for tables that name them.
+    pub faces: Vec<String>,
     positions: Vec<super::stage::Slot>,
     pub bgm: Vec<(String, i32)>,
     names: BTreeMap<String, String>,
+    /// Paths of the voices, ordered by `voice_name`. A lookup in the archive for
+    /// each question takes too long: scripts ask for dozens of them in a row.
+    voices: Vec<String>,
+}
+
+/// The part of a voice path that a script gives, without its extension.
+fn voice_name(path: &str) -> impl Iterator<Item = u8> + '_ {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = match file.rsplit_once('.') {
+        Some((stem, "ogg" | "wav" | "OGG" | "WAV")) => stem,
+        _ => file,
+    };
+    stem.bytes().map(|b| b.to_ascii_lowercase())
+}
+
+/// Sorts the voices. Of equal names the first archive wins, and "ogg" before
+/// "wav".
+fn index_voices(packs: Vec<Vec<String>>) -> Vec<String> {
+    let mut voices = Vec::new();
+    for mut pack in packs {
+        pack.sort();
+        voices.append(&mut pack);
+    }
+    voices.sort_by(|a, b| voice_name(a).cmp(voice_name(b)));
+    voices.dedup_by(|b, a| voice_name(a).eq(voice_name(b)));
+    voices
 }
 
 fn names(data: &[u8], index: usize) -> Result<Vec<String>> {
@@ -50,6 +95,20 @@ fn names(data: &[u8], index: usize) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// The number behind a text column, if there is one.
+fn words_behind(data: &[u8], column: usize) -> Result<Vec<i32>> {
+    let mut words = Vec::new();
+    config::visit(data, |_, col, value| {
+        if col == column + 1
+            && let Cell::Word(word) = value
+        {
+            words.push(word as i32);
+        }
+        Ok(())
+    })?;
+    Ok(words)
+}
+
 pub(super) fn read(
     storage: &dyn ClientStorage,
     path: &str,
@@ -59,7 +118,17 @@ pub(super) fn read(
     let handle = storage
         .open_asset(&VfsPath::new(Mount::Asset, path)?)
         .with_context(|| path.to_owned())?;
-    crysirror_resource::io::read_all_checked(handle.as_ref(), 64 * 1024 * 1024, check)
+    let bytes = crysirror_resource::io::read_all_checked(handle.as_ref(), 64 * 1024 * 1024, check)?;
+    Ok(crate::normalize(path, bytes))
+}
+
+pub(super) fn script(
+    storage: &dyn ClientStorage,
+    path: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Arc<Script>> {
+    let script = Script::parse(&read(storage, path, check)?).with_context(|| path.to_owned())?;
+    Ok(Arc::new(script))
 }
 
 impl Assets {
@@ -69,9 +138,7 @@ impl Assets {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let mut table = BTreeMap::new();
-        for folder in [
-            "script", "config", "system", "visual", "bgm", "se", "face", "stand",
-        ] {
+        for folder in FOLDERS {
             check()?;
             let prefix = format!("{root}/{folder}");
             let entries = match storage.list(Mount::Asset, &prefix) {
@@ -90,6 +157,21 @@ impl Assets {
                 );
             }
         }
+        let mut voices = Vec::new();
+        for pack in ["voice", "voice2", "voice3", "voice4"] {
+            check()?;
+            let prefix = format!("{root}/{pack}");
+            match storage.list(Mount::Asset, &prefix) {
+                Ok(files) => voices.push(
+                    files
+                        .into_iter()
+                        .map(|file| format!("{prefix}/{file}"))
+                        .collect(),
+                ),
+                Err(crysirror_core::Error::NotFound) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         let get = |key: &str| {
             read(
                 storage,
@@ -97,8 +179,15 @@ impl Assets {
                 check,
             )
         };
-        let code = get("script/system.bin")?;
-        Script::parse(&code)?;
+        let main = table
+            .get("script/system.bin")
+            .context("missing script/system.bin")?;
+        let script = script(storage, main, check)?;
+        let globals = if table.contains_key("script/__global.bin") {
+            Script::globals(&get("script/__global.bin")?)?
+        } else {
+            Bank::default()
+        };
         let canvas = config::canvas(&get("config/system.dat")?)?;
         let visuals = names(&get("config/visual.dat")?, 8)?;
         let mut bgm = Vec::new();
@@ -113,8 +202,27 @@ impl Assets {
             }
             Ok(())
         })?;
+        let mut faces = Vec::new();
+        let mut poses = Vec::new();
         let stands = if table.contains_key("config/stand.dat") {
-            names(&get("config/stand.dat")?, 3)?
+            // The .spm name is the last text column: 3 in the older tables, 5 in the 2020s.
+            let data = get("config/stand.dat")?;
+            let mut column = 0;
+            let mut face = None;
+            config::visit(&data, |_, col, cell| {
+                if let Cell::Text(text) = cell {
+                    column = column.max(col);
+                    if text.starts_with(b"F_") {
+                        face = Some(col);
+                    }
+                }
+                Ok(())
+            })?;
+            if let Some(column) = face {
+                faces = names(&data, column)?;
+            }
+            poses = words_behind(&data, column)?;
+            names(&data, column)?
         } else {
             Vec::new()
         };
@@ -212,8 +320,12 @@ impl Assets {
             ],
             events,
             stands,
+            poses,
+            faces,
+            voices: index_voices(voices),
             positions,
-            code: code.into(),
+            script,
+            globals,
             canvas,
             visuals,
             bgm,
@@ -227,11 +339,31 @@ impl Assets {
             .copied()
             .context("bad NeXAS StandPos index")
     }
+    /// Whether one of the archives has this file.
+    pub fn known(&self, file: &str) -> bool {
+        let file = file.to_ascii_lowercase();
+        ["system", "visual", "bgm", "se", "face", "stand", "script"]
+            .iter()
+            .any(|pack| self.names.contains_key(&format!("{pack}/{file}")))
+    }
+    pub fn voice(&self, name: &str) -> Option<&str> {
+        let at = self
+            .voices
+            .binary_search_by(|path| voice_name(path).cmp(voice_name(name)));
+        at.ok().map(|i| self.voices[i].as_str())
+    }
+    /// The trial of 2009 keeps the system voices with the other voices.
+    pub fn system_voice(&self, name: &str) -> Option<String> {
+        ["ogg", "wav"]
+            .iter()
+            .find_map(|kind| find_file(&self.names, "system", &format!("{name}.{kind}")))
+            .or_else(|| self.voice(name).map(str::to_owned))
+    }
+
+    /// The program keeps the names of all archives in one table. `pack` is where
+    /// the file normally is; the others follow.
     pub fn path(&self, pack: &str, file: &str) -> Result<String> {
-        self.names
-            .get(&format!("{pack}/{}", file.to_ascii_lowercase()))
-            .cloned()
-            .with_context(|| format!("missing NeXAS {pack}/{file}"))
+        find_file(&self.names, pack, file).with_context(|| format!("missing NeXAS {pack}/{file}"))
     }
 
     pub fn sheet(
@@ -319,5 +451,52 @@ fn fil_mode_bits_are_independent() -> Result<()> {
         }
     }
     assert!(rule(&d, [2, 2], 8, &|| Ok(())).is_err());
+    Ok(())
+}
+
+#[test]
+fn voices_are_found_without_case_and_extension() {
+    let pack = |name: &str, files: &[&str]| -> Vec<String> {
+        files.iter().map(|file| format!("{name}/{file}")).collect()
+    };
+    let voices = index_voices(vec![
+        pack("voice", &["s02_a.wav", "S01_B.ogg", "s02_a.ogg"]),
+        pack("voice2", &["s01_b.ogg", "s03.ogg"]),
+    ]);
+    assert_eq!(
+        voices,
+        ["voice/S01_B.ogg", "voice/s02_a.ogg", "voice2/s03.ogg"]
+    );
+    assert!(voice_name("S03.wav").eq(voice_name(&voices[2])));
+}
+
+#[test]
+fn files_are_found_in_the_other_archives_after_their_own() {
+    let names = ["system/a.png", "visual/a.png", "visual/white.png"]
+        .map(|key| (key.to_owned(), format!("game/{key}")))
+        .into();
+    let find = |pack, file| find_file(&names, pack, file);
+    assert_eq!(find("visual", "A.png").unwrap(), "game/visual/a.png");
+    assert_eq!(find("effect", "a.png").unwrap(), "game/system/a.png");
+    assert_eq!(
+        find("system", "WHITE.png").unwrap(),
+        "game/visual/white.png"
+    );
+    assert!(find("system", "white").is_none());
+}
+
+#[test]
+fn the_pose_is_the_number_behind_the_sheet() -> Result<()> {
+    let mut table = 3u32.to_le_bytes().to_vec();
+    for kind in [2u32, 1, 2] {
+        table.extend(kind.to_le_bytes());
+    }
+    for (name, pose) in [(b"A.spm\0", 0u32), (b"A.spm\0", 5)] {
+        table.extend(7u32.to_le_bytes());
+        table.extend(name);
+        table.extend(pose.to_le_bytes());
+    }
+    assert_eq!(words_behind(&table, 1)?, [0, 5]);
+    assert!(words_behind(&table, 2)?.is_empty());
     Ok(())
 }

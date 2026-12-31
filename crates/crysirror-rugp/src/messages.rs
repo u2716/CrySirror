@@ -80,6 +80,12 @@ impl Machine {
                         let to = self.given_object(given, "値の取得先");
                         self.set(to.as_ref(), Held::Text(value));
                     }
+                    "OM_AccessWriteBasic" => {
+                        let entry = self.given_text(given, "キー");
+                        let value = self.given_object(given, "書き込みオブジェクト").and_then(|key| self.vars.get(&world, &key));
+                        let value = value.map_or(String::new(), |held| held.text());
+                        self.vars.enter(&world, key, &entry, &value);
+                    }
                     "OM_InitializeAllFlush" => {
                         if let Some(held) = self.vars.change(&world, key) {
                             *held = Held::Table(BTreeMap::new());
@@ -101,7 +107,7 @@ impl Machine {
                 let to = self.given_object(given, "結果の格納先");
                 self.set(to.as_ref(), Held::Number(self.now as i32));
             }
-            _ => return Err(anyhow!("{key} does not know {name}").into()),
+            _ => return self.more(key, name, given),
         }
         Ok(())
     }
@@ -350,7 +356,7 @@ impl Machine {
                 self.open_keyboard(self.given_object(given, "キーボード画像"), self.given_object(given, "辞書"));
             }
             "OM_CloseSoftKeyboard" => self.close_keyboard(),
-            _ => return Err(anyhow!("boxes do not know {name}").into()),
+            _ => return self.more_box(h, i, name, given),
         }
         Ok(())
     }

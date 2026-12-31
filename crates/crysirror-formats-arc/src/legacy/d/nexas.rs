@@ -6,7 +6,16 @@
 use super::*;
 
 pub(super) fn probe(s: &dyn AssetReader) -> Result<bool> {
-    Ok(magic(s, 0, b"PAC\0")? && length(s)? >= 12 && u32_at(s, 4)? > 0 && u32_at(s, 8)? <= 7)
+    // The fourth byte of the signature is not fixed: later releases put any
+    // value there, and then the count and the method must be plausible.
+    let count = u64::from(u32_at(s, 4)?);
+    Ok(magic(s, 0, b"PAC")?
+        && length(s)? >= 12
+        && count > 0
+        && (magic(s, 3, b"\0")?
+            || count * 12 < length(s)?
+                && ![&b"1"[..], b"2", b"3", b"K"].iter().any(|b| magic(s, 3, b).unwrap_or(true)))
+        && u32_at(s, 8)? <= 7)
 }
 
 fn huffman(input: &[u8], size: usize, cx: &DecodeContext) -> Result<Vec<u8>> {
@@ -102,7 +111,11 @@ fn rows(
     let mut paths = std::collections::BTreeSet::new();
     for r in table.chunks_exact(width + 12) {
         cx.check_cancelled()?;
-        let name = sjis(zstr(&r[..width]))?;
+        // A trial of 2009 counts blank rows behind its last file.
+        if r.iter().all(|b| *b == 0) {
+            continue;
+        }
+        let name = utf8_or_sjis(zstr(&r[..width]))?;
         ensure!(
             !name.trim().is_empty() && !name.chars().any(char::is_control),
             "invalid PAC filename"
@@ -148,11 +161,12 @@ fn rows(
         };
         result.push(Row::packed(name, offset, stored, size, plan));
     }
+    ensure!(!result.is_empty(), "PAC index without files");
     Ok(result)
 }
 
 pub(super) fn open(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> {
-    ensure!(magic(s, 0, b"PAC\0")?, "invalid NeXAS PAC signature");
+    ensure!(magic(s, 0, b"PAC")?, "invalid NeXAS PAC signature");
     let len = length(s)?;
     let count = u64::from(u32_at(s, 4)?);
     ensure!(count != 0, "empty PAC index");
@@ -195,4 +209,20 @@ pub(super) fn open(s: &dyn AssetReader, cx: &DecodeContext) -> Result<Vec<Row>> 
     } else {
         rows(&table, 64, 12, end, method, cx)
     }
+}
+
+#[test]
+fn blank_index_rows_are_no_files() -> Result<()> {
+    let cx = DecodeContext::new(crysirror_core::state::ClientId(12));
+    let mut table = vec![0; 3 * 44];
+    table[44] = b'a';
+    table[44 + 32] = 12;
+    table[44 + 40] = 2;
+    let found = rows(&table, 32, 12, 14, 0, &cx)?;
+    assert_eq!(found.len(), 1);
+    assert!(rows(&table[..44], 32, 12, 14, 0, &cx).is_err());
+    // Only rows without any content count as blank.
+    table[2 * 44 + 32] = 12;
+    assert!(rows(&table, 32, 12, 14, 0, &cx).is_err());
+    Ok(())
 }

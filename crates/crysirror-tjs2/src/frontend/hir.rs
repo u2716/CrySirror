@@ -497,6 +497,22 @@ impl Analyzer {
         expr: &'a mut syntax::Expr,
         tasks: &mut Vec<AnalyzeTask<'a>>,
     ) {
+        // `[] = value` and `%[] = value`: the reference compiler builds the
+        // literal, ignores the write operation and yields the value.
+        if let syntax::ExprKind::Assignment {
+            op: syntax::AssignOp::Assign,
+            target,
+            ..
+        } = &expr.kind
+            && matches!(
+                target.kind,
+                syntax::ExprKind::Array(_) | syntax::ExprKind::Dictionary(_)
+            )
+            && let syntax::ExprKind::Assignment { target, value, .. } =
+                std::mem::replace(&mut expr.kind, syntax::ExprKind::Void)
+        {
+            expr.kind = syntax::ExprKind::Comma(vec![*target, *value]);
+        }
         match &mut expr.kind {
             syntax::ExprKind::Void
             | syntax::ExprKind::Null

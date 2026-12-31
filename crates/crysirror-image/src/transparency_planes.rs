@@ -160,14 +160,21 @@ impl Plane {
     pub fn to_rgba(&self, mask: Option<&Plane>) -> Vec<u8> {
         let n = self.width as usize * self.height as usize;
         let mut out = vec![255u8; n * 4];
-        for i in 0..n {
-            let [b, g, r] = match self.format {
-                PlaneFormat::Bgr24 => [self.pixels[i * 3], self.pixels[i * 3 + 1], self.pixels[i * 3 + 2]],
-                PlaneFormat::Index8 => self.palette[self.pixels[i] as usize],
-            };
-            out[i * 4] = r;
-            out[i * 4 + 1] = g;
-            out[i * 4 + 2] = b;
+        // One plain loop per format: the compiler uses vector instructions here.
+        match self.format {
+            PlaneFormat::Bgr24 => {
+                for (o, p) in out.chunks_exact_mut(4).zip(self.pixels.chunks_exact(3)) {
+                    o[0] = p[2];
+                    o[1] = p[1];
+                    o[2] = p[0];
+                }
+            }
+            PlaneFormat::Index8 => {
+                for (o, p) in out.chunks_exact_mut(4).zip(&self.pixels) {
+                    let [b, g, r] = self.palette[*p as usize];
+                    o[..3].copy_from_slice(&[r, g, b]);
+                }
+            }
         }
         if let Some(mask) = mask.filter(|m| m.width == self.width && m.height == self.height) {
             for i in 0..n {

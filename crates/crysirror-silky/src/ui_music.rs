@@ -3,8 +3,7 @@ use super::*;
 const SHEET: [u32; 2] = [1180, 920];
 
 fn source(track: u8, state: u32) -> [u32; 2] {
-    let index = u32::from(track - 1);
-    [768 * (index % 2), 64 * ((index / 2) * 4 + state)]
+    crate::collection::music_cell(track, state, 768)
 }
 
 impl View {

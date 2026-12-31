@@ -17,11 +17,11 @@ crysirror-vfx = {workspace=true,optional=true}
 crysirror-scene = {workspace=true,optional=true}
 serde = {workspace=true,optional=true}
 serde_json = {workspace=true,optional=true}
-encoding_rs = {version="0.8",optional=true}
+encoding_rs = "0.8"
 
 [features]
 runtime = ["dep:crysirror-core","dep:crysirror-resource","dep:crysirror-runtime",
-    "dep:crysirror-tasks","dep:crysirror-scene","dep:crysirror-vfx","dep:serde","dep:serde_json","dep:encoding_rs"]
+    "dep:crysirror-tasks","dep:crysirror-scene","dep:crysirror-vfx","dep:serde","dep:serde_json"]
 
 [dev-dependencies]
 crysirror-core.workspace = true

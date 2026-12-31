@@ -46,8 +46,10 @@ The [Fuyukuru 1.01 profile](../crates/crysirror-silky/FUYUKURU.md) uses the same
 MES interpreter for all three choices. Two paths return to the title early
 and two reach the credits in `FK035`. Manual, quick and rolling saves and
 history jumps replay checked inputs from `START`. The profile keeps unlocks
-in a separate file so an older save cannot roll back progress. It cannot
-import the original game's saves.
+in a separate file so an older save cannot roll back progress. OMAKE uses
+those unlocks for CG, Scene and Music. Scene replay keeps a separate
+history and cannot write story slots. The profile cannot import the
+original game's saves.
 
 ## KiriKiri
 

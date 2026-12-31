@@ -63,6 +63,24 @@ pub struct ControllerInputSample {
     /// Positions in ControllerAxis order, bounded-1..1.
     pub axes: [f32; 8],
 }
+/// A device contact in logical game coordinates. The low flags match
+/// TOUCHINPUT so a backend can preserve supplementary device flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TouchPoint {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub flags: u32,
+}
+impl TouchPoint {
+    pub const MOVE: u32 = 1;
+    pub const DOWN: u32 = 2;
+    pub const UP: u32 = 4;
+    pub const PRIMARY: u32 = 16;
+    pub const LIMIT: usize = 64;
+}
+
 /// Owner-published physical sources before generic UI/controller navigation is
 /// merged. Up to16 controllers; no OS handles or device pointers are exposed.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,6 +90,10 @@ pub struct InputSourcesFrame {
     pub controllers: alloc::vec::Vec<ControllerInputSample>,
     /// Keys held outside the `buttons` mask ([`extended_keys`]).
     pub extended_keys: u64,
+    /// The current contact packet. Mouse buttons are never synthesized here.
+    pub touches: alloc::vec::Vec<TouchPoint>,
+    /// Optional classified gesture for this sample, separate from raw contacts.
+    pub touch_gesture: Option<u32>,
 }
 /// Keys of [`InputSourcesFrame::extended_keys`]: those the full `buttons`
 /// mask has no bit for.
@@ -87,9 +109,18 @@ pub mod extended_keys {
     pub const MINUS: u64 = 1 << 7;
     /// `=` / `+` and the keypad's `+`.
     pub const PLUS: u64 = 1 << 8;
+    /// Horizontal scroll edges apply only to this sample, even on adjacent ticks.
+    pub const WHEEL_LEFT: u64 = 1 << 9;
+    pub const WHEEL_RIGHT: u64 = 1 << 10;
 }
 impl InputSourcesFrame {
     pub fn validate(&self) -> crate::Result<()> {
+        if self.touches.len() > TouchPoint::LIMIT || self.touches.iter().enumerate().any(|(i,p)| {
+            !matches!(p.flags & 7, TouchPoint::MOVE | TouchPoint::DOWN | TouchPoint::UP)
+                || self.touches[..i].iter().any(|q|q.id==p.id || p.flags & q.flags & TouchPoint::PRIMARY != 0)
+        }) {
+            return Err(crate::Error::Invalid("invalid touch packet"));
+        }
         if self.controllers.len() > 16 || (!self.controller_backend && !self.controllers.is_empty())
         {
             return Err(crate::Error::Invalid(

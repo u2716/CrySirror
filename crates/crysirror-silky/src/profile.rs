@@ -241,6 +241,22 @@ pub(crate) fn areas(storage: &dyn ClientStorage, name: &str, digest: &str) -> Re
 }
 
 fn parse_areas(data: &[u8], name: &str, paired: &[u32]) -> Result<Vec<Area>> {
+    parse_areas_bounded(data, name, paired, 720)
+}
+
+// Only digest-pinned scrolling lists can extend below the logical canvas.
+pub(crate) fn scroll_areas(
+    s: &dyn ClientStorage,
+    name: &str,
+    digest: &str,
+    height: u32,
+) -> Result<Vec<Area>> {
+    let bytes = read(s, &format!("silky/data/{name}.AREA"), 4096)?;
+    verify_bytes(&bytes, digest, name)?;
+    parse_areas_bounded(&bytes, name, &[], height)
+}
+
+fn parse_areas_bounded(data: &[u8], name: &str, paired: &[u32], height: u32) -> Result<Vec<Area>> {
     let n = le32(data, 0)? as usize;
     ensure!(n <= 100 && data.len() == 4 + 20 * n, "invalid {name} area");
     let mut result = Vec::with_capacity(n);
@@ -251,7 +267,7 @@ fn parse_areas(data: &[u8], name: &str, paired: &[u32]) -> Result<Vec<Area>> {
             l < r
                 && r <= 1280
                 && t < b
-                && b <= 720
+                && b <= height
                 && result.iter().filter(|a: &&Area| a.id == id).count()
                     <= usize::from(paired.contains(&id)),
             "invalid {name} rectangle"
@@ -401,6 +417,27 @@ mod tests {
         assert!(parse_areas(&area(&[0, 0, 0]), "log", &[0, 1, 2]).is_err());
         assert!(parse_areas(&area(&[3, 3]), "log", &[0, 1, 2]).is_err());
     }
+    #[test]
+    fn scrolling_areas_keep_their_own_extent_and_canvas_width() {
+        let area = |right: u32, bottom: u32| {
+            [1, 0, 0, 719, right, bottom]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        assert!(parse_areas(&area(1280, 720), "title", &[]).is_ok());
+        assert!(parse_areas(&area(1280, 721), "title", &[]).is_err());
+        for height in [1025, 1254] {
+            let rows = area(1280, height);
+            let list = parse_areas_bounded(&rows, "scroll", &[], height).unwrap();
+            assert!(list[0].hit(1279, height as i32 - 1));
+            assert!(!list[0].hit(1279, height as i32));
+            for bad in [area(1281, height), area(1280, height + 1), area(1280, 719)] {
+                assert!(parse_areas_bounded(&bad, "scroll", &[], height).is_err());
+            }
+        }
+    }
+
     #[test]
     fn area_ids_drive_atlas_selection_and_exclude_far_edges() {
         let mut area = (BUTTONS as u32).to_le_bytes().to_vec();

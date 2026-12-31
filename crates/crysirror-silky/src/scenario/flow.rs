@@ -110,6 +110,7 @@ pub(super) enum Command {
     },
     Blend(u32),
     Title,
+    Gallery(u8),
     Message,
     MusicBusy,
     Loop(String),
@@ -244,6 +245,41 @@ impl Flow {
         self.archiving = false;
         self.vm
             .complete(self.vm.arguments().len(), result.map(Value::Int))
+    }
+    /// A scene owns its own START, parent modules and variable banks. Run
+    /// only the checked bootstrap to the same suspended OMAKE selector on
+    /// entry and on a Log replay. The caller retains its live menu.
+    pub fn recall(scripts: &Scripts, seed: u32, movies: bool, id: u8) -> Result<Self> {
+        ensure!(id < 9, "bad scene");
+        let mut f = Self::new(seed, movies);
+        let mut title = false;
+        for _ in 0..128 {
+            use Command::*;
+            let reply = match f.drive(scripts)? {
+                Title if !title => {
+                    title = true;
+                    Some(258)
+                }
+                Gallery(1) if title => {
+                    f.reply(Some(id.into()))?;
+                    return Ok(f);
+                }
+                Cover { reveal, .. } => {
+                    f.covered = !reveal;
+                    None
+                }
+                Blend(_) => {
+                    f.previous = None;
+                    None
+                }
+                Poll(_) | EffectBusy(_) | MusicBusy | VoiceBusy => Some(0),
+                Frame | Delay(_) | Fade(..) | Close | Music(_) | Effect(..) | StopAux(..)
+                | FadeIn(..) => None,
+                other => bail!("unexpected command in scene bootstrap {other:?}"),
+            };
+            f.reply(reply)?;
+        }
+        bail!("scene bootstrap budget")
     }
     pub fn select(&mut self, id: i32) -> Result<()> {
         ensure!(
@@ -587,6 +623,36 @@ impl Flow {
                         return Ok(Surface(t.rule, t.steps()));
                     }
                 }
+                // MAIN and OMAKE copy the newly staged collection background to
+                // surface 1. It is not a saved transition surface (0 or 6).
+                (
+                    19,
+                    [
+                        Int(1),
+                        Int(2),
+                        Int(0),
+                        Int(0),
+                        Int(1),
+                        Int(720),
+                        Int(1280),
+                        Int(0),
+                        Int(0),
+                        Int(3),
+                    ],
+                ) if matches!(self.module.as_str(), "MAIN.MES" | "OMAKE.MES")
+                    && self.vm.label.is_none() =>
+                {
+                    ensure!(
+                        self.covered
+                            && self.staged.is_none()
+                            && matches!(
+                                self.bg.path.rsplit('/').next(),
+                                Some("SCENEMODE_BG.AKB" | "CGMODE_BG.AKB" | "MUSICMODE_BG.AKB")
+                            ),
+                        "missing gallery background"
+                    );
+                    self.previous = None;
+                }
                 (19, [Int(3), Bytes(file), Int(1)]) => {
                     self.title_alt = Some(profile::resource_name(file, "layer", ".AKB")?)
                 }
@@ -725,7 +791,10 @@ impl Flow {
                     return Ok(Message);
                 }
                 (22, [Int(3)]) if self.vm.label.is_none() => {} // MAIN toggles the empty presenter
-                (29, [Int(0), Int(110)])
+                (29, [Int(kind @ 30..=32)]) if self.module == "OMAKE.MES" => {
+                    return Ok(Gallery((*kind - 30) as u8));
+                }
+                (29, [Int(0 | 1), Int(110)])
                     if self.title_alt.is_some() && !self.bg.path.is_empty() =>
                 {
                     return Ok(Title);
@@ -916,7 +985,8 @@ impl Flow {
                 // MAIN stops both auxiliary lanes before issuing its own
                 // fade. On a script return the previous canvas is visible.
                 (29, [Int(lane @ 0..=1), Int(1), Int(961)])
-                    if self.module == "MAIN.MES" && self.vm.label.is_none() =>
+                    if matches!(self.module.as_str(), "MAIN.MES" | "OMAKE.MES")
+                        && self.vm.label.is_none() =>
                 {
                     return Ok(StopAux(*lane as u8 + 1, 0));
                 }

@@ -30,6 +30,7 @@ pub mod tile_compose;
 pub mod png_rows;
 pub mod palette_decode;
 pub mod pna;
+pub mod clear_edges;
 #[cfg(all(feature="clip",not(target_arch="wasm32")))]
 pub mod clip;
 pub mod psd;

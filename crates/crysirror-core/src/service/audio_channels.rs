@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Per-client ownership of asynchronous channel playback.
-use super::{AudioPreparation, AudioPreparePhase, AudioRequest, HostServices};
+use super::{AudioPreparation, AudioSourceMeterSpec, AudioPreparePhase, AudioRequest, HostServices};
 use crate::{Error, Result, state::ClientId};
 use alloc::{collections::BTreeMap, vec::Vec};
 
@@ -64,6 +64,25 @@ impl PreparedAudioChannels {
 
     /// Replace any outstanding preparation on the same channel.
     pub fn begin(&mut self, host: &mut dyn HostServices, request: AudioRequest) -> Result<()> {
+        self.prepare(host, request, None)
+    }
+
+    /// Like `begin`, with a meter for the level of the source.
+    pub fn begin_metered(
+        &mut self,
+        host: &mut dyn HostServices,
+        request: AudioRequest,
+        meter: AudioSourceMeterSpec,
+    ) -> Result<()> {
+        self.prepare(host, request, Some(meter))
+    }
+
+    fn prepare(
+        &mut self,
+        host: &mut dyn HostServices,
+        request: AudioRequest,
+        meter: Option<AudioSourceMeterSpec>,
+    ) -> Result<()> {
         let channel = match request {
             AudioRequest::Play { channel, .. }
             | AudioRequest::PlayAsset { channel, .. }
@@ -73,7 +92,10 @@ impl PreparedAudioChannels {
             _ => return Err(Error::Invalid("expected preparable audio playback")),
         };
         self.cancel(host, channel)?;
-        let ticket = host.begin_audio(self.client, request)?;
+        let ticket = match meter {
+            Some(meter) => host.begin_metered_audio(self.client, request, meter)?,
+            None => host.begin_audio(self.client, request)?,
+        };
         self.channels.insert(
             channel,
             Some(Pending {
